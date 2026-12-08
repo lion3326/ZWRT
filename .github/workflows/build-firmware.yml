@@ -54,12 +54,21 @@ jobs:
           CONFIG_TARGET_zte_zx279133=y
           CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005mv3=y
           CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
+          CONFIG_PACKAGE_kmod-zte-npu=y
+          CONFIG_PACKAGE_kmod-zte-fnoffload=y
+          CONFIG_PACKAGE_kmod-npu-tun=y
+          CONFIG_PACKAGE_zte-core=y
+          CONFIG_PACKAGE_luci-app-prism=y
           EOF
           make defconfig
           echo '=== Selected devices ==='
           grep '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y$' .config
           echo '=== Initramfs options ==='
           grep -E '^CONFIG_TARGET_ROOTFS_INITRAMFS' .config || true
+          echo '=== NPU & Prism options ==='
+          grep -E '^CONFIG_PACKAGE_(kmod-zte-npu|kmod-zte-fnoffload|kmod-npu-tun|zte-core|luci-app-prism)=' .config
+          grep -q '^CONFIG_PACKAGE_luci-app-prism=y$' .config || { echo 'ERROR: luci-app-prism was not selected'; exit 1; }
+          grep -q '^CONFIG_PACKAGE_kmod-zte-npu=y$' .config || { echo 'ERROR: kmod-zte-npu was not selected'; exit 1; }
 
       - name: Download source packages
         run: |
