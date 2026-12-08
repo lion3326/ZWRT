@@ -1,0 +1,100 @@
+name: Build ZWRT Firmware (F7005MV3 + SG350H)
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/build-firmware.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-firmware-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ZX279133 firmware images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz \
+            mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils \
+            re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl \
+            unzip vim wget xmlto xxd zlib1g-dev zstd
+          df -h .
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a || ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure F7005MV3 and SG350H
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005mv3=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
+          EOF
+          make defconfig
+          echo '=== Selected devices ==='
+          grep '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y$' .config
+          echo '=== Initramfs options ==='
+          grep -E '^CONFIG_TARGET_ROOTFS_INITRAMFS' .config || true
+
+      - name: Download source packages
+        run: |
+          make download -j$(nproc) || make download -j1 V=s
+
+      - name: Build firmware
+        run: |
+          JOBS=$(nproc)
+          if [ "$JOBS" -gt 4 ]; then JOBS=4; fi
+          echo "Building with -j$JOBS"
+          make -j$JOBS
+
+      - name: Collect firmware images
+        run: |
+          set -e
+          mkdir -p firmware
+          echo '=== Target output directory ==='
+          ls -lh bin/targets/zte/zx279133/
+          find bin/targets/zte/zx279133 -maxdepth 1 -type f \
+            \( -name '*.bin' -o -name '*.itb' \) -exec cp -v {} firmware/ \;
+          echo '=== Collected images ==='
+          ls -lh firmware/
+          test -n "$(ls -A firmware)" || { echo 'ERROR: no firmware images produced'; exit 1; }
+
+      - name: Publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          TAG=zwrt-firmware-auto
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target "$COMMIT_SHA" \
+              --title 'ZWRT firmware: F7005MV3 + SG350H' \
+              --notes "Auto-built from commit $COMMIT_SHA. Images: ZTE ZXHN F7005MV3 and STAR SG350H."
+          fi
+          gh release upload "$TAG" firmware/* --clobber
+          echo '=== Release assets ==='
+          gh release view "$TAG"
