@@ -8912,7 +8912,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +EXPORT_SYMBOL_GPL(nf_flow_sqm_set_hw_ops);
 --- a/include/linux/skbuff.h
 +++ b/include/linux/skbuff.h
-@@ -1035,6 +1035,9 @@
+@@ -1036,6 +1036,9 @@
  #if defined(CONFIG_NET_SCHED) || defined(CONFIG_NET_XGRESS)
  	__u16			tc_index;	/* traffic control index */
  #endif

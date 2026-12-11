@@ -435,11 +435,23 @@
 
             document.querySelectorAll('#maincontent table, #maincontent .table, #modal_overlay table, #modal_overlay .table').forEach(function (table) {
                 var parent = table.parentElement;
+                if (!parent || table.id === 'wifi_assoclist_table' || table.closest('#cbi-wireless')) {
+                    table.classList.remove('design-table-scroll');
+                    return;
+                }
+
                 var style = window.getComputedStyle(parent);
+                if (style.overflowX === 'auto' || style.overflowX === 'scroll') {
+                    table.classList.remove('design-table-scroll');
+                    return;
+                }
+
                 var available = parent.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
 
                 if (available > 0 && table.getClientRects().length) {
-                    table.classList.toggle('design-table-scroll', table.scrollWidth > available + 1);
+                    var wasScroll = table.classList.contains('design-table-scroll');
+                    var limit = wasScroll ? available - 4 : available + 1;
+                    table.classList.toggle('design-table-scroll', table.scrollWidth > limit);
                 }
             });
         }

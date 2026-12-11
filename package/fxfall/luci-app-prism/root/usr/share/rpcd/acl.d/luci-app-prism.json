@@ -4,7 +4,10 @@
 		"read": {
 			"cgi-io": [ "download" ],
 			"file": {
-				"/etc/prism/profiles/*": [ "read" ]
+				"/etc/prism/profiles/*": [ "read" ],
+				"/etc/prism/*.yaml": [ "read" ],
+				"/etc/prism/*.yml": [ "read" ],
+				"/etc/prism/*.json": [ "read" ]
 			},
 			"ubus": {
 				"luci.prism": [

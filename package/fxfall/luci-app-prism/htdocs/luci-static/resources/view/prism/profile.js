@@ -14,13 +14,19 @@ return view.extend({
 			api.status().catch(function() { return {}; })
 		]).then(function(res) {
 			var profInfo = res[1] || {};
-			var activePath = uci.get('prism', 'config', 'active_profile') ||
+			var st = res[2] || {};
+			var coreType = uci.get('prism', 'config', 'core_type') || profInfo.core_type || st.core_type || 'mihomo';
+			var isSingbox = (coreType === 'singbox');
+			var profOpt = isSingbox ? 'active_profile_singbox' : 'active_profile';
+			var defPath = isSingbox ? '/etc/prism/profiles/default.json' : '/etc/prism/profiles/default.yaml';
+			var activePath = uci.get('prism', 'config', profOpt) ||
 				profInfo.active_profile ||
-				'/etc/prism/profiles/default.yaml';
+				defPath;
 			return api.loadProfileText(activePath).then(function(loaded) {
 				return {
+					coreType: coreType,
 					profInfo: profInfo,
-					status: res[2] || {},
+					status: st,
 					activePath: activePath,
 					initialText: (loaded && loaded.content) || ''
 				};
@@ -30,28 +36,39 @@ return view.extend({
 
 	render: function(ctx) {
 		ctx = ctx || {};
+		var coreType = ctx.coreType || uci.get('prism', 'config', 'core_type') || 'mihomo';
+		var isSingbox = (coreType === 'singbox');
+		var profOpt = isSingbox ? 'active_profile_singbox' : 'active_profile';
+		var subUrlOpt = isSingbox ? 'singbox_sub_url' : 'sub_url';
+		var subUaOpt = isSingbox ? 'singbox_sub_ua' : 'sub_ua';
+		var defPath = isSingbox ? '/etc/prism/profiles/default.json' : '/etc/prism/profiles/default.yaml';
+		var fmtLabel = isSingbox ? 'JSON' : 'YAML';
+		var coreLabel = isSingbox ? 'sing-box' : 'Mihomo';
+
 		var profInfo = ctx.profInfo || {};
 		var profiles = Array.isArray(profInfo.profiles) ? profInfo.profiles : [];
-		var curPath = ctx.activePath || '/etc/prism/profiles/default.yaml';
+		var curPath = ctx.activePath || defPath;
 		var editorArea = null;
 		var pathBadgeWrap = E('span', {});
 		var fileInput = E('input', {
 			'type': 'file',
-			'accept': '.yaml,.yml,.conf,.txt',
+			'accept': isSingbox ? '.json,.txt' : '.yaml,.yml,.conf,.txt',
 			'style': 'display:none;'
 		});
 
 		var getSelectedProfilePath = function() {
-			var inputEl = document.getElementById('widget.cbid.prism.config.active_profile');
+			var inputEl = document.getElementById('widget.cbid.prism.config.' + profOpt);
 			if (inputEl && inputEl.value && inputEl.value.trim())
 				return inputEl.value.trim();
-			return uci.get('prism', 'config', 'active_profile') || curPath;
+			return uci.get('prism', 'config', profOpt) || curPath;
 		};
 
 		var updateEditorMeta = function(pathStr, contentStr) {
 			curPath = pathStr || curPath;
 			var byteLen = new Blob([ contentStr || '' ]).size;
+			var isJsonFile = /\.json$/i.test(curPath);
 			dom.content(pathBadgeWrap, [
+				api.badge('info', coreLabel + ' (' + (isJsonFile ? 'JSON' : 'YAML') + ')'),
 				api.badge('notice', curPath),
 				api.badge(byteLen > 0 ? 'success' : 'warning',
 					byteLen > 0 ? (_('大小：') + api.formatBytes(byteLen)) : _('空文件 / 尚未写入'))
@@ -78,49 +95,69 @@ return view.extend({
 		};
 
 		var m = new form.Map('prism', _('配置文件管理'),
-			_('管理本地 YAML 配置文件与远程配置源同步。远程拉取、本地导入与在线编辑操作均通过居中弹窗即时反馈。'));
+			_('当前激活引擎：') + coreLabel + _('（') + fmtLabel + _(' 格式）。如需管理另一内核的配置文件，请先在“服务与概览”中切换转发引擎内核。'));
 
-		var s = m.section(form.NamedSection, 'config', 'main', _('配置源与激活文件'));
+		var s = m.section(form.NamedSection, 'config', 'main', _('配置源与激活文件 (') + coreLabel + ')');
 		s.addremove = false;
 		s.anonymous = true;
 
 		var o;
 
-		o = s.option(form.Value, 'active_profile', _('当前启用配置文件'),
-			_('可从已有配置文件中选择，或输入 /etc/prism/profiles/ 下的新文件名 (.yaml)。'));
-		o.default = '/etc/prism/profiles/default.yaml';
+		o = s.option(form.Value, profOpt, _('当前启用配置文件'),
+			isSingbox
+				? _('可从已有 JSON 配置文件中选择，或输入 /etc/prism/profiles/ 下的新文件名 (.json)。')
+				: _('可从已有 YAML 配置文件中选择，或输入 /etc/prism/profiles/ 下的新文件名 (.yaml)。'));
+		o.default = defPath;
 		o.rmempty = false;
 		var seenPaths = {};
 		profiles.forEach(function(item) {
-			if (item && item.path && !seenPaths[item.path]) {
-				seenPaths[item.path] = true;
-				o.value(item.path, item.name + ' (' + api.formatBytes(item.bytes || 0) + ')');
-			}
+			if (!item || !item.path || seenPaths[item.path])
+				return;
+			var itemIsJson = (item.format === 'json') || /\.json$/i.test(item.path);
+			if (isSingbox !== itemIsJson)
+				return;
+			seenPaths[item.path] = true;
+			o.value(item.path, item.name + ' (' + api.formatBytes(item.bytes || 0) + ')');
 		});
-		if (!seenPaths['/etc/prism/profiles/default.yaml'])
-			o.value('/etc/prism/profiles/default.yaml', 'default.yaml');
+		if (!seenPaths[defPath])
+			o.value(defPath, defPath.replace(/^.*\//, ''));
 		o.validate = function(section_id, value) {
 			var v = String(value || '').trim();
-			if (!/^\/etc\/prism\/profiles\/[A-Za-z0-9._-]+\.(yaml|yml)$/.test(v))
-				return _('路径须位于 /etc/prism/profiles/ 目录下并以 .yaml 或 .yml 结尾');
+			if (isSingbox) {
+				if (!/^\/etc\/prism\/profiles\/[A-Za-z0-9._-]+\.json$/.test(v))
+					return _('sing-box 配置文件须位于 /etc/prism/profiles/ 目录下并以 .json 结尾');
+			} else {
+				if (!/^\/etc\/prism\/profiles\/[A-Za-z0-9._-]+\.(yaml|yml)$/.test(v))
+					return _('Mihomo 配置文件须位于 /etc/prism/profiles/ 目录下并以 .yaml 或 .yml 结尾');
+			}
 			return true;
 		};
 
-		o = s.option(form.Value, 'sub_url', _('远程配置源地址 (URL)'),
-			_('填写标准 YAML 格式的远程配置地址；留空则仅使用本地文件管理。'));
+		o = s.option(form.Value, subUrlOpt, _('远程配置源地址 (URL)'),
+			isSingbox
+				? _('填写标准 sing-box JSON 格式（含 outbounds 数组）的远程配置源地址；留空则仅使用本地文件管理。')
+				: _('填写标准 Mihomo YAML 格式的远程配置地址；留空则仅使用本地文件管理。'));
 		o.optional = true;
 		o.placeholder = _('填写标准 HTTP 或 HTTPS 远程配置链接');
 		o.validate = api.validateHttpUrlOpt;
 
-		o = s.option(form.Value, 'sub_ua', _('同步请求标识 (User-Agent)'),
-			_('拉取远程配置时发送的客户端标识，建议使用 clash.meta 以获取完整协议参数。'));
-		o.default = 'clash.meta';
-		o.value('clash.meta', 'clash.meta (推荐)');
-		o.value('mihomo/1.19', 'mihomo/1.19');
-		o.value('Prism/2.0', 'Prism/2.0');
+		o = s.option(form.Value, subUaOpt, _('同步请求标识 (User-Agent)'),
+			_('拉取远程配置时发送的客户端标识。'));
+		if (isSingbox) {
+			o.default = 'sing-box';
+			o.value('sing-box', 'sing-box (推荐)');
+			o.value('SFA', 'SFA');
+			o.value('SFM', 'SFM');
+			o.value('Prism/2.0', 'Prism/2.0');
+		} else {
+			o.default = 'clash.meta';
+			o.value('clash.meta', 'clash.meta (推荐)');
+			o.value('mihomo/1.19', 'mihomo/1.19');
+			o.value('Prism/2.0', 'Prism/2.0');
+		}
 
 		o = s.option(form.Flag, 'sub_auto_update', _('每日自动同步远程配置'),
-			_('开启后在指定整点自动拉取远程配置并平滑重载运行服务。'));
+			_('开启后在指定整点自动拉取当前激活引擎的远程配置并平滑重载运行服务。'));
 		o.default = '0';
 
 		o = s.option(form.Value, 'sub_update_hour', _('定时同步整点 (0-23 时)'));
@@ -144,7 +181,7 @@ return view.extend({
 						}).then(function(res) {
 							if (!res || res.ok === false) {
 								api.showResultModal(_('远程配置同步失败'), false,
-									(res && res.error) || _('请检查远程配置源地址、网络连接或证书状态。'));
+									(res && res.error) || _('请检查远程配置源地址、返回格式或网络连接。'));
 								return;
 							}
 							var target = res.path || res.profile || getSelectedProfilePath();
@@ -166,7 +203,7 @@ return view.extend({
 						fileInput.value = '';
 						fileInput.click();
 					}
-				}, _('导入本地 YAML 文件')),
+				}, isSingbox ? _('导入本地 JSON 文件') : _('导入本地 YAML 文件')),
 				E('button', {
 					'class': 'btn cbi-button cbi-button-neutral',
 					'click': function(ev) {
@@ -181,7 +218,7 @@ return view.extend({
 						var target = getSelectedProfilePath();
 						api.showConfirmModal(
 							_('删除配置文件'),
-							_('确认永久删除配置文件 ') + target + _(' 吗？若删除当前激活文件，系统将自动回退至 default.yaml。'),
+							_('确认永久删除配置文件 ') + target + _(' 吗？（当前激活文件及默认保留文件受系统保护无法删除）'),
 							_('确认删除'),
 							function() {
 								api.showBusyModal(_('正在删除'), _('正在移除配置文件…'));
@@ -190,9 +227,9 @@ return view.extend({
 										api.showResultModal(_('删除失败'), false, (res && res.error) || _('无法删除指定配置文件。'));
 										return;
 									}
-									var nextActive = res.active_profile || '/etc/prism/profiles/default.yaml';
-									uci.set('prism', 'config', 'active_profile', nextActive);
-									var inputEl = document.getElementById('widget.cbid.prism.config.active_profile');
+									var nextActive = res.active_profile || defPath;
+									uci.set('prism', 'config', profOpt, nextActive);
+									var inputEl = document.getElementById('widget.cbid.prism.config.' + profOpt);
 									if (inputEl)
 										inputEl.value = nextActive;
 									return reloadEditorFromDisk(nextActive, false).then(function() {
@@ -220,7 +257,7 @@ return view.extend({
 				api.showBusyModal(_('正在导入配置文件'), _('正在上传并写入 ') + target + ' …');
 				api.stageAndSaveProfileText(target, content, false).then(function(res) {
 					if (!res || res.ok === false) {
-						api.showResultModal(_('导入失败'), false, (res && res.error) || _('文件校验或写入未通过。'));
+						api.showResultModal(_('导入失败'), false, (res && res.error) || _('文件结构校验或写入未通过。'));
 						return;
 					}
 					if (editorArea)
@@ -240,7 +277,9 @@ return view.extend({
 			'style': 'width:100%;font-family:monospace;font-size:12px;line-height:1.45;min-height:360px;',
 			'rows': '20',
 			'spellcheck': 'false',
-			'placeholder': _('在此粘贴或编辑标准 YAML 配置内容（包含出站端点、策略组与路由规则段落）…')
+			'placeholder': isSingbox
+				? _('在此粘贴或编辑标准 sing-box JSON 配置（包含 outbounds 与 route 段落，入站、DNS 与 Clash API 将由 Prism 自动合成覆写）…')
+				: _('在此粘贴或编辑标准 Mihomo YAML 配置内容（包含出站端点、策略组与路由规则段落）…')
 		}, ctx.initialText || '');
 
 		editorArea.addEventListener('input', function() {
@@ -253,7 +292,7 @@ return view.extend({
 			var target = getSelectedProfilePath();
 			var content = editorArea ? editorArea.value : '';
 			if (!content || !content.trim()) {
-				api.showResultModal(_('内容为空'), false, _('编辑器内容为空，请先填写或导入有效的 YAML 配置。'));
+				api.showResultModal(_('内容为空'), false, _('编辑器内容为空，请先填写或导入有效的 ') + fmtLabel + _(' 配置。'));
 				return;
 			}
 			api.showBusyModal(
@@ -280,7 +319,7 @@ return view.extend({
 		};
 
 		var editorSection = E('div', { 'class': 'cbi-section' }, [
-			E('h3', {}, _('在线 YAML 配置编辑器')),
+			E('h3', {}, isSingbox ? _('在线 JSON 配置编辑器 (sing-box)') : _('在线 YAML 配置编辑器 (Mihomo)')),
 			E('div', {
 				'style': 'display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;'
 			}, [
@@ -306,15 +345,19 @@ return view.extend({
 							ev.preventDefault();
 							var target = getSelectedProfilePath();
 							var content = editorArea ? editorArea.value : '';
-							api.showBusyModal(_('正在执行语法校验'), _('正在暂存并调用核心 -t 校验合成配置…'));
-							Promise.resolve(content && content.trim()
-								? api.stageAndSaveProfileText(target, content, false)
-								: null
-							).then(function() {
-								return api.validateProfile(target);
-							}).then(function(res) {
+							if (!content || !content.trim()) {
+								api.showResultModal(_('内容为空'), false,
+									_('编辑器内容为空，请先输入或读取有效的 ') + fmtLabel + _(' 配置后再执行语法校验。'));
+								return;
+							}
+							api.showBusyModal(_('正在执行语法校验'),
+								isSingbox
+									? _('正在隔离沙箱中调用 ucode + sing-box check 预校验合成配置（不覆盖当前生产文件）…')
+									: _('正在隔离沙箱中调用 Mihomo -t 预校验合成配置（不覆盖当前生产文件）…'));
+							api.stageAndValidateProfileText(target, content).then(function(res) {
 								var ok = !!(res && res.ok);
-								var detail = (res && (res.message || res.output || res.error)) || (ok ? _('配置文件语法与覆写合成校验通过。') : _('校验未通过，请检查节点参数或规则格式。'));
+								var detail = (res && (res.message || res.output || res.error)) ||
+									(ok ? _('配置文件语法与覆写合成校验通过。') : _('校验未通过，请检查节点参数或规则格式。'));
 								api.showResultModal(
 									ok ? _('配置校验通过') : _('配置校验未通过'),
 									ok,
@@ -326,7 +369,7 @@ return view.extend({
 								api.showResultModal(_('校验异常'), false, String(err && err.message || err));
 							});
 						}
-					}, _('校验配置语法 (-t)'))
+					}, isSingbox ? _('校验配置语法 (check)') : _('校验配置语法 (-t)'))
 				])
 			]),
 			editorArea

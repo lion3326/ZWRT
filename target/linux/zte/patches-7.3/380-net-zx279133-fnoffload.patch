@@ -724,9 +724,9 @@ Subject: [PATCH] net: zte: add ZX279133 flowtable offload frontend (VLAN, PPPoE,
 +		return -ENOSPC;
 +	entry->in_ddr = true;
 +	if (!offload->ddr_entries)
-+		dev_info(offload->dev,
-+			 "SDT14 fast-flow overflow entered DDR bulk 0 at bucket %u\n",
-+			 entry->ddr_bucket);
++		dev_dbg(offload->dev,
++			"SDT14 fast-flow overflow entered DDR bulk 0 at bucket %u\n",
++			entry->ddr_bucket);
 +	offload->ddr_entries++;
 +
 +	return 0;

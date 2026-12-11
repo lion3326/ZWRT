@@ -19,6 +19,7 @@ APPLIED_STATE_FILE="$RUNTIME_DIR/applied.state"
 FW4_NFT_DIR="${PRISM_FW4_NFT_DIR:-/usr/share/nftables.d/chain-pre}"
 FW4_INCLUDE_SCRIPT="/usr/libexec/prism/fw4-include.sh"
 MEM_TOOL="/usr/libexec/prism/prism-mem"
+JSON_SYNTH_TOOL="${PRISM_JSON_SYNTH_TOOL:-/usr/libexec/prism/prism-json.uc}"
 FWMARK_HEX="0x162"
 FWMARK_MASK="0xffffffff"
 RT_TABLE="2022"
@@ -28,15 +29,19 @@ TPROXY_RT_TABLE="2023"
 TPROXY_RT_PREF="2023"
 
 prism_core_pids() {
-	local p comm
-	for p in $(pgrep -f "[-][d] ${RUNTIME_DIR} [-][f] ${RUNTIME_DIR}/[c]onfig[.]yaml" 2>/dev/null || true); do
+	local p comm seen=""
+	for p in \
+		$(pgrep -f "[-][d] ${RUNTIME_DIR} [-][f] ${RUNTIME_DIR}/[c]onfig[.]yaml" 2>/dev/null || true) \
+		$(pgrep -f "[r]un -D ${RUNTIME_DIR} -c ${RUNTIME_DIR}/[c]onfig[.]json" 2>/dev/null || true); do
 		[ "$p" != "$$" ] && [ "$p" != "${PPID:-0}" ] || continue
+		case " $seen " in *" $p "*) continue ;; esac
 		if [ -r "/proc/$p/comm" ]; then
 			comm="$(cat "/proc/$p/comm" 2>/dev/null || true)"
 			case "$comm" in
 				sh|ash|bash|busybox|pgrep|pkill|prism-ctl|luci-sysupgrade*) continue ;;
 			esac
 		fi
+		seen="${seen:+$seen }$p"
 		printf '%s\n' "$p"
 	done
 }
@@ -117,9 +122,15 @@ nft_table_exists() {
 	nft list tables inet 2>/dev/null | grep -qx "table inet $tbl"
 }
 
+core_cache_key() {
+	printf '%s' "${1:-}" | sed 's/[^A-Za-z0-9._-]/_/g'
+}
+
 probe_core_version() {
-	local bin="$1" out line sig cache_file="$RUNTIME_DIR/core_version.cache" cached_sig cached_ver
+	local bin="$1" out="" line="" sig="" bkey="" cache_file="" cached_sig="" cached_ver=""
 	[ -n "$bin" ] && [ -x "$bin" ] || return 1
+	bkey="$(core_cache_key "$bin")"
+	cache_file="$RUNTIME_DIR/core_ver_${bkey}.cache"
 	sig="${bin}|$(LC_ALL=C ls -Lln -- "$bin" 2>/dev/null | awk 'NR == 1 { print $5":"$6":"$7":"$8; exit }' || true)"
 	if [ -s "$cache_file" ]; then
 		cached_sig="$(sed -n '1p' "$cache_file" 2>/dev/null || true)"
@@ -129,9 +140,20 @@ probe_core_version() {
 			return 0
 		fi
 	fi
-	out="$(MIHOMO_NO_HW_SEC=1 "$bin" -v 2>/dev/null || true)"
+	case "$bin" in
+		*sing-box*|*singbox*)
+			out="$(MIHOMO_NO_HW_SEC=1 SINGBOX_NO_HW_SEC=1 PRISM_NO_HW_SEC=1 "$bin" version 2>/dev/null || true)"
+			[ -n "$out" ] || out="$(MIHOMO_NO_HW_SEC=1 SINGBOX_NO_HW_SEC=1 PRISM_NO_HW_SEC=1 "$bin" -v 2>/dev/null || true)"
+			;;
+		*)
+			out="$(MIHOMO_NO_HW_SEC=1 SINGBOX_NO_HW_SEC=1 PRISM_NO_HW_SEC=1 "$bin" -v 2>/dev/null || true)"
+			if [ -z "$out" ] || printf '%s\n' "$out" | grep -Eiq '(unknown flag|unknown shorthand|flag provided but not defined)'; then
+				out="$(MIHOMO_NO_HW_SEC=1 SINGBOX_NO_HW_SEC=1 PRISM_NO_HW_SEC=1 "$bin" version 2>/dev/null || true)"
+			fi
+			;;
+	esac
 	[ -n "$out" ] || return 1
-	line="$(printf '%s\n' "$out" | grep -E '^(Mihomo|Clash)' | head -n 1 || true)"
+	line="$(printf '%s\n' "$out" | grep -E '^(Mihomo|Clash|sing-box version)' | head -n 1 || true)"
 	[ -n "$line" ] || line="$(printf '%s\n' "$out" | grep -v '^time=' | head -n 1 || true)"
 	[ -n "$line" ] || line="$(printf '%s\n' "$out" | head -n 1 || true)"
 	if [ -n "$line" ]; then
@@ -140,6 +162,30 @@ probe_core_version() {
 			mv -f "${cache_file}.tmp.$$" "$cache_file" 2>/dev/null || true
 	fi
 	printf '%s\n' "$line"
+}
+
+singbox_supports_gvisor() {
+	local bin="${1:-}" out="" sig="" bkey="" cache_file="" cached_sig="" cached_res="" has_gv="0"
+	[ -n "$bin" ] && [ -x "$bin" ] || return 1
+	bkey="$(core_cache_key "$bin")"
+	cache_file="$RUNTIME_DIR/core_gv_${bkey}.cache"
+	sig="${bin}|$(LC_ALL=C ls -Lln -- "$bin" 2>/dev/null | awk 'NR == 1 { print $5":"$6":"$7":"$8; exit }' || true)"
+	if [ -s "$cache_file" ]; then
+		cached_sig="$(sed -n '1p' "$cache_file" 2>/dev/null || true)"
+		cached_res="$(sed -n '2p' "$cache_file" 2>/dev/null || true)"
+		if [ "$cached_sig" = "$sig" ]; then
+			[ "$cached_res" = "1" ]
+			return $?
+		fi
+	fi
+	out="$(MIHOMO_NO_HW_SEC=1 SINGBOX_NO_HW_SEC=1 PRISM_NO_HW_SEC=1 "$bin" version 2>/dev/null || true)"
+	if printf '%s\n' "$out" | grep -Eq '^Tags:.*with_gvisor'; then
+		has_gv="1"
+	fi
+	mkdir -p "$RUNTIME_DIR"
+	printf '%s\n%s\n' "$sig" "$has_gv" > "${cache_file}.tmp.$$" 2>/dev/null && \
+		mv -f "${cache_file}.tmp.$$" "$cache_file" 2>/dev/null || true
+	[ "$has_gv" = "1" ]
 }
 
 short_sleep() {
@@ -270,12 +316,19 @@ npu_tun_read() {
 load_uci_cfg() {
 	config_load prism
 	config_get CFG_ENABLED config enabled "0"
+	config_get CFG_CORE_TYPE config core_type "mihomo"
+	case "$CFG_CORE_TYPE" in
+		singbox|sing-box) CFG_CORE_TYPE="singbox" ;;
+		*) CFG_CORE_TYPE="mihomo" ;;
+	esac
 	config_get CFG_MODE config mode "rule"
 	config_get CFG_LOG_LEVEL config log_level "warning"
 	config_get CFG_IPV6 config ipv6 "1"
 	config_get CFG_CORE_MODE config core_mode "github"
-	config_get CFG_CORE_PATH config core_path "/etc/prism/core/mihomo"
-	config_get CFG_GH_REPO config github_repo "v62p7w24s9-pixel/mihomo-zte"
+	config_get CFG_MIHOMO_CORE_PATH config core_path "/etc/prism/core/mihomo"
+	config_get CFG_SINGBOX_CORE_PATH config singbox_core_path "/etc/prism/core/sing-box"
+	config_get CFG_MIHOMO_GH_REPO config github_repo "v62p7w24s9-pixel/mihomo-zte"
+	config_get CFG_SINGBOX_GH_REPO config singbox_github_repo "v62p7w24s9-pixel/sing-box-zte"
 	config_get CFG_GH_CHANNEL config github_channel "stable"
 	config_get CFG_GH_PROXY config github_proxy ""
 	config_get CFG_UI_TYPE config ui_type "metacubexd"
@@ -302,9 +355,29 @@ load_uci_cfg() {
 	config_get CFG_CTRL_PORT config ctrl_port "9090"
 	config_get CFG_CTRL_SECRET config ctrl_secret ""
 	config_get CFG_ROUTING_MARK config routing_mark "1639"
-	config_get CFG_PROFILE config active_profile "/etc/prism/profiles/default.yaml"
-	config_get CFG_SUB_URL config sub_url ""
-	config_get CFG_SUB_UA config sub_ua "clash.meta"
+	config_get CFG_MIHOMO_PROFILE config active_profile "/etc/prism/profiles/default.yaml"
+	config_get CFG_SINGBOX_PROFILE config active_profile_singbox "/etc/prism/profiles/default.json"
+	config_get CFG_MIHOMO_SUB_URL config sub_url ""
+	config_get CFG_MIHOMO_SUB_UA config sub_ua "clash.meta"
+	config_get CFG_SINGBOX_SUB_URL config singbox_sub_url ""
+	config_get CFG_SINGBOX_SUB_UA config singbox_sub_ua "sing-box"
+	if [ "$CFG_CORE_TYPE" = "singbox" ]; then
+		CFG_CORE_LABEL="sing-box"
+		CFG_CORE_PATH="${CFG_SINGBOX_CORE_PATH:-/etc/prism/core/sing-box}"
+		CFG_GH_REPO="${CFG_SINGBOX_GH_REPO:-v62p7w24s9-pixel/sing-box-zte}"
+		CFG_PROFILE="${CFG_SINGBOX_PROFILE:-/etc/prism/profiles/default.json}"
+		CFG_SUB_URL="$CFG_SINGBOX_SUB_URL"
+		CFG_SUB_UA="${CFG_SINGBOX_SUB_UA:-sing-box}"
+		CFG_CACHE_NAME="cache-singbox.db"
+	else
+		CFG_CORE_LABEL="mihomo"
+		CFG_CORE_PATH="${CFG_MIHOMO_CORE_PATH:-/etc/prism/core/mihomo}"
+		CFG_GH_REPO="${CFG_MIHOMO_GH_REPO:-v62p7w24s9-pixel/mihomo-zte}"
+		CFG_PROFILE="${CFG_MIHOMO_PROFILE:-/etc/prism/profiles/default.yaml}"
+		CFG_SUB_URL="$CFG_MIHOMO_SUB_URL"
+		CFG_SUB_UA="${CFG_MIHOMO_SUB_UA:-clash.meta}"
+		CFG_CACHE_NAME="cache.db"
+	fi
 	config_get CFG_SUB_AUTO config sub_auto_update "0"
 	config_get CFG_SUB_HOUR config sub_update_hour "4"
 	config_get CFG_OVERRIDE config override_enable "1"
@@ -321,10 +394,12 @@ load_uci_cfg() {
 	esac
 	config_get CFG_GEOIP_URL config geoip_url ""
 	config_get CFG_GEOSITE_URL config geosite_url ""
+	config_get CFG_SRS_GEOIP_URL config srs_geoip_url ""
+	config_get CFG_SRS_GEOSITE_URL config srs_geosite_url ""
 	config_get CFG_CHN_URL config chnroute_url ""
 	[ -n "$CFG_CHN_URL" ] || CFG_CHN_URL="${_hs}${_cdn}/mayaxcn/china-ip-list@master/chnroute.txt"
 	config_get CFG_CHN6_URL config chnroute6_url ""
-	[ -n "$CFG_CHN6_URL" ] || CFG_CHN6_URL="${_hs}${_cdn}/herrbischoff/country-ip-blocks@master/ipv6/cn.cidr"
+	[ -n "$CFG_CHN6_URL" ] || CFG_CHN6_URL="${_hs}${_cdn}/mayaxcn/china-ip-list@master/chnroute_v6.txt"
 	config_get CFG_GEO_AUTO config geo_auto_update "0"
 	config_get CFG_ACL_MODE config acl_mode ""
 	if [ -z "$CFG_ACL_MODE" ]; then
@@ -343,9 +418,9 @@ load_uci_cfg() {
 }
 
 safe_core_target_path() {
-	local p="${1:-/etc/prism/core/mihomo}"
+	local p="${1:-$CFG_CORE_PATH}"
 	case "$p" in
-		''|*..*|*/|*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+		''|*..*|*/|*[\'\"\\\$\`\;\&\|\<\>[:space:][:cntrl:]]*) return 1 ;;
 		/etc/prism/*|/usr/bin/*|/usr/sbin/*|/opt/*|/tmp/*)
 			printf '%s\n' "$p"
 			return 0
@@ -358,7 +433,7 @@ safe_profile_target_path() {
 	local p="${1:-}"
 	[ -n "$p" ] || p="${CFG_PROFILE:-/etc/prism/profiles/default.yaml}"
 	case "$p" in
-		''|*..*|*/|*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+		''|*..*|*/|*[\'\"\\\$\`\;\&\|\<\>[:space:][:cntrl:]]*) return 1 ;;
 		/etc/prism/*)
 			printf '%s\n' "$p"
 			return 0
@@ -370,12 +445,21 @@ safe_profile_target_path() {
 resolve_core_bin() {
 	[ "${UCI_CFG_LOADED:-0}" = "1" ] || load_uci_cfg
 	local c
-	for c in "$CFG_CORE_PATH" "/etc/prism/core/mihomo" "/usr/bin/mihomo" "/usr/sbin/mihomo"; do
-		if [ -n "$c" ] && [ -x "$c" ]; then
-			printf '%s\n' "$c"
-			return 0
-		fi
-	done
+	if [ "$CFG_CORE_TYPE" = "singbox" ]; then
+		for c in "$CFG_CORE_PATH" "/etc/prism/core/sing-box" "/usr/bin/sing-box" "/usr/sbin/sing-box"; do
+			if [ -n "$c" ] && [ -x "$c" ]; then
+				printf '%s\n' "$c"
+				return 0
+			fi
+		done
+	else
+		for c in "$CFG_CORE_PATH" "/etc/prism/core/mihomo" "/usr/bin/mihomo" "/usr/sbin/mihomo"; do
+			if [ -n "$c" ] && [ -x "$c" ]; then
+				printf '%s\n' "$c"
+				return 0
+			fi
+		done
+	fi
 	return 1
 }
 
@@ -412,8 +496,11 @@ normalize_github_proxy() {
 		*) return 1 ;;
 	esac
 	case "$p" in
-		*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+		*[\'\"\\\$\`\;\|\<\>[:space:][:cntrl:]]*) return 1 ;;
 	esac
+	if ! printf '%s\n' "$p" | grep -Eq '^https?://[^/?#]+'; then
+		return 1
+	fi
 	printf '%s\n' "$p"
 	return 0
 }
@@ -423,13 +510,13 @@ normalize_http_url() {
 	u="$(printf '%s' "$u" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 	[ -n "$u" ] || return 1
 	case "$u" in
-		http:*|https:*) ;;
+		http://*|https://*) ;;
 		*) return 1 ;;
 	esac
 	case "$u" in
-		*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+		*[\'\"\\\$\`\;\|\<\>[:space:][:cntrl:]]*) return 1 ;;
 	esac
-	if ! printf '%s\n' "$u" | grep -Eq '^https?://[^/]+'; then
+	if ! printf '%s\n' "$u" | grep -Eq '^https?://[^/?#]+'; then
 		return 1
 	fi
 	printf '%s\n' "$u"
@@ -454,8 +541,9 @@ apply_github_proxy() {
 resolve_geox_urls() {
 	[ "${UCI_CFG_LOADED:-0}" = "1" ] || load_uci_cfg
 	local _p="https" _s="://" _ghd="github"".com" _jsd="testingcf.jsdelivr"".net"
-	local _mr="MetaCubeX/meta-rules-dat"
-	local proxy_clean="" custom_geo="" custom_site="" custom_chn4="" custom_chn6="" url_noq=""
+	local _rgd="raw.githubusercontent"".com"
+	local _mr="MetaCubeX/meta-rules-dat" _sgi="SagerNet/sing-geoip" _sgs="SagerNet/sing-geosite"
+	local proxy_clean="" custom_geo="" custom_site="" custom_srs_geo="" custom_srs_site="" custom_chn4="" custom_chn6="" url_noq=""
 	proxy_clean="$(normalize_github_proxy "$CFG_GH_PROXY" 2>/dev/null || true)"
 
 	if [ -n "$proxy_clean" ]; then
@@ -463,11 +551,15 @@ resolve_geox_urls() {
 		EFF_GEOIP_DAT_URL="${proxy_clean}/${_p}${_s}${_ghd}/${_mr}/releases/download/latest/geoip.dat"
 		EFF_GEOSITE_URL="${proxy_clean}/${_p}${_s}${_ghd}/${_mr}/releases/download/latest/geosite.dat"
 		EFF_GEOASN_URL="${proxy_clean}/${_p}${_s}${_ghd}/${_mr}/releases/download/latest/GeoLite2-ASN.mmdb"
+		EFF_SRS_GEOIP_URL="${proxy_clean}/${_p}${_s}${_rgd}/${_sgi}/rule-set/geoip-cn.srs"
+		EFF_SRS_GEOSITE_URL="${proxy_clean}/${_p}${_s}${_rgd}/${_sgs}/rule-set/geosite-cn.srs"
 	else
 		EFF_GEOIP_URL="${_p}${_s}${_jsd}/gh/${_mr}@release/geoip-lite.metadb"
 		EFF_GEOIP_DAT_URL="${_p}${_s}${_jsd}/gh/${_mr}@release/geoip.dat"
 		EFF_GEOSITE_URL="${_p}${_s}${_jsd}/gh/${_mr}@release/geosite.dat"
 		EFF_GEOASN_URL="${_p}${_s}${_jsd}/gh/${_mr}@release/GeoLite2-ASN.mmdb"
+		EFF_SRS_GEOIP_URL="${_p}${_s}${_jsd}/gh/${_sgi}@rule-set/geoip-cn.srs"
+		EFF_SRS_GEOSITE_URL="${_p}${_s}${_jsd}/gh/${_sgs}@rule-set/geosite-cn.srs"
 	fi
 	EFF_GEODATA_MODE="false"
 	EFF_GEOIP_FILE="geoip.metadb"
@@ -486,12 +578,18 @@ resolve_geox_urls() {
 	if custom_site="$(normalize_http_url "$CFG_GEOSITE_URL" 2>/dev/null)"; then
 		EFF_GEOSITE_URL="$(apply_github_proxy "$proxy_clean" "$custom_site")"
 	fi
+	if custom_srs_geo="$(normalize_http_url "$CFG_SRS_GEOIP_URL" 2>/dev/null)"; then
+		EFF_SRS_GEOIP_URL="$(apply_github_proxy "$proxy_clean" "$custom_srs_geo")"
+	fi
+	if custom_srs_site="$(normalize_http_url "$CFG_SRS_GEOSITE_URL" 2>/dev/null)"; then
+		EFF_SRS_GEOSITE_URL="$(apply_github_proxy "$proxy_clean" "$custom_srs_site")"
+	fi
 
 	EFF_CHN4_URL="${_p}${_s}${_jsd}/gh/mayaxcn/china-ip-list@master/chnroute.txt"
 	if custom_chn4="$(normalize_http_url "$CFG_CHN_URL" 2>/dev/null)"; then
 		EFF_CHN4_URL="$(apply_github_proxy "$proxy_clean" "$custom_chn4")"
 	fi
-	EFF_CHN6_URL="${_p}${_s}${_jsd}/gh/herrbischoff/country-ip-blocks@master/ipv6/cn.cidr"
+	EFF_CHN6_URL="${_p}${_s}${_jsd}/gh/mayaxcn/china-ip-list@master/chnroute_v6.txt"
 	if custom_chn6="$(normalize_http_url "$CFG_CHN6_URL" 2>/dev/null)"; then
 		EFF_CHN6_URL="$(apply_github_proxy "$proxy_clean" "$custom_chn6")"
 	fi
@@ -502,7 +600,7 @@ normalize_acl_cidr_token() {
 	raw="$(printf '%s' "$raw" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 	[ -n "$raw" ] || return 1
 	case "$raw" in
-		*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+		*[\'\"\\\$\`\;\&\|\<\>[:space:][:cntrl:]]*) return 1 ;;
 		*/*/*|/*|*/) return 1 ;;
 	esac
 	if printf '%s' "$raw" | grep -q ':'; then
@@ -667,8 +765,8 @@ fetch_url() {
 	case "$read_to" in ''|*[!0-9]*) read_to=90 ;; esac
 	rm -f "$out"
 	if command -v curl >/dev/null 2>&1; then
-		if curl --noproxy '*' --location --max-redirs 10 --fail --silent --show-error \
-			--connect-timeout 15 --max-time "$read_to" -A "$ua" "$url" -o "$out"; then
+		if curl --noproxy '*' --globoff --location --max-redirs 10 --fail --silent --show-error \
+			--connect-timeout 15 --max-time "$read_to" -A "$ua" -o "$out" -- "$url"; then
 			return 0
 		fi
 		rm -f "$out"
@@ -694,7 +792,12 @@ ensure_bootstrap_profile() {
 	local prof="$1"
 	mkdir -p "$(dirname "$prof")"
 	if [ ! -s "$prof" ]; then
-		cat > "$prof" <<'EOF'
+		case "$prof" in
+			*.json)
+				printf '{\n  "outbounds": [\n    {\n      "type": "direct",\n      "tag": "DIRECT"\n    }\n  ],\n  "route": {\n    "rules": [],\n    "final": "DIRECT"\n  }\n}\n' > "$prof"
+				;;
+			*)
+				cat > "$prof" <<'EOF'
 proxies: []
 proxy-groups:
   - name: PROXY
@@ -704,6 +807,8 @@ proxy-groups:
 rules:
   - MATCH,DIRECT
 EOF
+				;;
+		esac
 	fi
 }
 
@@ -758,45 +863,76 @@ hydrate_reserved_mem() {
 		rm -f "$CFG_STORAGE/geodata/geosite.dat" "$RUNTIME_DIR/geosite.dat" 2>/dev/null || true
 	fi
 
-	local gf base
-	for gf in "$CFG_STORAGE/geodata"/*.metadb "$CFG_STORAGE/geodata"/*.mmdb "$CFG_STORAGE/geodata"/*.dat; do
+	local gf base cf
+	for gf in "$CFG_STORAGE/geodata"/*.metadb "$CFG_STORAGE/geodata"/*.mmdb "$CFG_STORAGE/geodata"/*.dat "$CFG_STORAGE/geodata"/*.srs; do
 		[ -s "$gf" ] || continue
 		base="$(basename "$gf")"
 		ln -sfn "$gf" "$RUNTIME_DIR/$base"
 	done
 
 	if [ "$CFG_RSVD_MEM" = "1" ] && [ -x "$MEM_TOOL" ]; then
-		if [ ! -s "$CFG_PROFILE" ]; then
-			local vtar="$RUNTIME_DIR/vault_restore.tar.gz"
-			if "$MEM_TOOL" load vault "$vtar" 2>/dev/null; then
-				if tar -xzf "$vtar" -C / 2>/dev/null; then
-					load_uci_cfg
-					log_msg "restored profile vault from hardware reserved RAM"
+		if [ ! -s "$CFG_PROFILE" ] || [ ! -s "$CFG_MIHOMO_PROFILE" ] || [ ! -s "$CFG_SINGBOX_PROFILE" ]; then
+			local vtar="$RUNTIME_DIR/vault_restore.$$.tar.gz"
+			local vext="$RUNTIME_DIR/vault_ext.$$"
+			if "$MEM_TOOL" load vault "$vtar" 2>/dev/null && [ -s "$vtar" ]; then
+				mkdir -p "$vext"
+				if ( gzip -dc < "$vtar" 2>/dev/null | tar -xf - -C "$vext" 2>/dev/null ); then
+					local vf rel_vf restored_any=0
+					for vf in "/etc/config/prism" "$CFG_MIHOMO_PROFILE" "$CFG_SINGBOX_PROFILE"; do
+						[ -n "$vf" ] || continue
+						rel_vf="${vf#/}"
+						if [ ! -s "$vf" ] && [ -s "$vext/$rel_vf" ]; then
+							mkdir -p "$(dirname "$vf")"
+							cp -f "$vext/$rel_vf" "${vf}.tmp.$$" && mv -f "${vf}.tmp.$$" "$vf"
+							restored_any=1
+						fi
+					done
+					if [ "$restored_any" -eq 1 ]; then
+						load_uci_cfg
+						log_msg "restored missing profile(s) from hardware reserved RAM"
+					fi
 				fi
-				rm -f "$vtar"
+				rm -rf "$vext"
 			fi
+			rm -f "$vtar"
 		fi
-		if [ ! -s "$RUNTIME_DIR/cache.db" ]; then
-			if "$MEM_TOOL" load fake "$RUNTIME_DIR/cache.db" 2>/dev/null; then
-				log_msg "hydrated Fake-IP cache.db from hardware reserved RAM"
-			elif [ -s "$CFG_STORAGE/store/cache.db" ]; then
-				cp -f "$CFG_STORAGE/store/cache.db" "$RUNTIME_DIR/cache.db"
+		if [ ! -s "$RUNTIME_DIR/$CFG_CACHE_NAME" ]; then
+			local fslot="$RUNTIME_DIR/.fake_slot.$$" fmagic=""
+			if "$MEM_TOOL" load fake "$fslot" 2>/dev/null && [ -s "$fslot" ]; then
+				if command -v hexdump >/dev/null 2>&1; then
+					fmagic="$(hexdump -v -n 2 -e '1/1 "%02x"' "$fslot" 2>/dev/null || true)"
+				fi
+				if [ "$fmagic" = "1f8b" ]; then
+					if ( gzip -dc < "$fslot" 2>/dev/null | tar -xf - -C "$RUNTIME_DIR" 2>/dev/null ); then
+						log_msg "hydrated Fake-IP cache bundle ($CFG_CACHE_NAME) from hardware reserved RAM"
+					fi
+				elif tar -tf "$fslot" >/dev/null 2>&1; then
+					tar -xf "$fslot" -C "$RUNTIME_DIR" 2>/dev/null && \
+						log_msg "hydrated Fake-IP cache tar ($CFG_CACHE_NAME) from hardware reserved RAM"
+				elif [ "$CFG_CACHE_NAME" = "cache.db" ] && [ "$fmagic" != "1f8b" ]; then
+					mv -f "$fslot" "$RUNTIME_DIR/cache.db" 2>/dev/null && \
+						log_msg "hydrated legacy Fake-IP cache.db from hardware reserved RAM"
+				fi
 			fi
+			rm -f "$fslot"
 		fi
-	elif [ ! -s "$RUNTIME_DIR/cache.db" ] && [ -s "$CFG_STORAGE/store/cache.db" ]; then
-		cp -f "$CFG_STORAGE/store/cache.db" "$RUNTIME_DIR/cache.db"
 	fi
+	for cf in cache.db cache-singbox.db; do
+		if [ ! -s "$RUNTIME_DIR/$cf" ] && [ -s "$CFG_STORAGE/store/$cf" ]; then
+			cp -f "$CFG_STORAGE/store/$cf" "$RUNTIME_DIR/$cf"
+		fi
+	done
 
 	ensure_bootstrap_profile "$CFG_PROFILE"
 }
 
 flush_reserved_mem() {
 	load_uci_cfg
-	mkdir -p "$CFG_STORAGE/store" "$CFG_STORAGE/geodata"
+	mkdir -p "$RUNTIME_DIR" "$CFG_STORAGE/store" "$CFG_STORAGE/geodata"
 	strip_ui_fonts "$CFG_STORAGE/ui"
 
-	local rf base
-	for rf in "$RUNTIME_DIR"/*.metadb "$RUNTIME_DIR"/*.mmdb "$RUNTIME_DIR"/*.dat; do
+	local rf base cf cache_list="" vault_list="/etc/config/prism"
+	for rf in "$RUNTIME_DIR"/*.metadb "$RUNTIME_DIR"/*.mmdb "$RUNTIME_DIR"/*.dat "$RUNTIME_DIR"/*.srs; do
 		[ -f "$rf" ] && [ ! -L "$rf" ] && [ -s "$rf" ] || continue
 		base="$(basename "$rf")"
 		case "$base" in
@@ -804,25 +940,62 @@ flush_reserved_mem() {
 				[ "$CFG_OVERRIDE" = "1" ] && continue
 				;;
 		esac
-		cp -f "$rf" "$CFG_STORAGE/geodata/$base.tmp" && mv -f "$CFG_STORAGE/geodata/$base.tmp" "$CFG_STORAGE/geodata/$base"
+		cp -f "$rf" "$CFG_STORAGE/geodata/$base.tmp.$$" && mv -f "$CFG_STORAGE/geodata/$base.tmp.$$" "$CFG_STORAGE/geodata/$base"
 		ln -sfn "$CFG_STORAGE/geodata/$base" "$rf"
 	done
 
-	if [ -s "$RUNTIME_DIR/cache.db" ]; then
-		cp -f "$RUNTIME_DIR/cache.db" "$CFG_STORAGE/store/cache.db.tmp" && \
-			mv -f "$CFG_STORAGE/store/cache.db.tmp" "$CFG_STORAGE/store/cache.db"
-		if [ "$CFG_RSVD_MEM" = "1" ] && [ -x "$MEM_TOOL" ]; then
-			"$MEM_TOOL" save fake "$RUNTIME_DIR/cache.db" >/dev/null 2>&1 || true
+	for cf in cache.db cache-singbox.db; do
+		if [ -s "$RUNTIME_DIR/$cf" ]; then
+			cp -f "$RUNTIME_DIR/$cf" "$CFG_STORAGE/store/${cf}.tmp.$$" && \
+				mv -f "$CFG_STORAGE/store/${cf}.tmp.$$" "$CFG_STORAGE/store/$cf"
 		fi
+		[ -s "$CFG_STORAGE/store/$cf" ] && cache_list="${cache_list:+$cache_list }$cf"
+	done
+	if [ "$CFG_RSVD_MEM" = "1" ] && [ -x "$MEM_TOOL" ] && [ -n "$cache_list" ]; then
+		local ftar="$RUNTIME_DIR/fake_pack.$$.tar.gz"
+		if tar -czf "$ftar" -C "$CFG_STORAGE/store" $cache_list 2>/dev/null; then
+			"$MEM_TOOL" save fake "$ftar" >/dev/null 2>&1 || true
+		fi
+		rm -f "$ftar"
 	fi
 
-	if [ "$CFG_RSVD_MEM" = "1" ] && [ -x "$MEM_TOOL" ] && [ -s "$CFG_PROFILE" ]; then
-		local vtar="$RUNTIME_DIR/vault_pack.tar.gz"
-		if tar -czf "$vtar" /etc/config/prism "$CFG_PROFILE" 2>/dev/null; then
+	[ -s "$CFG_MIHOMO_PROFILE" ] && vault_list="$vault_list $CFG_MIHOMO_PROFILE"
+	if [ -s "$CFG_SINGBOX_PROFILE" ] && [ "$CFG_SINGBOX_PROFILE" != "$CFG_MIHOMO_PROFILE" ]; then
+		vault_list="$vault_list $CFG_SINGBOX_PROFILE"
+	fi
+	if [ "$CFG_RSVD_MEM" = "1" ] && [ -x "$MEM_TOOL" ]; then
+		local vtar="$RUNTIME_DIR/vault_pack.$$.tar.gz"
+		if tar -czf "$vtar" $vault_list 2>/dev/null; then
 			"$MEM_TOOL" save vault "$vtar" >/dev/null 2>&1 || true
-			rm -f "$vtar"
+		fi
+		rm -f "$vtar"
+	fi
+	return 0
+}
+
+cmd_wipe_fakeip() {
+	load_uci_cfg
+	local was_running=0 restarted=0
+	if prism_core_running; then
+		was_running=1
+		/etc/init.d/prism stop </dev/null >/dev/null 2>&1 || true
+	fi
+	[ -x "$MEM_TOOL" ] && "$MEM_TOOL" wipe fake >/dev/null 2>&1 || true
+	rm -f "$RUNTIME_DIR"/cache.db "$RUNTIME_DIR"/cache.db-* "$RUNTIME_DIR"/cache.db.* \
+	      "$RUNTIME_DIR"/cache-singbox.db "$RUNTIME_DIR"/cache-singbox.db-* "$RUNTIME_DIR"/cache-singbox.db.* \
+	      "$CFG_STORAGE/store"/cache.db "$CFG_STORAGE/store"/cache.db-* "$CFG_STORAGE/store"/cache.db.* \
+	      "$CFG_STORAGE/store"/cache-singbox.db "$CFG_STORAGE/store"/cache-singbox.db-* "$CFG_STORAGE/store"/cache-singbox.db.* 2>/dev/null || true
+	if [ "$was_running" -eq 1 ] && [ "$CFG_ENABLED" = "1" ]; then
+		if /etc/init.d/prism start </dev/null >/dev/null 2>&1; then
+			restarted=1
 		fi
 	fi
+	json_init
+	json_add_boolean ok 1
+	json_add_string action "wipe_fakeip"
+	json_add_boolean restarted "$restarted"
+	json_dump
+	echo ""
 	return 0
 }
 
@@ -928,7 +1101,7 @@ append_custom_rule_item() {
 }
 
 write_runtime_yaml_to() {
-	local src_profile="$1" dst_yaml="$2"
+	local src_profile="$1" dst_yaml="$2" record_state="${3:-1}"
 	load_uci_cfg
 	mkdir -p "$(dirname "$dst_yaml")" "$RUNTIME_DIR"
 
@@ -1090,7 +1263,7 @@ EOF
 	fi
 
 	printf '  nameserver-policy:\n' >> "$out"
-	printf '    "+.msftconnecttest.com,+.msftncsi.com,ntp.*.com,time.*.com":\n' >> "$out"
+	printf '    "+.msftconnecttest.com,+.msftncsi.com,+.connectivitycheck.gstatic.com,+.captive.apple.com,+.ntp.org,ntp.*.com,time.*.com,time.*.gov,time.*.apple.com,+.stun.l.google.com,stun.*.*,stun.*.*.*":\n' >> "$out"
 	if [ "$has_cndns" -gt 0 ]; then
 		config_list_foreach config cn_dns append_yaml_direct_policy_item "$out"
 	else
@@ -1405,12 +1578,128 @@ EOF
 
 	rm -f "$crules_file"
 	mv -f "$out" "$dst_yaml"
+	[ "$record_state" = "1" ] && printf '%s\n' "$CFG_TUN_STACK" > "$RUNTIME_DIR/effective_stack" 2>/dev/null || true
+	return 0
+}
+
+append_nl_var_item() {
+	local v="${1:-}"
+	v="$(printf '%s' "$v" | tr -d '\r\n')"
+	[ -n "$v" ] || return 0
+	if [ -n "$NL_ACCUM" ]; then
+		NL_ACCUM="${NL_ACCUM}
+${v}"
+	else
+		NL_ACCUM="$v"
+	fi
+}
+
+write_runtime_singbox_json_to() {
+	local src_profile="$1" dst_json="$2" cache_file="${3:-$RUNTIME_DIR/$CFG_CACHE_NAME}" record_err="${4:-1}"
+	load_uci_cfg
+	mkdir -p "$(dirname "$dst_json")" "$RUNTIME_DIR"
+
+	if [ ! -r "$JSON_SYNTH_TOOL" ]; then
+		[ "$record_err" = "1" ] && set_last_error "missing sing-box synthesizer $JSON_SYNTH_TOOL"
+		return 1
+	fi
+	if ! command -v ucode >/dev/null 2>&1; then
+		[ "$record_err" = "1" ] && set_last_error "ucode interpreter not installed (required for sing-box config.json synthesis)"
+		return 1
+	fi
+
+	resolve_geox_urls
+	collect_acl_state
+	local ui_url eff_stack="$CFG_TUN_STACK" core_bin="" cn_dns_nl="" proxy_dns_nl="" fake_flt_nl="" crules_nl="" synth_err=""
+	ui_url="$(resolve_ui_url "$CFG_UI_TYPE" "$CFG_GH_PROXY")"
+
+	if [ "$CFG_OVERRIDE" = "1" ] && core_bin="$(resolve_core_bin_for_type singbox 2>/dev/null)"; then
+		case "$eff_stack" in
+			gvisor|mixed)
+				if ! singbox_supports_gvisor "$core_bin"; then
+					[ "$record_err" = "1" ] && log_msg "sing-box binary lacks with_gvisor; auto-coercing tun_stack '$eff_stack' -> 'system'"
+					eff_stack="system"
+				fi
+				;;
+		esac
+	fi
+
+	NL_ACCUM=""
+	config_list_foreach config cn_dns append_nl_var_item
+	cn_dns_nl="$NL_ACCUM"
+
+	NL_ACCUM=""
+	config_list_foreach config proxy_dns append_nl_var_item
+	proxy_dns_nl="$NL_ACCUM"
+
+	NL_ACCUM=""
+	config_list_foreach config fakeip_filter append_nl_var_item
+	fake_flt_nl="$NL_ACCUM"
+
+	NL_ACCUM=""
+	config_list_foreach config custom_rules append_nl_var_item
+	crules_nl="$NL_ACCUM"
+
+	local out="${dst_json}.next.$$"
+	if ! synth_err="$(
+		PRISM_PID="$$" \
+		PRISM_SRC_PROFILE="$src_profile" \
+		PRISM_DST_JSON="$out" \
+		PRISM_RUNTIME_DIR="$RUNTIME_DIR" \
+		PRISM_STORAGE_DIR="$CFG_STORAGE" \
+		PRISM_OVERRIDE="$CFG_OVERRIDE" \
+		PRISM_MODE="$CFG_MODE" \
+		PRISM_LOG_LEVEL="$CFG_LOG_LEVEL" \
+		PRISM_IPV6="$CFG_IPV6" \
+		PRISM_DATAPLANE_MODE="$CFG_DATAPLANE_MODE" \
+		PRISM_TPROXY_PORT="$CFG_TPROXY_PORT" \
+		PRISM_MIXED_PORT="$CFG_MIXED_PORT" \
+		PRISM_DNS_PORT="$CFG_DNS_PORT" \
+		PRISM_CTRL_PORT="$CFG_CTRL_PORT" \
+		PRISM_CTRL_SECRET="$CFG_CTRL_SECRET" \
+		PRISM_UI_URL="$ui_url" \
+		PRISM_ROUTING_MARK="$CFG_ROUTING_MARK" \
+		PRISM_TUN_DEV="$CFG_TUN_DEV" \
+		PRISM_TUN_STACK="$eff_stack" \
+		PRISM_TUN_MTU="$CFG_TUN_MTU" \
+		PRISM_SNIFFER="$CFG_SNIFFER" \
+		PRISM_BYPASS_CN="$CFG_BYPASS_CN" \
+		PRISM_FAKE4="${CFG_FAKE4:-198.18.0.0/15}" \
+		PRISM_FAKE6="${CFG_FAKE6:-fc00::/18}" \
+		PRISM_CACHE_FILE="$cache_file" \
+		PRISM_CN_DNS="$cn_dns_nl" \
+		PRISM_PROXY_DNS="$proxy_dns_nl" \
+		PRISM_FAKEIP_FILTER="$fake_flt_nl" \
+		PRISM_CUSTOM_RULES="$crules_nl" \
+		PRISM_ACL_WAN_MODE="$ACL_EFF_WAN_MODE" \
+		PRISM_ACL_WAN_V4="$ACL_WAN_V4_YAML" \
+		PRISM_ACL_WAN_V6="$ACL_WAN_V6_YAML" \
+		PRISM_SRS_GEOIP_URL="$EFF_SRS_GEOIP_URL" \
+		PRISM_SRS_GEOSITE_URL="$EFF_SRS_GEOSITE_URL" \
+		ucode "$JSON_SYNTH_TOOL" 2>&1
+	)"; then
+		rm -f "$out"
+		SYNTH_JSON_ERR="$(printf '%s' "$synth_err" | tr '\n' ' ' | sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//')"
+		[ "$record_err" = "1" ] && set_last_error "${SYNTH_JSON_ERR:-sing-box config.json synthesis failed}"
+		return 1
+	fi
+	mv -f "$out" "$dst_json"
+	[ "$record_err" = "1" ] && printf '%s\n' "$eff_stack" > "$RUNTIME_DIR/effective_stack" 2>/dev/null || true
 	return 0
 }
 
 generate_runtime_yaml() {
 	load_uci_cfg
-	write_runtime_yaml_to "$CFG_PROFILE" "$RUNTIME_DIR/config.yaml"
+	write_runtime_yaml_to "$CFG_MIHOMO_PROFILE" "$RUNTIME_DIR/config.yaml"
+}
+
+generate_runtime_config() {
+	load_uci_cfg
+	if [ "$CFG_CORE_TYPE" = "singbox" ]; then
+		write_runtime_singbox_json_to "$CFG_PROFILE" "$RUNTIME_DIR/config.json" "$RUNTIME_DIR/$CFG_CACHE_NAME" 1
+	else
+		write_runtime_yaml_to "$CFG_PROFILE" "$RUNTIME_DIR/config.yaml"
+	fi
 }
 
 resolve_lan_devs() {
@@ -1738,6 +2027,8 @@ emit_prism_nft_file() {
 		printf 'table inet prism\ndelete table inet prism\n\ntable inet prism {\n'
 		printf '\tset local_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }\n\t}\n'
 		printf '\tset local_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { ::/128, ::1/128, fe80::/10, fd00::/8, ff00::/8 }\n\t}\n'
+		printf '\tset dynamic_direct_v4 {\n\t\ttype ipv4_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 30m\n\t}\n'
+		printf '\tset dynamic_direct_v6 {\n\t\ttype ipv6_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 30m\n\t}\n'
 
 		if [ -n "$ACL_LAN_V4" ]; then
 			printf '\tset acl_lan_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$ACL_LAN_V4"
@@ -1802,9 +2093,23 @@ emit_prism_nft_file() {
 		fi
 
 		printf '\tchain raw_prerouting {\n\t\ttype filter hook prerouting priority raw; policy accept;\n'
-		printf '\t\tiifname "%s" counter notrack\n\t}\n' "$CFG_TUN_DEV"
+		printf '\t\tiifname "%s" counter notrack\n' "$CFG_TUN_DEV"
+		if [ "$eff_mode" = "hybrid" ] && [ "$CFG_MODE" != "direct" ]; then
+			printf '\t\tiifname { %s } ip daddr %s ip daddr != 198.18.0.0/30 meta l4proto tcp tcp dport != 53 counter notrack\n' "$lan_set" "${CFG_FAKE4:-198.18.0.0/15}"
+			if [ "$CFG_IPV6" = "1" ] && [ -n "$CFG_FAKE6" ]; then
+				printf '\t\tiifname { %s } ip6 daddr %s ip6 daddr != fdfe:dcba:9876::/126 meta l4proto tcp tcp dport != 53 counter notrack\n' "$lan_set" "$CFG_FAKE6"
+			fi
+		fi
+		printf '\t}\n'
 		printf '\tchain raw_output {\n\t\ttype filter hook output priority raw; policy accept;\n'
-		printf '\t\toifname "%s" counter notrack\n\t}\n' "$CFG_TUN_DEV"
+		printf '\t\toifname "%s" counter notrack\n' "$CFG_TUN_DEV"
+		if [ "$eff_mode" = "hybrid" ] && [ "$CFG_MODE" != "direct" ]; then
+			printf '\t\tip saddr %s ip saddr != 198.18.0.0/30 meta l4proto tcp tcp sport != 53 counter notrack\n' "${CFG_FAKE4:-198.18.0.0/15}"
+			if [ "$CFG_IPV6" = "1" ] && [ -n "$CFG_FAKE6" ]; then
+				printf '\t\tip6 saddr %s ip6 saddr != fdfe:dcba:9876::/126 meta l4proto tcp tcp sport != 53 counter notrack\n' "$CFG_FAKE6"
+			fi
+		fi
+		printf '\t}\n'
 
 		printf '\tchain prerouting {\n\t\ttype filter hook prerouting priority mangle; policy accept;\n'
 		printf '\t\tiifname != { %s } return\n' "$lan_set"
@@ -1857,18 +2162,23 @@ emit_prism_nft_file() {
 		elif [ "$ACL_EFF_WAN_MODE" = "whitelist" ]; then
 			printf '\t\tjump wan_wl_mangle\n'
 		fi
+		printf '\t\tct mark %s meta mark set %s accept\n' "$FWMARK_HEX" "$FWMARK_HEX"
 		if [ "$ACL_EFF_WAN_MODE" != "whitelist" ] && [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ]; then
 			[ -s "$CFG_STORAGE/cn_ipv4.txt" ] && printf '\t\tip daddr @cn_v4 return\n'
 			[ "$CFG_IPV6" = "1" ] && [ -s "$CFG_STORAGE/cn_ipv6.txt" ] && printf '\t\tip6 daddr @cn_v6 return\n'
+		fi
+		if [ "$ACL_EFF_WAN_MODE" != "whitelist" ] && [ "$CFG_MODE" != "global" ]; then
+			printf '\t\tip daddr @dynamic_direct_v4 return\n'
+			[ "$CFG_IPV6" = "1" ] && printf '\t\tip6 daddr @dynamic_direct_v6 return\n'
 		fi
 		if [ "$eff_mode" = "hybrid" ]; then
 			printf '\t\tmeta nfproto ipv4 meta l4proto tcp tproxy ip to :%s meta mark set %s accept\n' "$CFG_TPROXY_PORT" "$TPROXY_FWMARK_HEX"
 			if [ "$CFG_IPV6" = "1" ]; then
 				printf '\t\tmeta nfproto ipv6 meta l4proto tcp tproxy ip6 to :%s meta mark set %s accept\n' "$CFG_TPROXY_PORT" "$TPROXY_FWMARK_HEX"
 			fi
-			printf '\t\tmeta l4proto { udp, icmp, ipv6-icmp } meta mark set %s\n' "$FWMARK_HEX"
+			printf '\t\tmeta l4proto { udp, icmp, ipv6-icmp } meta mark set %s ct mark set %s\n' "$FWMARK_HEX" "$FWMARK_HEX"
 		else
-			printf '\t\tmeta l4proto { tcp, udp, icmp, ipv6-icmp } meta mark set %s\n' "$FWMARK_HEX"
+			printf '\t\tmeta l4proto { tcp, udp, icmp, ipv6-icmp } meta mark set %s ct mark set %s\n' "$FWMARK_HEX" "$FWMARK_HEX"
 		fi
 		printf '\t}\n'
 
@@ -2173,7 +2483,10 @@ teardown_dataplane() {
 
 prepare_locked() {
 	hydrate_reserved_mem
-	generate_runtime_yaml
+	if ! generate_runtime_config; then
+		with_fw4_lock remove_fw4_include_files || remove_fw4_include_files
+		return 1
+	fi
 	if [ "$CFG_ENABLED" = "1" ]; then
 		if [ "$CFG_DNS_HIJACK" = "1" ]; then
 			if ! check_flowproxy_conflict; then
@@ -2200,7 +2513,7 @@ cmd_sync_cron() {
 }
 
 is_tun_dataplane_ready() {
-	local pid="$1" lwait="${2:-0}" flags="0x0" addr4="" addr6=""
+	local pid="$1" lwait="${2:-0}" flags="0x0" addr4="" addr6="" eff_stack=""
 	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
 	[ -r "/sys/class/net/$CFG_TUN_DEV/ifindex" ] || return 1
 	flags="$(cat "/sys/class/net/$CFG_TUN_DEV/flags" 2>/dev/null || echo 0x0)"
@@ -2220,8 +2533,9 @@ is_tun_dataplane_ready() {
 	# For sing-tun system/mixed stack with generated config, wait up to ~3s (15 ticks)
 	# for local loopback TCP listeners (198.18.0.1 and fdfe:dcba:9876::1) to enter
 	# TCP_LISTEN (0A) so the very first redirected SYN never hits sk == NULL.
+	eff_stack="$(cat "$RUNTIME_DIR/effective_stack" 2>/dev/null || printf '%s' "$CFG_TUN_STACK")"
 	if [ "$CFG_OVERRIDE" = "1" ] && [ "$lwait" -lt 15 ]; then
-		case "$CFG_TUN_STACK" in
+		case "$eff_stack" in
 			system|mixed)
 				if [ -r /proc/net/tcp ]; then
 					awk 'NR>1 && $4=="0A" && ($2 ~ /^(010012C6|C6120001):/) { found=1; exit } END { exit (found ? 0 : 1) }' /proc/net/tcp 2>/dev/null || return 1
@@ -2250,7 +2564,7 @@ cmd_post_up() {
 
 	load_uci_cfg
 	local ticks=0 lwait=0 pid="" idx="" seen_pid=0 fw_tries=0
-	log_msg "post-up: waiting for TUN interface $CFG_TUN_DEV"
+	log_msg "post-up: waiting for TUN interface $CFG_TUN_DEV (core=$CFG_CORE_LABEL)"
 	while [ "$ticks" -lt 600 ]; do
 		pid="$(prism_core_pid)"
 		[ -n "$pid" ] && seen_pid=1
@@ -2273,13 +2587,13 @@ cmd_post_up() {
 			lwait=0
 		fi
 		if [ -z "$pid" ] && { { [ "$seen_pid" -eq 1 ] && [ $((ticks % 25)) -eq 15 ]; } || [ "$ticks" -ge 100 ]; }; then
-			set_last_error "mihomo core exited before creating $CFG_TUN_DEV (check logs for YAML/GeoIP/TUN error)"
+			set_last_error "${CFG_CORE_LABEL} core exited before creating $CFG_TUN_DEV (check logs for config/rule-set/TUN error)"
 			return 1
 		fi
 		short_sleep
 		ticks=$((ticks + 1))
 	done
-	set_last_error "timeout (120s) waiting for TUN $CFG_TUN_DEV (core may be blocked downloading GeoIP/rules or TUN creation failed)"
+	set_last_error "timeout (120s) waiting for TUN $CFG_TUN_DEV (${CFG_CORE_LABEL} may be blocked downloading rules or TUN creation failed)"
 	return 1
 }
 
@@ -2341,23 +2655,95 @@ cmd_fw_heal() {
 	return "$rc"
 }
 
+detect_profile_format() {
+	local p="${1:-$CFG_PROFILE}"
+	case "$p" in
+		*.json) printf 'json\n' ;;
+		*.yaml|*.yml) printf 'yaml\n' ;;
+		*)
+			if [ "${CFG_CORE_TYPE:-mihomo}" = "singbox" ]; then
+				printf 'json\n'
+			else
+				printf 'yaml\n'
+			fi
+			;;
+	esac
+}
+
+validate_json_profile_structure() {
+	local f="$1"
+	[ -s "$f" ] || return 1
+	if command -v ucode >/dev/null 2>&1; then
+		ucode -e '
+			import * as fs from "fs";
+			let raw = fs.readfile(ARGV[0]);
+			if (!raw) exit(1);
+			if (substr(raw, 0, 3) == "\xef\xbb\xbf") raw = substr(raw, 3);
+			let doc = json(raw);
+			if (type(doc) != "object") exit(1);
+			if (type(doc.outbounds) != "array" && type(doc.endpoints) != "array") exit(1);
+			exit(0);
+		' -- "$f" >/dev/null 2>&1
+		return $?
+	fi
+	if command -v jsonfilter >/dev/null 2>&1; then
+		jsonfilter -i "$f" -e '@.outbounds[0]' >/dev/null 2>&1 && return 0
+	fi
+	return 1
+}
+
+resolve_core_bin_for_type() {
+	local want_type="${1:-$CFG_CORE_TYPE}" c
+	if [ "$want_type" = "singbox" ]; then
+		for c in "$CFG_SINGBOX_CORE_PATH" "/etc/prism/core/sing-box" "/usr/bin/sing-box" "/usr/sbin/sing-box"; do
+			if [ -n "$c" ] && [ -x "$c" ]; then
+				printf '%s\n' "$c"
+				return 0
+			fi
+		done
+	else
+		for c in "$CFG_MIHOMO_CORE_PATH" "/etc/prism/core/mihomo" "/usr/bin/mihomo" "/usr/sbin/mihomo"; do
+			if [ -n "$c" ] && [ -x "$c" ]; then
+				printf '%s\n' "$c"
+				return 0
+			fi
+		done
+	fi
+	return 1
+}
+
 cmd_update_sub() {
 	load_uci_cfg
 	[ -n "$CFG_SUB_URL" ] || {
 		json_error "subscription URL is empty"
 		return 1
 	}
+	local sub_url=""
+	if ! sub_url="$(normalize_http_url "$CFG_SUB_URL")"; then
+		json_error "invalid subscription URL (must start with http:// or https://)"
+		return 1
+	fi
 	mkdir -p "$RUNTIME_DIR" "$(dirname "$CFG_PROFILE")"
-	local tmp="$RUNTIME_DIR/sub.yaml.tmp.$$"
-	if ! fetch_url "$CFG_SUB_URL" "$tmp" "$CFG_SUB_UA"; then
+	local tmp="$RUNTIME_DIR/sub.dl.tmp.$$" fmt
+	fmt="$(detect_profile_format "$CFG_PROFILE")"
+	if ! fetch_url "$sub_url" "$tmp" "$CFG_SUB_UA"; then
 		rm -f "$tmp"
 		json_error "download failed"
 		return 1
 	fi
-	if ! grep -Eq '^(proxies|proxy-providers|proxy-groups):' "$tmp"; then
-		rm -f "$tmp"
-		json_error "downloaded file is not a valid Mihomo YAML profile"
-		return 1
+	tr -d '\r' < "$tmp" > "${tmp}.clean.$$" && mv -f "${tmp}.clean.$$" "$tmp"
+	if [ "$fmt" = "json" ]; then
+		if ! validate_json_profile_structure "$tmp"; then
+			rm -f "$tmp"
+			json_error "downloaded file is not a valid sing-box JSON profile (missing outbounds array)"
+			return 1
+		fi
+	else
+		if ! grep -Eq '^[[:space:]]*(proxies|proxy-providers|proxy-groups|rules)[[:space:]]*:' "$tmp"; then
+			rm -f "$tmp"
+			json_error "downloaded file is not a valid Mihomo YAML profile"
+			return 1
+		fi
 	fi
 	mv -f "$tmp" "$CFG_PROFILE"
 	flush_reserved_mem
@@ -2371,6 +2757,7 @@ cmd_update_sub() {
 	json_add_boolean ok 1
 	json_add_string profile "$CFG_PROFILE"
 	json_add_string path "$CFG_PROFILE"
+	json_add_string format "$fmt"
 	json_add_int bytes "$(file_size_bytes "$CFG_PROFILE")"
 	json_add_boolean reloaded "$reloaded"
 	json_dump
@@ -2380,13 +2767,17 @@ cmd_update_sub() {
 
 cmd_apply_profile() {
 	load_uci_cfg
-	local stage_file="${1:-}" req_path="${2:-}" reload_flag="${3:-0}" target_path="" reloaded=0
+	local stage_file="${1:-}" req_path="${2:-}" reload_flag="${3:-0}" target_path="" fmt="" reloaded=0
 	if [ -z "$stage_file" ] || [ ! -f "$stage_file" ]; then
 		json_error "staged profile file not found"
 		return 1
 	fi
 	case "$stage_file" in
-		/tmp/prism_profile_stage.yaml) ;;
+		*..*|*[[:space:]]*)
+			json_error "invalid staging file path"
+			return 1
+			;;
+		/tmp/prism_profile_stage.yaml|/tmp/prism_profile_stage.json|/tmp/prism_profile_stage.[0-9]*.yaml|/tmp/prism_profile_stage.[0-9]*.json) ;;
 		*)
 			rm -f "$stage_file" 2>/dev/null || true
 			json_error "invalid staging file path"
@@ -2404,10 +2795,19 @@ cmd_apply_profile() {
 		return 1
 	fi
 	tr -d '\r' < "$stage_file" > "${stage_file}.clean.$$" && mv -f "${stage_file}.clean.$$" "$stage_file"
-	if ! grep -Eq '^[[:space:]]*(proxies|proxy-providers|proxy-groups|rules)[[:space:]]*:' "$stage_file"; then
-		rm -f "$stage_file"
-		json_error "invalid YAML profile: missing proxies / proxy-providers / rules section"
-		return 1
+	fmt="$(detect_profile_format "$target_path")"
+	if [ "$fmt" = "json" ]; then
+		if ! validate_json_profile_structure "$stage_file"; then
+			rm -f "$stage_file"
+			json_error "invalid sing-box JSON profile: syntax error or missing outbounds array"
+			return 1
+		fi
+	else
+		if ! grep -Eq '^[[:space:]]*(proxies|proxy-providers|proxy-groups|rules)[[:space:]]*:' "$stage_file"; then
+			rm -f "$stage_file"
+			json_error "invalid YAML profile: missing proxies / proxy-providers / rules section"
+			return 1
+		fi
 	fi
 
 	mkdir -p "$(dirname "$target_path")"
@@ -2429,6 +2829,7 @@ cmd_apply_profile() {
 	json_init
 	json_add_boolean ok 1
 	json_add_string path "$target_path"
+	json_add_string format "$fmt"
 	json_add_int bytes "$(file_size_bytes "$target_path")"
 	json_add_boolean reloaded "$reloaded"
 	json_dump
@@ -2438,40 +2839,105 @@ cmd_apply_profile() {
 
 cmd_validate_profile() {
 	load_uci_cfg
-	local req_path="${1:-}" target_path="" core_bin="" test_dir="$RUNTIME_DIR/validate.$$" out="" rc=0
+	local req_path="${1:-}" stage_src="${2:-}" target_path="" src_file="" fmt="" core_bin="" test_dir="$RUNTIME_DIR/validate.$$" out="" rc=0 cleanup_stage=0
 	if ! target_path="$(safe_profile_target_path "$req_path")"; then
+		[ -n "$stage_src" ] && rm -f "$stage_src" 2>/dev/null || true
 		json_error "invalid profile path"
 		return 1
 	fi
-	if [ ! -s "$target_path" ]; then
-		json_error "profile file does not exist or is empty"
-		return 1
+	if [ -n "$stage_src" ]; then
+		case "$stage_src" in
+			*..*|*[[:space:]]*)
+				json_error "invalid staging file path"
+				return 1
+				;;
+			/tmp/prism_profile_stage.yaml|/tmp/prism_profile_stage.json|/tmp/prism_profile_stage.[0-9]*.yaml|/tmp/prism_profile_stage.[0-9]*.json)
+				cleanup_stage=1
+				;;
+			*)
+				json_error "invalid staging file path"
+				return 1
+				;;
+		esac
+		if [ ! -s "$stage_src" ]; then
+			rm -f "$stage_src" 2>/dev/null || true
+			json_error "staged profile content is empty"
+			return 1
+		fi
+		tr -d '\r' < "$stage_src" > "${stage_src}.clean.$$" && mv -f "${stage_src}.clean.$$" "$stage_src"
+		src_file="$stage_src"
+	else
+		if [ ! -s "$target_path" ]; then
+			json_error "profile file does not exist or is empty"
+			return 1
+		fi
+		src_file="$target_path"
 	fi
-	if ! grep -Eq '^[[:space:]]*(proxies|proxy-providers|proxy-groups|rules)[[:space:]]*:' "$target_path"; then
-		json_error "YAML structure check failed: missing proxies/rules keys"
-		return 1
+	fmt="$(detect_profile_format "$target_path")"
+	if [ "$fmt" = "json" ]; then
+		if ! validate_json_profile_structure "$src_file"; then
+			[ "$cleanup_stage" -eq 1 ] && rm -f "$stage_src" 2>/dev/null || true
+			json_error "JSON structure check failed: invalid JSON syntax or missing outbounds array"
+			return 1
+		fi
+		mkdir -p "$test_dir"
+		ln -sfn "$CFG_STORAGE/ui" "$test_dir/ui"
+		local gf
+		for gf in "$CFG_STORAGE/geodata"/*.srs "$CFG_STORAGE/geodata"/*.db \
+		          "$RUNTIME_DIR"/*.srs "$RUNTIME_DIR"/*.db; do
+			[ -s "$gf" ] || continue
+			ln -sfn "$gf" "$test_dir/$(basename "$gf")"
+		done
+		SYNTH_JSON_ERR=""
+		if ! write_runtime_singbox_json_to "$src_file" "$test_dir/config.json" "$test_dir/cache-singbox.db" 0; then
+			[ "$cleanup_stage" -eq 1 ] && rm -f "$stage_src" 2>/dev/null || true
+			rm -rf "$test_dir"
+			json_error "${SYNTH_JSON_ERR:-sing-box runtime config.json synthesis failed}"
+			return 1
+		fi
+		[ "$cleanup_stage" -eq 1 ] && rm -f "$stage_src" 2>/dev/null || true
+		if ! core_bin="$(resolve_core_bin_for_type singbox)"; then
+			rm -rf "$test_dir"
+			json_init
+			json_add_boolean ok 1
+			json_add_boolean core_checked 0
+			json_add_string message "sing-box JSON & ucode runtime synthesis valid (install sing-box core binary for full 'sing-box check' verification)"
+			json_dump
+			echo ""
+			return 0
+		fi
+		out="$(MIHOMO_NO_HW_SEC=1 SINGBOX_NO_HW_SEC=1 PRISM_NO_HW_SEC=1 "$core_bin" check -D "$test_dir" -c "$test_dir/config.json" 2>&1)" || rc=$?
+		rm -rf "$test_dir"
+		[ "$rc" -eq 0 ] && [ -z "$out" ] && out="sing-box check passed (configuration valid)"
+	else
+		if ! grep -Eq '^[[:space:]]*(proxies|proxy-providers|proxy-groups|rules)[[:space:]]*:' "$src_file"; then
+			[ "$cleanup_stage" -eq 1 ] && rm -f "$stage_src" 2>/dev/null || true
+			json_error "YAML structure check failed: missing proxies/rules keys"
+			return 1
+		fi
+		if ! core_bin="$(resolve_core_bin_for_type mihomo)"; then
+			[ "$cleanup_stage" -eq 1 ] && rm -f "$stage_src" 2>/dev/null || true
+			json_init
+			json_add_boolean ok 1
+			json_add_boolean core_checked 0
+			json_add_string message "YAML basic structure valid (install core binary for full mihomo -t syntax verification)"
+			json_dump
+			echo ""
+			return 0
+		fi
+		mkdir -p "$test_dir"
+		ln -sfn "$CFG_STORAGE/ui" "$test_dir/ui"
+		local gf
+		for gf in "$CFG_STORAGE/geodata"/*.metadb "$CFG_STORAGE/geodata"/*.mmdb "$CFG_STORAGE/geodata"/*.dat \
+		          "$RUNTIME_DIR"/*.metadb "$RUNTIME_DIR"/*.mmdb "$RUNTIME_DIR"/*.dat; do
+			[ -s "$gf" ] || continue
+			ln -sfn "$gf" "$test_dir/$(basename "$gf")"
+		done
+		write_runtime_yaml_to "$src_file" "$test_dir/config.yaml" 0
+		[ "$cleanup_stage" -eq 1 ] && rm -f "$stage_src" 2>/dev/null || true
+		out="$(MIHOMO_NO_HW_SEC=1 "$core_bin" -t -d "$test_dir" -f "$test_dir/config.yaml" 2>&1)" || rc=$?
+		rm -rf "$test_dir"
 	fi
-	if ! core_bin="$(resolve_core_bin)"; then
-		json_init
-		json_add_boolean ok 1
-		json_add_boolean core_checked 0
-		json_add_string message "YAML basic structure valid (install core binary for full mihomo -t syntax verification)"
-		json_dump
-		echo ""
-		return 0
-	fi
-
-	mkdir -p "$test_dir"
-	ln -sfn "$CFG_STORAGE/ui" "$test_dir/ui"
-	local gf
-	for gf in "$CFG_STORAGE/geodata"/*.metadb "$CFG_STORAGE/geodata"/*.mmdb "$CFG_STORAGE/geodata"/*.dat \
-	          "$RUNTIME_DIR"/*.metadb "$RUNTIME_DIR"/*.mmdb "$RUNTIME_DIR"/*.dat; do
-		[ -s "$gf" ] || continue
-		ln -sfn "$gf" "$test_dir/$(basename "$gf")"
-	done
-	write_runtime_yaml_to "$target_path" "$test_dir/config.yaml"
-	out="$(MIHOMO_NO_HW_SEC=1 "$core_bin" -t -d "$test_dir" -f "$test_dir/config.yaml" 2>&1)" || rc=$?
-	rm -rf "$test_dir"
 
 	json_init
 	json_add_boolean ok "$( [ "$rc" -eq 0 ] && echo 1 || echo 0 )"
@@ -2563,6 +3029,45 @@ cmd_update_geodata() {
 	resolve_geox_urls
 	mkdir -p "$RUNTIME_DIR" "$CFG_STORAGE/geodata"
 
+	if [ "$CFG_CORE_TYPE" = "singbox" ] || [ "$req_mode" = "srs" ]; then
+		local item name url tmp ok_cnt=0 fail_list="" geo_sz=0 site_sz=0
+		for item in "geoip-cn.srs|${EFF_SRS_GEOIP_URL}" "geosite-cn.srs|${EFF_SRS_GEOSITE_URL}"; do
+			name="${item%%|*}"
+			url="${item#*|}"
+			tmp="$RUNTIME_DIR/${name}.tmp.$$"
+			if fetch_url "$url" "$tmp" "prism-geodata/2.0" 2>/dev/null && \
+			   ! is_html_error_payload "$tmp" && \
+			   [ "$(file_size_bytes "$tmp")" -gt 512 ]; then
+				mv -f "$tmp" "$CFG_STORAGE/geodata/$name"
+				ln -sfn "$CFG_STORAGE/geodata/$name" "$RUNTIME_DIR/$name"
+				if [ "$name" = "geosite-cn.srs" ]; then
+					site_sz="$(file_size_bytes "$CFG_STORAGE/geodata/$name")"
+				else
+					geo_sz="$(file_size_bytes "$CFG_STORAGE/geodata/$name")"
+				fi
+				ok_cnt=$((ok_cnt + 1))
+			else
+				rm -f "$tmp"
+				fail_list="${fail_list:+$fail_list, }$name"
+			fi
+		done
+		if [ "$ok_cnt" -eq 0 ]; then
+			json_error "failed to download sing-box .srs rule-sets (${fail_list:-check URL or network})"
+			return 1
+		fi
+		log_msg "updated sing-box .srs rule-sets (ok=$ok_cnt${fail_list:+, failed=$fail_list})"
+		json_init
+		json_add_boolean ok 1
+		json_add_int updated "$ok_cnt"
+		json_add_string failed "$fail_list"
+		json_add_string geoip_file "geoip-cn.srs"
+		json_add_int geoip_bytes "$geo_sz"
+		json_add_int geosite_bytes "$site_sz"
+		json_dump
+		echo ""
+		return 0
+	fi
+
 	if [ "$EFF_GEODATA_MODE" = "true" ]; then
 		rm -f "$CFG_STORAGE/geodata/geoip-lite.metadb" "$RUNTIME_DIR/geoip-lite.metadb" 2>/dev/null || true
 	else
@@ -2571,13 +3076,13 @@ cmd_update_geodata() {
 			"$RUNTIME_DIR/geoip.dat" "$RUNTIME_DIR/GeoIP.dat" "$RUNTIME_DIR/geoip-lite.metadb" 2>/dev/null || true
 	fi
 
-	local items="${EFF_GEOIP_FILE}|${EFF_GEOIP_URL}"
+	set -- "${EFF_GEOIP_FILE}|${EFF_GEOIP_URL}"
 	if [ "$req_mode" = "all" ] || [ -n "$CFG_GEOSITE_URL" ] || profile_uses_geosite "$CFG_PROFILE"; then
-		items="$items GeoSite.dat|${EFF_GEOSITE_URL}"
+		set -- "$@" "GeoSite.dat|${EFF_GEOSITE_URL}"
 	fi
 
 	local item name url tmp ok_cnt=0 fail_list="" geo_sz=0 site_sz=0
-	for item in $items; do
+	for item in "$@"; do
 		name="${item%%|*}"
 		url="${item#*|}"
 		tmp="$RUNTIME_DIR/${name}.tmp.$$"
@@ -2622,16 +3127,19 @@ cmd_list_profiles() {
 	ensure_bootstrap_profile "$CFG_PROFILE"
 	json_init
 	json_add_boolean ok 1
+	json_add_string core_type "$CFG_CORE_TYPE"
 	json_add_string active_profile "$CFG_PROFILE"
 	json_add_array profiles
-	local f b sz
-	for f in "$CFG_STORAGE/profiles"/*.yaml "$CFG_STORAGE/profiles"/*.yml; do
+	local f b sz fmt
+	for f in "$CFG_STORAGE/profiles"/*.yaml "$CFG_STORAGE/profiles"/*.yml "$CFG_STORAGE/profiles"/*.json; do
 		[ -f "$f" ] || continue
 		b="$(basename "$f")"
 		sz="$(file_size_bytes "$f")"
+		fmt="$(detect_profile_format "$f")"
 		json_add_object ""
 		json_add_string name "$b"
 		json_add_string path "$f"
+		json_add_string format "$fmt"
 		json_add_int bytes "$sz"
 		json_close_object
 	done
@@ -2642,17 +3150,18 @@ cmd_list_profiles() {
 
 cmd_delete_profile() {
 	load_uci_cfg
-	local req_path="${1:-}" target=""
+	local req_path="${1:-}" target="" bname=""
 	if ! target="$(safe_profile_target_path "$req_path")"; then
 		json_error "invalid profile path"
 		return 1
 	fi
-	if [ "$target" = "$CFG_PROFILE" ]; then
-		json_error "cannot delete currently active profile"
+	if [ "$target" = "$CFG_PROFILE" ] || [ "$target" = "$CFG_MIHOMO_PROFILE" ] || [ "$target" = "$CFG_SINGBOX_PROFILE" ]; then
+		json_error "cannot delete an active profile"
 		return 1
 	fi
-	if [ "$(basename "$target")" = "default.yaml" ]; then
-		json_error "default.yaml is reserved and cannot be deleted"
+	bname="$(basename "$target")"
+	if [ "$bname" = "default.yaml" ] || [ "$bname" = "default.json" ]; then
+		json_error "$bname is reserved and cannot be deleted"
 		return 1
 	fi
 	rm -f "$target"
@@ -2746,6 +3255,47 @@ find_elf_in_dir() {
 	done
 }
 
+probe_gzip_magic4() {
+	local src="$1" m=""
+	command -v hexdump >/dev/null 2>&1 || return 1
+	if command -v gzip >/dev/null 2>&1; then
+		m="$(gzip -dc < "$src" 2>/dev/null | dd bs=1 count=4 2>/dev/null | hexdump -v -n 4 -e '1/1 "%02x"' 2>/dev/null || true)"
+	elif command -v gunzip >/dev/null 2>&1; then
+		m="$(gunzip -c < "$src" 2>/dev/null | dd bs=1 count=4 2>/dev/null | hexdump -v -n 4 -e '1/1 "%02x"' 2>/dev/null || true)"
+	elif command -v zcat >/dev/null 2>&1; then
+		m="$(zcat < "$src" 2>/dev/null | dd bs=1 count=4 2>/dev/null | hexdump -v -n 4 -e '1/1 "%02x"' 2>/dev/null || true)"
+	fi
+	printf '%s' "$m"
+}
+
+stream_untar_gzip() {
+	local src="$1" dst_dir="$2"
+	local err_file="${dst_dir}/.gzerr" err_msg=""
+	DECOMPRESS_ERR=""
+	mkdir -p "$dst_dir"
+	rm -f "$err_file"
+	if command -v gzip >/dev/null 2>&1; then
+		if gzip -t < "$src" 2>"$err_file" && ( gzip -dc < "$src" 2>/dev/null | tar -xf - -C "$dst_dir" 2>/dev/null ); then
+			rm -f "$err_file"
+			return 0
+		fi
+	elif command -v gunzip >/dev/null 2>&1; then
+		if gunzip -t < "$src" 2>"$err_file" && ( gunzip -c < "$src" 2>/dev/null | tar -xf - -C "$dst_dir" 2>/dev/null ); then
+			rm -f "$err_file"
+			return 0
+		fi
+	elif command -v zcat >/dev/null 2>&1; then
+		if ( zcat < "$src" 2>"$err_file" | tar -xf - -C "$dst_dir" 2>/dev/null ); then
+			rm -f "$err_file"
+			return 0
+		fi
+	fi
+	err_msg="$(tr '\r\n' ' ' < "$err_file" 2>/dev/null | sed 's/[[:space:]][[:space:]]*/ /g;s/^ //;s/ $//' || true)"
+	rm -f "$err_file"
+	DECOMPRESS_ERR="${err_msg:-corrupted .tar.gz archive or tar extraction failed}"
+	return 1
+}
+
 extract_core_archive() {
 	local src_file="$1" work_dir="$2"
 	local magic8="" magic4="" inner_magic="" cand_bin="" head_txt=""
@@ -2764,28 +3314,20 @@ extract_core_archive() {
 	magic4="$(printf '%s' "$magic8" | cut -c1-4)"
 
 	if [ "$magic4" = "1f8b" ]; then
-		local gunzip_out="$work_dir/decompressed.bin"
-		if ! decompress_gzip "$src_file" "$gunzip_out"; then
-			rm -f "$src_file" "$gunzip_out"
-			EXTRACT_CORE_ERR="gzip decompression failed (${DECOMPRESS_ERR:-corrupted .gz archive or insufficient space})"
-			return 1
-		fi
-		rm -f "$src_file"
-		if command -v hexdump >/dev/null 2>&1; then
-			inner_magic="$(hexdump -v -n 4 -e '1/1 "%02x"' "$gunzip_out" 2>/dev/null || true)"
-		fi
+		inner_magic="$(probe_gzip_magic4 "$src_file" || true)"
 		if [ "$inner_magic" = "7f454c46" ]; then
+			local gunzip_out="$work_dir/decompressed.bin"
+			if ! decompress_gzip "$src_file" "$gunzip_out"; then
+				rm -f "$src_file" "$gunzip_out"
+				EXTRACT_CORE_ERR="gzip decompression failed (${DECOMPRESS_ERR:-corrupted .gz archive or insufficient space})"
+				return 1
+			fi
+			rm -f "$src_file"
 			EXTRACT_CORE_BIN="$gunzip_out"
 			return 0
 		fi
-		if tar -tf "$gunzip_out" >/dev/null 2>&1; then
-			mkdir -p "$work_dir/tar_ext"
-			if ! tar -xf "$gunzip_out" -C "$work_dir/tar_ext" 2>/dev/null; then
-				rm -f "$gunzip_out"
-				EXTRACT_CORE_ERR="tar archive extraction failed"
-				return 1
-			fi
-			rm -f "$gunzip_out"
+		if stream_untar_gzip "$src_file" "$work_dir/tar_ext"; then
+			rm -f "$src_file"
 			cand_bin="$(find_elf_in_dir "$work_dir/tar_ext" | head -n 1 || true)"
 			if [ -z "$cand_bin" ]; then
 				EXTRACT_CORE_ERR="no Linux ELF executable found inside .tar.gz archive"
@@ -2794,6 +3336,13 @@ extract_core_archive() {
 			EXTRACT_CORE_BIN="$cand_bin"
 			return 0
 		fi
+		local gunzip_out="$work_dir/decompressed.bin"
+		if ! decompress_gzip "$src_file" "$gunzip_out"; then
+			rm -f "$src_file" "$gunzip_out"
+			EXTRACT_CORE_ERR="gzip decompression failed (${DECOMPRESS_ERR:-corrupted .gz archive or insufficient space})"
+			return 1
+		fi
+		rm -f "$src_file"
 		EXTRACT_CORE_BIN="$gunzip_out"
 		return 0
 	elif [ "$magic8" = "7f454c46" ]; then
@@ -2859,8 +3408,49 @@ extract_core_archive() {
 	fi
 }
 
+resolve_target_core_context() {
+	local req="${1:-}"
+	case "$req" in
+		singbox|sing-box)
+			WANT_CORE_TYPE="singbox"
+			WANT_CORE_PATH="${CFG_SINGBOX_CORE_PATH:-/etc/prism/core/sing-box}"
+			WANT_GH_REPO="${CFG_SINGBOX_GH_REPO:-v62p7w24s9-pixel/sing-box-zte}"
+			;;
+		mihomo)
+			WANT_CORE_TYPE="mihomo"
+			WANT_CORE_PATH="${CFG_MIHOMO_CORE_PATH:-/etc/prism/core/mihomo}"
+			WANT_GH_REPO="${CFG_MIHOMO_GH_REPO:-v62p7w24s9-pixel/mihomo-zte}"
+			;;
+		*)
+			WANT_CORE_TYPE="$CFG_CORE_TYPE"
+			WANT_CORE_PATH="$CFG_CORE_PATH"
+			WANT_GH_REPO="$CFG_GH_REPO"
+			;;
+	esac
+}
+
+detect_elf_core_type() {
+	local bin="$1" out=""
+	DETECTED_CORE_TYPE=""
+	[ -s "$bin" ] || return 1
+	chmod 0755 "$bin" 2>/dev/null || return 1
+	out="$(MIHOMO_NO_HW_SEC=1 SINGBOX_NO_HW_SEC=1 PRISM_NO_HW_SEC=1 "$bin" -v 2>&1)" || out=""
+	if [ -z "$out" ] || printf '%s\n' "$out" | grep -Eiq '(unknown flag|unknown shorthand|flag provided but not defined)'; then
+		out="$(MIHOMO_NO_HW_SEC=1 SINGBOX_NO_HW_SEC=1 PRISM_NO_HW_SEC=1 "$bin" version 2>&1)" || out=""
+	fi
+	if printf '%s\n' "$out" | grep -Eq '^sing-box version'; then
+		DETECTED_CORE_TYPE="singbox"
+		return 0
+	fi
+	if printf '%s\n' "$out" | grep -Eq '^(Mihomo|Clash)'; then
+		DETECTED_CORE_TYPE="mihomo"
+		return 0
+	fi
+	return 1
+}
+
 verify_and_stage_core_elf() {
-	local cand_bin="$1" target_bin="$2" move_in_place="${3:-0}"
+	local cand_bin="$1" target_bin="$2" move_in_place="${3:-0}" expect_type="${4:-$CFG_CORE_TYPE}"
 	local hdr20 magic8 cls_end arch_le target_dir avail_kb exist_kb need_kb stage_bin ver_out ver_line
 
 	if [ ! -s "$cand_bin" ]; then
@@ -2912,16 +3502,29 @@ verify_and_stage_core_elf() {
 		fi
 	fi
 	chmod 0755 "$stage_bin"
-	if ! ver_out="$(MIHOMO_NO_HW_SEC=1 "$stage_bin" -v 2>&1)"; then
+	ver_out="$(MIHOMO_NO_HW_SEC=1 SINGBOX_NO_HW_SEC=1 PRISM_NO_HW_SEC=1 "$stage_bin" -v 2>&1)" || ver_out=""
+	if [ -z "$ver_out" ] || printf '%s\n' "$ver_out" | grep -Eiq '(unknown flag|unknown shorthand|flag provided but not defined)'; then
+		if ! ver_out="$(MIHOMO_NO_HW_SEC=1 SINGBOX_NO_HW_SEC=1 PRISM_NO_HW_SEC=1 "$stage_bin" version 2>&1)"; then
+			rm -f "$stage_bin"
+			STAGE_CORE_ERR="core executable self-test (-v / version) failed on this router"
+			return 1
+		fi
+	fi
+	if [ "$expect_type" = "singbox" ] && printf '%s\n' "$ver_out" | grep -Eq '^(Mihomo|Clash)'; then
 		rm -f "$stage_bin"
-		STAGE_CORE_ERR="core executable self-test (-v) failed on this router"
+		STAGE_CORE_ERR="core type mismatch: target slot is sing-box, but binary is Mihomo"
 		return 1
 	fi
-	ver_line="$(printf '%s\n' "$ver_out" | grep -E '^(Mihomo|Clash)' | head -n 1 || true)"
+	if [ "$expect_type" = "mihomo" ] && printf '%s\n' "$ver_out" | grep -Eq '^sing-box version'; then
+		rm -f "$stage_bin"
+		STAGE_CORE_ERR="core type mismatch: target slot is Mihomo, but binary is sing-box"
+		return 1
+	fi
+	ver_line="$(printf '%s\n' "$ver_out" | grep -E '^(Mihomo|Clash|sing-box version)' | head -n 1 || true)"
 	[ -n "$ver_line" ] || ver_line="$(printf '%s\n' "$ver_out" | head -n 1 || true)"
 	if [ -z "$ver_line" ]; then
 		rm -f "$stage_bin"
-		STAGE_CORE_ERR="core executable self-test (-v) produced empty output"
+		STAGE_CORE_ERR="core executable self-test (-v / version) produced empty output"
 		return 1
 	fi
 	if ! mv -f "$stage_bin" "$target_bin" 2>/dev/null; then
@@ -2937,7 +3540,7 @@ verify_and_stage_core_elf() {
 cmd_install_core() {
 	load_uci_cfg
 	mkdir -p "$RUNTIME_DIR"
-	local src_file="${1:-}" orig_name="${2:-}" restart_flag="${3:-0}"
+	local src_file="${1:-}" orig_name="${2:-}" restart_flag="${3:-0}" req_type="${4:-auto}"
 	local target_bin="" target_dir="" work_dir="" restarted=0
 
 	if [ -z "$src_file" ] || [ ! -f "$src_file" ]; then
@@ -2951,20 +3554,13 @@ cmd_install_core() {
 			return 1
 			;;
 	esac
-	if ! target_bin="$(safe_core_target_path "$CFG_CORE_PATH")"; then
-		rm -f "$src_file"
-		json_error "invalid core_path '$CFG_CORE_PATH' (must be under /etc/prism/, /usr/bin/, /usr/sbin/, /opt/, or /tmp/)"
-		return 1
-	fi
 	if [ ! -s "$src_file" ]; then
 		rm -f "$src_file"
 		json_error "uploaded file is empty"
 		return 1
 	fi
 
-	target_dir="$(dirname "$target_bin")"
-	mkdir -p "$target_dir"
-	work_dir="${target_dir}/.prism_core_work.$$"
+	work_dir="$RUNTIME_DIR/.prism_core_work.$$"
 	EXTRACT_CORE_BIN=""
 	EXTRACT_CORE_ERR=""
 	if ! extract_core_archive "$src_file" "$work_dir"; then
@@ -2972,11 +3568,32 @@ cmd_install_core() {
 		json_error "${EXTRACT_CORE_ERR:-failed to extract uploaded core archive}"
 		return 1
 	fi
-
 	rm -f "$src_file"
+
+	case "$req_type" in
+		singbox|sing-box|mihomo)
+			resolve_target_core_context "$req_type"
+			;;
+		*)
+			if [ -n "$EXTRACT_CORE_BIN" ] && detect_elf_core_type "$EXTRACT_CORE_BIN"; then
+				resolve_target_core_context "$DETECTED_CORE_TYPE"
+			else
+				resolve_target_core_context "$CFG_CORE_TYPE"
+			fi
+			;;
+	esac
+
+	if ! target_bin="$(safe_core_target_path "$WANT_CORE_PATH")"; then
+		rm -rf "$work_dir"
+		json_error "invalid core_path '$WANT_CORE_PATH' (must be under /etc/prism/, /usr/bin/, /usr/sbin/, /opt/, or /tmp/)"
+		return 1
+	fi
+	target_dir="$(dirname "$target_bin")"
+	mkdir -p "$target_dir"
+
 	STAGE_CORE_ERR=""
 	STAGE_CORE_VER=""
-	if [ -z "$EXTRACT_CORE_BIN" ] || ! verify_and_stage_core_elf "$EXTRACT_CORE_BIN" "$target_bin" 1; then
+	if [ -z "$EXTRACT_CORE_BIN" ] || ! verify_and_stage_core_elf "$EXTRACT_CORE_BIN" "$target_bin" 1 "$WANT_CORE_TYPE"; then
 		rm -rf "$work_dir"
 		json_error "${STAGE_CORE_ERR:-no valid Linux arm64 ELF executable found in uploaded file}"
 		return 1
@@ -2986,7 +3603,7 @@ cmd_install_core() {
 	clear_last_error
 	log_msg "installed uploaded core${orig_name:+ ($orig_name)} -> $target_bin [$STAGE_CORE_VER]"
 
-	if [ "$restart_flag" = "1" ] && prism_core_running; then
+	if [ "$restart_flag" = "1" ] && [ "$WANT_CORE_TYPE" = "$CFG_CORE_TYPE" ] && prism_core_running; then
 		if /etc/init.d/prism restart >/dev/null 2>&1; then
 			restarted=1
 		fi
@@ -2998,6 +3615,7 @@ cmd_install_core() {
 
 	json_init
 	json_add_boolean ok 1
+	json_add_string core_type "$WANT_CORE_TYPE"
 	json_add_string path "$target_bin"
 	json_add_string version "$short_ver"
 	json_add_string full_version "$STAGE_CORE_VER"
@@ -3009,8 +3627,18 @@ cmd_install_core() {
 }
 
 pick_arm64_asset_url() {
-	local urls="$1" u=""
-	u="$(printf '%s\n' "$urls" | grep -E 'linux-arm64.*\.gz$' | grep -v '\.tar\.gz$' | grep -v 'compatible' | head -n 1 || true)"
+	local urls="$1" want_type="${2:-${WANT_CORE_TYPE:-}}" pfx="" u=""
+	case "$want_type" in
+		singbox|sing-box) pfx='/(sing-box|singbox)[^/]*' ;;
+		mihomo) pfx='/(mihomo|clash)[^/]*' ;;
+	esac
+	if [ -n "$pfx" ]; then
+		u="$(printf '%s\n' "$urls" | grep -Ei "${pfx}linux-arm64.*\.gz$" | grep -v '\.tar\.gz$' | grep -v 'compatible' | head -n 1 || true)"
+		[ -n "$u" ] || u="$(printf '%s\n' "$urls" | grep -Ei "${pfx}linux-arm64.*\.tar\.gz$" | grep -v 'compatible' | head -n 1 || true)"
+		[ -n "$u" ] || u="$(printf '%s\n' "$urls" | grep -Ei "${pfx}linux-arm64.*\.(gz|zip)$" | head -n 1 || true)"
+		[ -n "$u" ] || u="$(printf '%s\n' "$urls" | grep -Ei "${pfx}linux-arm64" | grep -vE '\.(sha256|md5|txt|deb|rpm|pkg|sig|asc)$' | head -n 1 || true)"
+	fi
+	[ -n "$u" ] || u="$(printf '%s\n' "$urls" | grep -E 'linux-arm64.*\.gz$' | grep -v '\.tar\.gz$' | grep -v 'compatible' | head -n 1 || true)"
 	[ -n "$u" ] || u="$(printf '%s\n' "$urls" | grep -E 'linux-arm64.*\.tar\.gz$' | grep -v 'compatible' | head -n 1 || true)"
 	[ -n "$u" ] || u="$(printf '%s\n' "$urls" | grep -E 'linux-arm64.*\.(gz|zip)$' | head -n 1 || true)"
 	[ -n "$u" ] || u="$(printf '%s\n' "$urls" | grep -E 'linux-arm64' | grep -vE '\.(sha256|md5|txt|deb|rpm|pkg|sig|asc)$' | head -n 1 || true)"
@@ -3165,8 +3793,8 @@ verify_asset_sha256() {
 }
 
 parse_gh_overrides() {
-	local repo_arg="${1:-}" chan_arg="${2:-}" proxy_arg="${3:-}"
-	EFF_GH_REPO="$CFG_GH_REPO"
+	local repo_arg="${1:-}" chan_arg="${2:-}" proxy_arg="${3:-}" base_repo="${4:-$CFG_GH_REPO}"
+	EFF_GH_REPO="$base_repo"
 	EFF_GH_CHANNEL="$CFG_GH_CHANNEL"
 	EFF_GH_PROXY="$CFG_GH_PROXY"
 	GH_OVERRIDE_ERR=""
@@ -3200,17 +3828,19 @@ parse_gh_overrides() {
 cmd_check_update() {
 	load_uci_cfg
 	mkdir -p "$RUNTIME_DIR"
-	local repo_arg="${1:-}" chan_arg="${2:-}" proxy_arg="${3:-}"
+	local repo_arg="${1:-}" chan_arg="${2:-}" proxy_arg="${3:-}" core_type_arg="${4:-}"
 	local core_bin local_ver="none"
+	resolve_target_core_context "$core_type_arg"
 
-	if core_bin="$(resolve_core_bin)"; then
+	if core_bin="$(resolve_core_bin_for_type "$WANT_CORE_TYPE")"; then
 		local_ver="$(probe_core_version "$core_bin" | awk '{print $3}' || true)"
 		[ -n "$local_ver" ] || local_ver="installed"
 	fi
 
-	if ! parse_gh_overrides "$repo_arg" "$chan_arg" "$proxy_arg"; then
+	if ! parse_gh_overrides "$repo_arg" "$chan_arg" "$proxy_arg" "$WANT_GH_REPO"; then
 		json_init
 		json_add_boolean ok 0
+		json_add_string core_type "$WANT_CORE_TYPE"
 		json_add_string core_mode "$CFG_CORE_MODE"
 		json_add_string local_version "$local_ver"
 		json_add_string remote_version "unavailable"
@@ -3223,6 +3853,7 @@ cmd_check_update() {
 	if ! resolve_github_release "$EFF_GH_REPO" "$EFF_GH_CHANNEL" "$EFF_GH_PROXY"; then
 		json_init
 		json_add_boolean ok 0
+		json_add_string core_type "$WANT_CORE_TYPE"
 		json_add_string core_mode "$CFG_CORE_MODE"
 		json_add_string local_version "$local_ver"
 		json_add_string remote_version "unavailable"
@@ -3235,6 +3866,7 @@ cmd_check_update() {
 
 	json_init
 	json_add_boolean ok 1
+	json_add_string core_type "$WANT_CORE_TYPE"
 	json_add_string core_mode "$CFG_CORE_MODE"
 	json_add_string local_version "$local_ver"
 	json_add_string remote_version "$GH_REL_TAG"
@@ -3278,19 +3910,20 @@ write_core_dl_status() {
 }
 
 run_core_download_pipeline() {
-	local restart_flag="${1:-0}" repo_arg="${2:-}" chan_arg="${3:-}" proxy_arg="${4:-}" async_mode="${5:-0}"
+	local restart_flag="${1:-0}" repo_arg="${2:-}" chan_arg="${3:-}" proxy_arg="${4:-}" async_mode="${5:-0}" core_type_arg="${6:-}"
 	local target_bin="" target_dir="" tmp_dl="" work_dir="" restarted=0 new_ver="" bin_bytes=0
 
 	load_uci_cfg
 	mkdir -p "$RUNTIME_DIR"
+	resolve_target_core_context "$core_type_arg"
 
-	if ! target_bin="$(safe_core_target_path "$CFG_CORE_PATH")"; then
-		local msg="invalid core_path '$CFG_CORE_PATH'"
+	if ! target_bin="$(safe_core_target_path "$WANT_CORE_PATH")"; then
+		local msg="invalid core_path '$WANT_CORE_PATH'"
 		[ "$async_mode" = "1" ] && write_core_dl_status "error" "failed" 0 "$msg" || json_error "$msg"
 		return 1
 	fi
 
-	if ! parse_gh_overrides "$repo_arg" "$chan_arg" "$proxy_arg"; then
+	if ! parse_gh_overrides "$repo_arg" "$chan_arg" "$proxy_arg" "$WANT_GH_REPO"; then
 		[ "$async_mode" = "1" ] && write_core_dl_status "error" "failed" 0 "$GH_OVERRIDE_ERR" || json_error "$GH_OVERRIDE_ERR"
 		return 1
 	fi
@@ -3305,7 +3938,7 @@ run_core_download_pipeline() {
 	target_dir="$(dirname "$target_bin")"
 	mkdir -p "$target_dir"
 	tmp_dl="$RUNTIME_DIR/core.dl.$$.pkg"
-	work_dir="${target_dir}/.prism_core_work.$$"
+	work_dir="$RUNTIME_DIR/.prism_core_work.$$"
 
 	if [ "$async_mode" = "1" ]; then
 		printf '%s\n' "$tmp_dl" > "$CORE_DL_TMP_REF"
@@ -3346,7 +3979,7 @@ run_core_download_pipeline() {
 	[ "$async_mode" = "1" ] && write_core_dl_status "running" "staging" 1 "" "" "" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO"
 	STAGE_CORE_ERR=""
 	STAGE_CORE_VER=""
-	if [ -z "$EXTRACT_CORE_BIN" ] || ! verify_and_stage_core_elf "$EXTRACT_CORE_BIN" "$target_bin" 1; then
+	if [ -z "$EXTRACT_CORE_BIN" ] || ! verify_and_stage_core_elf "$EXTRACT_CORE_BIN" "$target_bin" 1 "$WANT_CORE_TYPE"; then
 		rm -rf "$work_dir"
 		local msg="${STAGE_CORE_ERR:-downloaded binary verification failed}"
 		[ "$async_mode" = "1" ] && write_core_dl_status "error" "failed" 0 "$msg" "" "" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO" || json_error "$msg"
@@ -3357,7 +3990,7 @@ run_core_download_pipeline() {
 	clear_last_error
 	log_msg "downloaded core (${EFF_GH_REPO}@${GH_REL_TAG} via ${GH_REL_SOURCE}) -> $target_bin [$STAGE_CORE_VER]"
 
-	if [ "$restart_flag" = "1" ] && prism_core_running; then
+	if [ "$restart_flag" = "1" ] && [ "$WANT_CORE_TYPE" = "$CFG_CORE_TYPE" ] && prism_core_running; then
 		[ "$async_mode" = "1" ] && write_core_dl_status "running" "restarting" 1 "" "" "$STAGE_CORE_VER" "$target_bin" 0 0 "$dl_bytes" "$GH_REL_TAG" "$EFF_GH_REPO"
 		if /etc/init.d/prism restart >/dev/null 2>&1; then
 			restarted=1
@@ -3375,6 +4008,7 @@ run_core_download_pipeline() {
 
 	json_init
 	json_add_boolean ok 1
+	json_add_string core_type "$WANT_CORE_TYPE"
 	json_add_string path "$target_bin"
 	json_add_string version "$new_ver"
 	json_add_string full_version "$STAGE_CORE_VER"
@@ -3389,21 +4023,22 @@ run_core_download_pipeline() {
 }
 
 cmd_download_core() {
-	run_core_download_pipeline "${1:-0}" "${2:-}" "${3:-}" "${4:-}" 0
+	run_core_download_pipeline "${1:-0}" "${2:-}" "${3:-}" "${4:-}" 0 "${5:-}"
 }
 
 cmd_download_core_worker() {
 	mkdir -p "$RUNTIME_DIR"
 	printf '%s\n' "$$" > "$CORE_DL_PID_FILE"
 	trap 'rm -f "$CORE_DL_PID_FILE" "$CORE_DL_TMP_REF"' EXIT INT TERM
-	run_core_download_pipeline "${1:-0}" "${2:-}" "${3:-}" "${4:-}" 1
+	run_core_download_pipeline "${1:-0}" "${2:-}" "${3:-}" "${4:-}" 1 "${5:-}"
 }
 
 cmd_download_core_start() {
 	load_uci_cfg
 	mkdir -p "$RUNTIME_DIR"
-	local restart_flag="${1:-0}" repo_arg="${2:-}" chan_arg="${3:-}" proxy_arg="${4:-}"
+	local restart_flag="${1:-0}" repo_arg="${2:-}" chan_arg="${3:-}" proxy_arg="${4:-}" core_type_arg="${5:-}"
 	local target_bin="" old_pid=""
+	resolve_target_core_context "$core_type_arg"
 
 	if [ -f "$CORE_DL_PID_FILE" ]; then
 		old_pid="$(cat "$CORE_DL_PID_FILE" 2>/dev/null || true)"
@@ -3419,11 +4054,11 @@ cmd_download_core_start() {
 		rm -f "$CORE_DL_PID_FILE"
 	fi
 
-	if ! target_bin="$(safe_core_target_path "$CFG_CORE_PATH")"; then
-		json_error "invalid core_path '$CFG_CORE_PATH'"
+	if ! target_bin="$(safe_core_target_path "$WANT_CORE_PATH")"; then
+		json_error "invalid core_path '$WANT_CORE_PATH'"
 		return 1
 	fi
-	if ! parse_gh_overrides "$repo_arg" "$chan_arg" "$proxy_arg"; then
+	if ! parse_gh_overrides "$repo_arg" "$chan_arg" "$proxy_arg" "$WANT_GH_REPO"; then
 		json_error "$GH_OVERRIDE_ERR"
 		return 1
 	fi
@@ -3431,7 +4066,7 @@ cmd_download_core_start() {
 	write_core_dl_status "running" "checking" 1 "" "" "" "$target_bin" 0 0 0 "" "$EFF_GH_REPO"
 	(
 		exec </dev/null >/dev/null 2>&1
-		exec "$0" download-core-worker "$restart_flag" "$repo_arg" "$chan_arg" "$proxy_arg"
+		exec "$0" download-core-worker "$restart_flag" "$repo_arg" "$chan_arg" "$proxy_arg" "$WANT_CORE_TYPE"
 	) &
 	printf '%s\n' "$!" > "$CORE_DL_PID_FILE"
 
@@ -3439,6 +4074,7 @@ cmd_download_core_start() {
 	json_add_boolean ok 1
 	json_add_boolean started 1
 	json_add_string state "running"
+	json_add_string core_type "$WANT_CORE_TYPE"
 	json_add_string repo "$EFF_GH_REPO"
 	json_dump
 	echo ""
@@ -3594,8 +4230,11 @@ cmd_download_ui() {
 cmd_diag() {
 	load_uci_cfg
 	printf '=== Prism Runtime Diagnostics ===\n'
-	printf 'UCI enabled=%s mode=%s tun=%s stack=%s ctrl_port=%s override=%s\n' \
-		"$CFG_ENABLED" "$CFG_MODE" "$CFG_TUN_DEV" "$CFG_TUN_STACK" "$CFG_CTRL_PORT" "$CFG_OVERRIDE"
+	printf 'UCI enabled=%s core_type=%s mode=%s tun=%s stack=%s (eff=%s) ctrl_port=%s override=%s\n' \
+		"$CFG_ENABLED" "$CFG_CORE_TYPE" "$CFG_MODE" "$CFG_TUN_DEV" "$CFG_TUN_STACK" \
+		"$(cat "$RUNTIME_DIR/effective_stack" 2>/dev/null || printf '%s' "$CFG_TUN_STACK")" \
+		"$CFG_CTRL_PORT" "$CFG_OVERRIDE"
+	printf 'Active profile: %s\n' "$CFG_PROFILE"
 	printf 'Core bin: %s\n' "$(resolve_core_bin || echo 'NOT FOUND')"
 	printf 'Core PID: %s\n' "$(prism_core_pids | tr '\n' ' ' || echo 'NONE')"
 	printf 'Port %s listening: %s\n' "$CFG_CTRL_PORT" "$(is_tcp_port_listening "$CFG_CTRL_PORT" && echo 'YES' || echo 'NO')"
@@ -3615,7 +4254,9 @@ cmd_diag() {
 	ip rule list 2>&1 | grep -E "lookup $RT_TABLE|pref $RT_PREF" || echo '(none)'
 	printf '\n--- nftables table inet prism ---\n'
 	if nft_table_exists prism; then
-		nft -t list table inet prism 2>&1 | head -n 40
+		nft -t list table inet prism 2>&1 | head -n 56
+		printf 'dynamic_direct_v4 elements: %s\n' "$(nft list set inet prism dynamic_direct_v4 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | wc -l | tr -d ' ')"
+		printf 'dynamic_direct_v6 elements: %s\n' "$(nft list set inet prism dynamic_direct_v6 2>/dev/null | grep -oE 'timeout [0-9]+' | wc -l | tr -d ' ')"
 	else
 		echo '(table inet prism not loaded)'
 	fi
@@ -3646,12 +4287,26 @@ cmd_diag() {
 cmd_status() {
 	load_uci_cfg
 	local running=0 pid="" core_bin="" core_ver="" core_bytes=0 npu_raw="" mem_json="{}" ctrl_up=0 ui_ok=0 last_err=""
+	local mh_bin="" mh_ver="" mh_bytes=0 sb_bin="" sb_ver="" sb_bytes=0
 	pid="$(prism_core_pid)"
 	[ -n "$pid" ] && running=1
 
-	if core_bin="$(resolve_core_bin)"; then
-		core_ver="$(probe_core_version "$core_bin" || echo 'installed')"
-		core_bytes="$(file_size_bytes "$core_bin")"
+	if mh_bin="$(resolve_core_bin_for_type mihomo 2>/dev/null)"; then
+		mh_ver="$(probe_core_version "$mh_bin" || echo 'installed')"
+		mh_bytes="$(file_size_bytes "$mh_bin")"
+	fi
+	if sb_bin="$(resolve_core_bin_for_type singbox 2>/dev/null)"; then
+		sb_ver="$(probe_core_version "$sb_bin" || echo 'installed')"
+		sb_bytes="$(file_size_bytes "$sb_bin")"
+	fi
+	if [ "$CFG_CORE_TYPE" = "singbox" ]; then
+		core_bin="$sb_bin"
+		core_ver="$sb_ver"
+		core_bytes="$sb_bytes"
+	else
+		core_bin="$mh_bin"
+		core_ver="$mh_ver"
+		core_bytes="$mh_bytes"
 	fi
 
 	is_tcp_port_listening "$CFG_CTRL_PORT" && ctrl_up=1
@@ -3667,7 +4322,7 @@ cmd_status() {
 		[ -n "$mem_json" ] || mem_json="{}"
 	fi
 
-	local cn4_cnt=0 cn6_cnt=0 nft_active=0 mmdb_ok=0 geoip_ok=0 geosite_ok=0 geodata_bytes=0 gf
+	local cn4_cnt=0 cn6_cnt=0 nft_active=0 mmdb_ok=0 geoip_ok=0 geosite_ok=0 srs_geoip_ok=0 srs_geosite_ok=0 geodata_bytes=0 gf
 	[ -s "$CFG_STORAGE/cn_ipv4.txt" ] && cn4_cnt="$(wc -l < "$CFG_STORAGE/cn_ipv4.txt" | tr -d ' ')"
 	[ -s "$CFG_STORAGE/cn_ipv6.txt" ] && cn6_cnt="$(wc -l < "$CFG_STORAGE/cn_ipv6.txt" | tr -d ' ')"
 	if [ -s "$CFG_STORAGE/geodata/geoip.metadb" ] || [ -s "$CFG_STORAGE/geodata/Country.mmdb" ] || \
@@ -3683,7 +4338,13 @@ cmd_status() {
 	   [ -s "$RUNTIME_DIR/GeoSite.dat" ] || [ -s "$RUNTIME_DIR/geosite.dat" ]; then
 		geosite_ok=1
 	fi
-	for gf in "$CFG_STORAGE/geodata"/*.metadb "$CFG_STORAGE/geodata"/*.mmdb "$CFG_STORAGE/geodata"/*.dat; do
+	if [ -s "$CFG_STORAGE/geodata/geoip-cn.srs" ] || [ -s "$RUNTIME_DIR/geoip-cn.srs" ]; then
+		srs_geoip_ok=1
+	fi
+	if [ -s "$CFG_STORAGE/geodata/geosite-cn.srs" ] || [ -s "$RUNTIME_DIR/geosite-cn.srs" ]; then
+		srs_geosite_ok=1
+	fi
+	for gf in "$CFG_STORAGE/geodata"/*.metadb "$CFG_STORAGE/geodata"/*.mmdb "$CFG_STORAGE/geodata"/*.dat "$CFG_STORAGE/geodata"/*.srs; do
 		[ -f "$gf" ] || continue
 		geodata_bytes=$((geodata_bytes + $(file_size_bytes "$gf")))
 	done
@@ -3694,10 +4355,18 @@ cmd_status() {
 	json_add_boolean enabled "$( [ "$CFG_ENABLED" = "1" ] && echo 1 || echo 0 )"
 	json_add_boolean running "$running"
 	json_add_string pid "${pid:-}"
+	json_add_string core_type "$CFG_CORE_TYPE"
 	json_add_string core_mode "$CFG_CORE_MODE"
 	json_add_string core_bin "${core_bin:-}"
 	json_add_string core_version "$core_ver"
 	json_add_int core_bytes "${core_bytes:-0}"
+	json_add_string mihomo_bin "${mh_bin:-}"
+	json_add_string mihomo_version "$mh_ver"
+	json_add_int mihomo_bytes "${mh_bytes:-0}"
+	json_add_string singbox_bin "${sb_bin:-}"
+	json_add_string singbox_version "$sb_ver"
+	json_add_int singbox_bytes "${sb_bytes:-0}"
+	json_add_string active_profile "$CFG_PROFILE"
 	json_add_string tun_device "$CFG_TUN_DEV"
 	json_add_boolean tun_up "$( [ -d "/sys/class/net/$CFG_TUN_DEV" ] && echo 1 || echo 0 )"
 	json_add_boolean nft_active "$nft_active"
@@ -3707,6 +4376,8 @@ cmd_status() {
 	json_add_boolean geodata_mmdb "$mmdb_ok"
 	json_add_boolean geodata_geoip "$geoip_ok"
 	json_add_boolean geodata_geosite "$geosite_ok"
+	json_add_boolean srs_geoip "$srs_geoip_ok"
+	json_add_boolean srs_geosite "$srs_geosite_ok"
 	json_add_int geodata_bytes "$geodata_bytes"
 	collect_acl_state
 	json_add_string last_error "$last_err"
@@ -3751,25 +4422,26 @@ case "${1:-status}" in
 	fw-heal) cmd_fw_heal ;;
 	down) with_lock teardown_dataplane ;;
 	flush-mem) flush_reserved_mem ;;
+	wipe-fakeip) cmd_wipe_fakeip ;;
 	list-profiles) cmd_list_profiles ;;
 	delete-profile) cmd_delete_profile "${2:-}" ;;
 	net-hints) cmd_net_hints ;;
 	update-sub) cmd_update_sub ;;
 	apply-profile) cmd_apply_profile "${2:-}" "${3:-}" "${4:-0}" ;;
-	validate-profile) cmd_validate_profile "${2:-}" ;;
+	validate-profile) cmd_validate_profile "${2:-}" "${3:-}" ;;
 	update-chnroute) cmd_update_chnroute "${2:-both}" ;;
 	update-geodata) cmd_update_geodata "${2:-}" ;;
-	check-update) cmd_check_update "${2:-}" "${3:-}" "${4:-}" ;;
-	download-core) cmd_download_core "${2:-0}" "${3:-}" "${4:-}" "${5:-}" ;;
-	download-core-start) cmd_download_core_start "${2:-0}" "${3:-}" "${4:-}" "${5:-}" ;;
-	download-core-worker) cmd_download_core_worker "${2:-0}" "${3:-}" "${4:-}" "${5:-}" ;;
+	check-update) cmd_check_update "${2:-}" "${3:-}" "${4:-}" "${5:-}" ;;
+	download-core) cmd_download_core "${2:-0}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" ;;
+	download-core-start) cmd_download_core_start "${2:-0}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" ;;
+	download-core-worker) cmd_download_core_worker "${2:-0}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" ;;
 	download-core-status) cmd_download_core_status ;;
-	install-core) cmd_install_core "${2:-}" "${3:-}" "${4:-0}" ;;
+	install-core) cmd_install_core "${2:-}" "${3:-}" "${4:-0}" "${5:-auto}" ;;
 	download-ui) cmd_download_ui "${2:-}" "${3:-}" ;;
 	diag) cmd_diag ;;
 	status) cmd_status ;;
 	*)
-		echo "Usage: $0 {status|list-profiles|delete-profile|net-hints|prepare|sync-cron|post-up|fw-reload|fw-heal|down|flush-mem|resolve-core|update-sub|apply-profile|validate-profile|update-chnroute|update-geodata|check-update|download-core|download-core-start|download-core-status|install-core|download-ui|clear-logs|diag}" >&2
+		echo "Usage: $0 {status|list-profiles|delete-profile|net-hints|prepare|sync-cron|post-up|fw-reload|fw-heal|down|flush-mem|wipe-fakeip|resolve-core|update-sub|apply-profile|validate-profile|update-chnroute|update-geodata|check-update|download-core|download-core-start|download-core-status|install-core|download-ui|clear-logs|diag}" >&2
 		exit 2
 		;;
 esac

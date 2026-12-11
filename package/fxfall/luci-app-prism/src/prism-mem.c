@@ -266,7 +266,9 @@ static int cmd_status(void)
 	}
 
 	if (find_first_dev("/dev/*-sec", sec_dev, sizeof(sec_dev)) == 0) {
-		sfd = open(sec_dev, O_RDWR | O_CLOEXEC);
+		sfd = open(sec_dev, O_RDONLY | O_CLOEXEC);
+		if (sfd < 0)
+			sfd = open(sec_dev, O_RDWR | O_CLOEXEC);
 		if (sfd >= 0) {
 			if (ioctl(sfd, SEC_IOC_GET_INFO, &sinfo) == 0 &&
 			    sinfo.abi_version >= 1)
@@ -367,12 +369,12 @@ out:
 static int cmd_load(const char *slice_name, const char *out_path)
 {
 	char mem_dev[128];
-	char tmp_path[256];
+	char tmp_path[512];
 	unsigned long off, cap;
 	struct prism_blob_hdr hdr;
 	uint8_t *buf = NULL;
 	void *map = MAP_FAILED;
-	int fd = -1, ofd = -1, ret = 1;
+	int fd = -1, ofd = -1, ret = 1, n;
 
 	if (resolve_slice(slice_name, &off, &cap) != 0)
 		return 2;
@@ -398,7 +400,9 @@ static int cmd_load(const char *slice_name, const char *out_path)
 	if (crc32_ieee(buf, hdr.data_len) != hdr.crc32)
 		goto out;
 
-	snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", out_path, (int)getpid());
+	n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", out_path, (int)getpid());
+	if (n < 0 || (size_t)n >= sizeof(tmp_path))
+		goto out;
 	ofd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 	if (ofd < 0)
 		goto out;

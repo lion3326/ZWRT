@@ -21,7 +21,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	__be16 proto;
 --- a/drivers/net/tun.c
 +++ b/drivers/net/tun.c
-@@ -80,7 +80,14 @@
+@@ -81,7 +81,14 @@
  #include <net/6lowpan.h>
  #include <net/rps.h>
  
@@ -36,7 +36,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  #include <linux/proc_fs.h>
  
  #include "tun_vnet.h"
-@@ -969,9 +976,10 @@
+@@ -981,9 +988,10 @@
  	tun_flow_init(tun);
  
  	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
@@ -50,7 +50,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	dev->hw_enc_features = dev->hw_features;
  	dev->features = dev->hw_features;
  	dev->vlan_features = dev->features &
-@@ -981,6 +989,8 @@
+@@ -993,6 +1001,8 @@
  
  	tun->flags = (tun->flags & ~TUN_FEATURES) |
  		      (ifr->ifr_flags & TUN_FEATURES);
@@ -59,7 +59,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  
  	INIT_LIST_HEAD(&tun->disabled);
  	err = tun_attach(tun, tun->file, false, ifr->ifr_flags & IFF_NAPI,
-@@ -1272,6 +1282,9 @@
+@@ -1284,6 +1294,9 @@
  	return 0;
  }
  
@@ -69,7 +69,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  static const struct net_device_ops tun_netdev_ops = {
  	.ndo_init		= tun_net_init,
  	.ndo_uninit		= tun_net_uninit,
-@@ -1282,6 +1295,7 @@
+@@ -1294,6 +1307,7 @@
  	.ndo_select_queue	= tun_select_queue,
  	.ndo_set_rx_headroom	= tun_set_headroom,
  	.ndo_get_stats64	= tun_net_get_stats64,
@@ -77,7 +77,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  	.ndo_change_carrier	= tun_net_change_carrier,
  };
  
-@@ -1306,6 +1320,11 @@
+@@ -1318,6 +1332,11 @@
  		return -EINVAL;
  
  	rcu_read_lock();
@@ -89,7 +89,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  
  resample:
  	numqueues = READ_ONCE(tun->numqueues);
-@@ -2112,31 +2131,384 @@
+@@ -2144,31 +2163,384 @@
  	return result;
  }
  
@@ -478,7 +478,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  }
  
  /* Put packet to the user space buffer */
-@@ -2152,7 +2524,8 @@
+@@ -2184,7 +2556,8 @@
  	int vnet_hdr_sz = 0;
  	int ret;
  
@@ -488,7 +488,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  		vlan_hlen = VLAN_HLEN;
  
  	if (tun->flags & IFF_VNET_HDR)
-@@ -2428,8 +2801,8 @@
+@@ -2460,8 +2833,8 @@
  	dev->ethtool_ops = &tun_ethtool_ops;
  	dev->needs_free_netdev = true;
  	dev->priv_destructor = tun_free_netdev;
@@ -499,7 +499,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  }
  
  /* Trivial set of netlink ops to allow deleting tun or tap
-@@ -2925,6 +3298,9 @@
+@@ -2968,6 +3341,9 @@
  
  		WRITE_ONCE(tun->flags, (tun->flags & ~TUN_FEATURES) |
  				       (ifr->ifr_flags & TUN_FEATURES));

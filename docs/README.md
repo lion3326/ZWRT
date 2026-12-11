@@ -22,8 +22,9 @@
 | **CMDC HX5-9saLite** *(OEM F627 V6.0)* | `cmdc_hx5-9salite` | 已实测 | `zxboot-ubi`（免改 U-Boot 环境变量，FIT 内含按 SOFT VID 生成的多个配置节点） | [ttl-flash-hx5-9salite.md](ttl-flash-hx5-9salite.md) |
 | **Skyworth SK-D840N** *(移动无 Wi-Fi)* | `skyworth_sk-d840n` | 已实测 | `zxboot-ubi`（免改 U-Boot 环境变量，`conf@133`） | [ttl-flash-sk-d840n.md](ttl-flash-sk-d840n.md) |
 | **ZTE ZXHN F7005MV3** *(移动)* | `zte_f7005mv3` | 已实测 | `nand-ubi`（需改 U-Boot 环境变量，`16M kernel + 233M ubi`） | [ttl-flash-f7005mv3.md](ttl-flash-f7005mv3.md) |
+| **ZTE ZXHN F7005TV3** *(电信)* | `zte_f7005tv3` | 已实测 | `SecBoot nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 216M ubi`，保留 `4M parameter tags`） | [ttl-flash-f7005tv3.md](ttl-flash-f7005tv3.md) |
 | **ZTE ZXHN G7615** *(CU / CT)* | `zte_g7615` | 测试 / 未实机验证 | 64-bit FIT `conf@132SG`（暂仅产出 `initramfs.itb`） | [ttl-flash-g7615.md](ttl-flash-g7615.md) |
-| **ZTE ZXHN G7615AV5** *(FTTR 主网关)* | `zte_g7615av5` | 测试 / 未实机验证 | SecBoot `nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 217M ubi`） | [ttl-flash-g7615av5.md](ttl-flash-g7615av5.md) |
+| **ZTE ZXHN G7615AV5** *(FTTR 主网关)* | `zte_g7615av5` | 已实测 | SecBoot `nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 217M ubi`） | [ttl-flash-g7615av5.md](ttl-flash-g7615av5.md) |
 | **Skyworth SK-D849N CU** *(联通)* | `skyworth_sk-d849n-cu` | 测试 / 未实机验证 | SecBoot `nand-ubi`（**需改 env**，`22M kernel @ 0x200000 + 224M ubi`） | [ttl-flash-sk-d849n-cu.md](ttl-flash-sk-d849n-cu.md) |
 | **ZTE ZXHN F7615UV3b** *(联通 FTTR 主网关)* | `zte_f7615uv3b` | 测试 / 实机验证中 | SecBoot `nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 216M ubi`） | [ttl-flash-f7615uv3b.md](ttl-flash-f7615uv3b.md) |
 | **ZTE ZXHN G7615V2** *(联通 FTTR 主网关)* | `zte_g7615v2` | 测试 / 未实机验证 | SecBoot `nand-ubi`（**需改 env**，`16M kernel @ 0x1700000 + 216M ubi`） | [ttl-flash-g7615v2.md](ttl-flash-g7615v2.md) |

@@ -133,6 +133,7 @@
 			gpios = <&gpio2 15 GPIO_ACTIVE_LOW>;
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_WLAN;
+			linux,default-trigger = "phy0tpt";
 		};
 
 		led-wps {
@@ -311,31 +312,36 @@
 	};
 };
 
+/*
+ * Keep PCIe RCs, MSI controllers, and WOE disabled for wired-only bring-up:
+ * cold-boot PCIe PHY/clock handoff on ZX279132 intermittently hangs the AXI
+ * bus during 15200000.pcie probe (~60% of cold boots).
+ */
 &msi0 {
-	status = "okay";
+	status = "disabled";
 };
 
 &pcie0 {
-	status = "okay";
+	status = "disabled";
 };
 
 &msi1 {
-	status = "okay";
+	status = "disabled";
 };
 
 &pcie1 {
-	status = "okay";
+	status = "disabled";
 };
 
 &msi2 {
-	status = "okay";
+	status = "disabled";
 };
 
 &pcie2 {
-	status = "okay";
+	status = "disabled";
 };
 
 &woe {
 	memory-region = <&woe_ddr_reserved>;
-	status = "okay";
+	status = "disabled";
 };

@@ -42,7 +42,7 @@ define KernelPackage/zte-zx279201
   FILES:= \
 	$(LINUX_DIR)/drivers/spi/spi-zx279133-ssp.ko \
 	$(LINUX_DIR)/drivers/mfd/zx279201.ko
-  AUTOLOAD:=$(call AutoLoad,29,spi-zx279133-ssp zx279201)
+  AUTOLOAD:=$(call AutoLoad,29,spi-zx279133-ssp zx279201,1)
 endef
 
 define KernelPackage/zte-zx279201/description

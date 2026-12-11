@@ -41,7 +41,7 @@ var callGetProfile = rpc.declare({
 var callSaveProfile = rpc.declare({
 	object: 'luci.prism',
 	method: 'save_profile',
-	params: [ 'path', 'content' ],
+	params: [ 'path', 'content', 'reload' ],
 	expect: { '': {} }
 });
 
@@ -62,28 +62,28 @@ var callApplyStagedProfile = rpc.declare({
 var callValidateProfile = rpc.declare({
 	object: 'luci.prism',
 	method: 'validate_profile',
-	params: [ 'path' ],
+	params: [ 'path', 'staged', 'content' ],
 	expect: { '': {} }
 });
 
 var callCheckUpdate = rpc.declare({
 	object: 'luci.prism',
 	method: 'check_update',
-	params: [ 'repo', 'channel', 'proxy' ],
+	params: [ 'repo', 'channel', 'proxy', 'core_type' ],
 	expect: { '': {} }
 });
 
 var callDownloadCore = rpc.declare({
 	object: 'luci.prism',
 	method: 'download_core',
-	params: [ 'restart', 'repo', 'channel', 'proxy' ],
+	params: [ 'restart', 'repo', 'channel', 'proxy', 'core_type' ],
 	expect: { '': {} }
 });
 
 var callDownloadCoreStart = rpc.declare({
 	object: 'luci.prism',
 	method: 'download_core_start',
-	params: [ 'restart', 'repo', 'channel', 'proxy' ],
+	params: [ 'restart', 'repo', 'channel', 'proxy', 'core_type' ],
 	expect: { '': {} }
 });
 
@@ -96,7 +96,7 @@ var callDownloadCoreStatus = rpc.declare({
 var callInstallCore = rpc.declare({
 	object: 'luci.prism',
 	method: 'install_core',
-	params: [ 'orig_name', 'restart' ],
+	params: [ 'orig_name', 'restart', 'core_type' ],
 	expect: { '': {} }
 });
 
@@ -129,14 +129,24 @@ var GEOSITE_PRESETS = [
 	[ mkUrl('https', [ 'github', 'com' ], '/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat'), 'MetaCubeX geosite.dat（GitHub 原源）' ]
 ];
 
+var SRS_GEOIP_PRESETS = [
+	[ mkUrl('https', [ 'testingcf', 'jsdelivr', 'net' ], '/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs'), 'SagerNet geoip-cn.srs（sing-box 二进制 IP 规则集，CDN）' ],
+	[ mkUrl('https', [ 'raw', 'githubusercontent', 'com' ], '/SagerNet/sing-geoip/rule-set/geoip-cn.srs'), 'SagerNet geoip-cn.srs（GitHub Raw 原源）' ]
+];
+
+var SRS_GEOSITE_PRESETS = [
+	[ mkUrl('https', [ 'testingcf', 'jsdelivr', 'net' ], '/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs'), 'SagerNet geosite-cn.srs（sing-box 二进制域名规则集，CDN）' ],
+	[ mkUrl('https', [ 'raw', 'githubusercontent', 'com' ], '/SagerNet/sing-geosite/rule-set/geosite-cn.srs'), 'SagerNet geosite-cn.srs（GitHub Raw 原源）' ]
+];
+
 var CHN4_PRESETS = [
 	[ mkUrl('https', [ 'testingcf', 'jsdelivr', 'net' ], '/gh/mayaxcn/china-ip-list@master/chnroute.txt'), 'mayaxcn IPv4 聚合路由表（默认 CDN）' ],
 	[ mkUrl('https', [ 'raw', 'githubusercontent', 'com' ], '/mayaxcn/china-ip-list/master/chnroute.txt'), 'mayaxcn IPv4 聚合路由表（GitHub Raw）' ]
 ];
 
 var CHN6_PRESETS = [
-	[ mkUrl('https', [ 'testingcf', 'jsdelivr', 'net' ], '/gh/herrbischoff/country-ip-blocks@master/ipv6/cn.cidr'), 'Regional IPv6 聚合前缀表（默认 CDN）' ],
-	[ mkUrl('https', [ 'raw', 'githubusercontent', 'com' ], '/herrbischoff/country-ip-blocks/master/ipv6/cn.cidr'), 'Regional IPv6 聚合前缀表（GitHub Raw）' ]
+	[ mkUrl('https', [ 'testingcf', 'jsdelivr', 'net' ], '/gh/mayaxcn/china-ip-list@master/chnroute_v6.txt'), 'mayaxcn IPv6 聚合前缀表（默认 CDN）' ],
+	[ mkUrl('https', [ 'raw', 'githubusercontent', 'com' ], '/mayaxcn/china-ip-list/master/chnroute_v6.txt'), 'mayaxcn IPv6 聚合前缀表（GitHub Raw）' ]
 ];
 
 function parseKvLine(raw) {
@@ -271,12 +281,12 @@ function loadProfileText(profilePath) {
 	});
 }
 
-function stageAndSaveProfileText(targetPath, yamlContent, reloadAfter) {
+function stageAndSaveProfileText(targetPath, profileContent, reloadAfter) {
 	var data = new FormData();
-	var blob = new Blob([ yamlContent || '' ], { type: 'text/yaml' });
+	var blob = new Blob([ profileContent || '' ], { type: 'text/plain' });
 	data.append('sessionid', rpc.getSessionID());
 	data.append('filename', '/tmp/prism_profile_stage.yaml');
-	data.append('filedata', blob, 'profile.yaml');
+	data.append('filedata', blob, 'profile.txt');
 
 	return request.post(L.env.cgi_base + '/cgi-upload', data, { timeout: 0 }).then(function(res) {
 		var reply = null;
@@ -285,18 +295,64 @@ function stageAndSaveProfileText(targetPath, yamlContent, reloadAfter) {
 			throw new Error(reply.message || reply.failure);
 		return callApplyStagedProfile(targetPath || '', !!reloadAfter);
 	}).catch(function(err) {
-		if ((yamlContent || '').length < 65536 && !reloadAfter)
-			return callSaveProfile(targetPath || '', yamlContent || '');
+		if ((profileContent || '').length < 65536)
+			return callSaveProfile(targetPath || '', profileContent || '', !!reloadAfter);
 		throw err;
 	});
+}
+
+function stageAndValidateProfileText(targetPath, profileContent) {
+	if (!profileContent || !String(profileContent).trim())
+		return callValidateProfile(targetPath || '', false, null);
+
+	var data = new FormData();
+	var blob = new Blob([ profileContent ], { type: 'text/plain' });
+	data.append('sessionid', rpc.getSessionID());
+	data.append('filename', '/tmp/prism_profile_stage.yaml');
+	data.append('filedata', blob, 'profile.txt');
+
+	return request.post(L.env.cgi_base + '/cgi-upload', data, { timeout: 0 }).then(function(res) {
+		var reply = null;
+		try { reply = res.json(); } catch (e) {}
+		if (reply && reply.failure)
+			throw new Error(reply.message || reply.failure);
+		return callValidateProfile(targetPath || '', true, null);
+	}).catch(function(err) {
+		if (profileContent.length < 65536)
+			return callValidateProfile(targetPath || '', false, profileContent);
+		throw err;
+	});
+}
+
+function validatePortOrProtoRangeOpt(section_id, value) {
+	if (value == null || String(value).trim() === '')
+		return true;
+	var s = String(value).trim();
+	var m = s.match(/^(?:(tcp|udp):)?(\d+)(?:-(\d+))?$/i);
+	if (!m)
+		return _('请输入有效的端口号或范围（如 443、8000-8080、udp:123 或 tcp:8000-8080）');
+	var p1 = Number(m[2]);
+	var p2 = m[3] != null ? Number(m[3]) : p1;
+	if (!isFinite(p1) || !isFinite(p2) || p1 < 1 || p1 > 65535 || p2 < 1 || p2 > 65535 || p1 > p2)
+		return _('端口数值须在 1 到 65535 之间，且区间起始端口不能大于结束端口');
+	return true;
 }
 
 function validateHttpUrlOpt(section_id, value) {
 	if (!value || String(value).trim() === '')
 		return true;
 	var s = String(value).trim();
-	if (!/^https?:\/\/[^\s'"\\$`;&|<>]+$/.test(s))
+	if (!/^https?:\/\/[^/?#\s\x00-\x1f\x7f'"\\$`;|<>][^\s\x00-\x1f\x7f'"\\$`;|<>]*$/.test(s))
 		return _('请输入有效的 http:// 或 https:// 地址，且不得包含空格或特殊控制字符');
+	if (typeof URL === 'function') {
+		try {
+			var parsed = new URL(s);
+			if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname)
+				return _('请输入有效的 http:// 或 https:// 地址，且不得包含空格或特殊控制字符');
+		} catch (e) {
+			return _('请输入有效的 http:// 或 https:// 地址，且不得包含空格或特殊控制字符');
+		}
+	}
 	return true;
 }
 
@@ -373,6 +429,8 @@ function validateAclCidrToken(raw, scope) {
 return baseclass.extend({
 	GEOIP_PRESETS: GEOIP_PRESETS,
 	GEOSITE_PRESETS: GEOSITE_PRESETS,
+	SRS_GEOIP_PRESETS: SRS_GEOIP_PRESETS,
+	SRS_GEOSITE_PRESETS: SRS_GEOSITE_PRESETS,
 	CHN4_PRESETS: CHN4_PRESETS,
 	CHN6_PRESETS: CHN6_PRESETS,
 	status: callStatus,
@@ -401,6 +459,8 @@ return baseclass.extend({
 	savePendingFormToUci: savePendingFormToUci,
 	loadProfileText: loadProfileText,
 	stageAndSaveProfileText: stageAndSaveProfileText,
+	stageAndValidateProfileText: stageAndValidateProfileText,
+	validatePortOrProtoRangeOpt: validatePortOrProtoRangeOpt,
 	validateHttpUrlOpt: validateHttpUrlOpt,
 	validateAclCidrToken: validateAclCidrToken
 });

@@ -10,15 +10,15 @@ if [ "$1" = "list" ]; then
 	"net_hints": {},
 	"action": { "name": "str", "arg": "str", "proxy": "str" },
 	"get_profile": { "path": "str" },
-	"save_profile": { "path": "str", "content": "str" },
+	"save_profile": { "path": "str", "content": "str", "reload": true },
 	"delete_profile": { "path": "str" },
 	"apply_staged_profile": { "path": "str", "reload": true },
-	"validate_profile": { "path": "str" },
-	"check_update": { "repo": "str", "channel": "str", "proxy": "str" },
-	"download_core": { "restart": true, "repo": "str", "channel": "str", "proxy": "str" },
-	"download_core_start": { "restart": true, "repo": "str", "channel": "str", "proxy": "str" },
+	"validate_profile": { "path": "str", "staged": true, "content": "str" },
+	"check_update": { "repo": "str", "channel": "str", "proxy": "str", "core_type": "str" },
+	"download_core": { "restart": true, "repo": "str", "channel": "str", "proxy": "str", "core_type": "str" },
+	"download_core_start": { "restart": true, "repo": "str", "channel": "str", "proxy": "str", "core_type": "str" },
 	"download_core_status": {},
-	"install_core": { "orig_name": "str", "restart": true },
+	"install_core": { "orig_name": "str", "restart": true, "core_type": "str" },
 	"logs": { "lines": 120 },
 	"diag": {}
 }
@@ -32,10 +32,20 @@ CTL="/usr/libexec/prism/prism-ctl"
 MEM="/usr/libexec/prism/prism-mem"
 
 safe_profile_path() {
-	local p="$1"
-	[ -n "$p" ] || p="$(uci -q get prism.config.active_profile || echo '/etc/prism/profiles/default.yaml')"
+	local p="$1" ctype
+	if [ -z "$p" ]; then
+		ctype="$(uci -q get prism.config.core_type || echo 'mihomo')"
+		case "$ctype" in
+			singbox|sing-box)
+				p="$(uci -q get prism.config.active_profile_singbox || echo '/etc/prism/profiles/default.json')"
+				;;
+			*)
+				p="$(uci -q get prism.config.active_profile || echo '/etc/prism/profiles/default.yaml')"
+				;;
+		esac
+	fi
 	case "$p" in
-		''|*..*|*/|*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+		''|*..*|*/|*[\'\"\\\$\`\;\&\|\<\>[:space:][:cntrl:]]*) return 1 ;;
 		/etc/prism/*) printf '%s\n' "$p"; return 0 ;;
 		*) return 1 ;;
 	esac
@@ -111,9 +121,7 @@ case "$1" in
 						printf '{"ok":true,"action":"flush_mem"}\n'
 						;;
 					wipe_fakeip)
-						[ -x "$MEM" ] && "$MEM" wipe fake >/dev/null 2>&1 || true
-						rm -f /var/run/prism/cache.db /etc/prism/store/cache.db
-						printf '{"ok":true,"action":"wipe_fakeip"}\n'
+						"$CTL" wipe-fakeip
 						;;
 					update_sub)
 						"$CTL" update-sub
@@ -126,7 +134,7 @@ case "$1" in
 						;;
 					update_geodata)
 						case "$act_arg" in
-							all) "$CTL" update-geodata all ;;
+							all|srs) "$CTL" update-geodata "$act_arg" ;;
 							*) "$CTL" update-geodata ;;
 						esac
 						;;
@@ -185,6 +193,7 @@ case "$1" in
 				json_get_type ctype content
 				json_get_var req_path path
 				json_get_var body content
+				json_get_var do_reload reload
 				if [ "$ctype" != "string" ] && [ "${RPC_INPUT_BYTES:-0}" -gt 16 ]; then
 					json_cleanup
 					printf '{"ok":false,"error":"profile payload too large for ubus; please use staged upload"}\n'
@@ -200,10 +209,12 @@ case "$1" in
 					printf '{"ok":false,"error":"invalid profile path"}\n'
 					exit 0
 				fi
-				tmp="/tmp/prism_profile_stage.yaml"
+				rflag="0"
+				case "$do_reload" in 1|true) rflag="1" ;; esac
+				tmp="/tmp/prism_profile_stage.$$.yaml"
 				printf '%s\n' "$body" > "$tmp"
 				json_cleanup
-				"$CTL" apply-profile "$tmp" "$target" "0"
+				"$CTL" apply-profile "$tmp" "$target" "$rflag"
 				;;
 			delete_profile)
 				read_input_json
@@ -231,13 +242,36 @@ case "$1" in
 				;;
 			validate_profile)
 				read_input_json
+				ctype=""
+				body=""
+				is_staged=""
 				json_get_var req_path path
-				json_cleanup
+				json_get_var is_staged staged
+				json_get_type ctype content
+				json_get_var body content
 				if ! target="$(safe_profile_path "$req_path")"; then
+					json_cleanup
+					case "$is_staged" in 1|true) rm -f /tmp/prism_profile_stage.yaml ;; esac
 					printf '{"ok":false,"error":"invalid profile path"}\n'
 					exit 0
 				fi
-				"$CTL" validate-profile "$target"
+				if [ "$ctype" = "string" ]; then
+					if [ -z "$body" ]; then
+						json_cleanup
+						printf '{"ok":false,"error":"profile content cannot be empty"}\n'
+						exit 0
+					fi
+					tmp="/tmp/prism_profile_stage.$$.yaml"
+					printf '%s\n' "$body" > "$tmp"
+					json_cleanup
+					"$CTL" validate-profile "$target" "$tmp"
+				else
+					json_cleanup
+					case "$is_staged" in
+						1|true) "$CTL" validate-profile "$target" "/tmp/prism_profile_stage.yaml" ;;
+						*) "$CTL" validate-profile "$target" ;;
+					esac
+				fi
 				;;
 			check_update)
 				read_input_json
@@ -245,15 +279,17 @@ case "$1" in
 				gh_channel=""
 				gh_proxy=""
 				ptype=""
+				req_core=""
 				json_get_var gh_repo repo
 				json_get_var gh_channel channel
 				json_get_type ptype proxy
 				json_get_var gh_proxy proxy
+				json_get_var req_core core_type
 				json_cleanup
 				if [ "$ptype" = "string" ] && [ -z "$gh_proxy" ]; then
 					gh_proxy="__NONE__"
 				fi
-				"$CTL" check-update "$gh_repo" "$gh_channel" "$gh_proxy"
+				"$CTL" check-update "$gh_repo" "$gh_channel" "$gh_proxy" "$req_core"
 				;;
 			download_core)
 				read_input_json
@@ -262,18 +298,20 @@ case "$1" in
 				gh_channel=""
 				gh_proxy=""
 				ptype=""
+				req_core=""
 				json_get_var do_restart restart
 				json_get_var gh_repo repo
 				json_get_var gh_channel channel
 				json_get_type ptype proxy
 				json_get_var gh_proxy proxy
+				json_get_var req_core core_type
 				json_cleanup
 				rflag="0"
 				case "$do_restart" in 1|true) rflag="1" ;; esac
 				if [ "$ptype" = "string" ] && [ -z "$gh_proxy" ]; then
 					gh_proxy="__NONE__"
 				fi
-				"$CTL" download-core "$rflag" "$gh_repo" "$gh_channel" "$gh_proxy"
+				"$CTL" download-core "$rflag" "$gh_repo" "$gh_channel" "$gh_proxy" "$req_core"
 				;;
 			download_core_start)
 				read_input_json
@@ -282,30 +320,34 @@ case "$1" in
 				gh_channel=""
 				gh_proxy=""
 				ptype=""
+				req_core=""
 				json_get_var do_restart restart
 				json_get_var gh_repo repo
 				json_get_var gh_channel channel
 				json_get_type ptype proxy
 				json_get_var gh_proxy proxy
+				json_get_var req_core core_type
 				json_cleanup
 				rflag="0"
 				case "$do_restart" in 1|true) rflag="1" ;; esac
 				if [ "$ptype" = "string" ] && [ -z "$gh_proxy" ]; then
 					gh_proxy="__NONE__"
 				fi
-				"$CTL" download-core-start "$rflag" "$gh_repo" "$gh_channel" "$gh_proxy"
+				"$CTL" download-core-start "$rflag" "$gh_repo" "$gh_channel" "$gh_proxy" "$req_core"
 				;;
 			download_core_status)
 				"$CTL" download-core-status
 				;;
 			install_core)
 				read_input_json
+				req_core=""
 				json_get_var orig_name orig_name
 				json_get_var do_restart restart
+				json_get_var req_core core_type
 				json_cleanup
 				rflag="0"
 				case "$do_restart" in 1|true) rflag="1" ;; esac
-				"$CTL" install-core "/tmp/prism_core_upload.bin" "$orig_name" "$rflag"
+				"$CTL" install-core "/tmp/prism_core_upload.bin" "$orig_name" "$rflag" "${req_core:-auto}"
 				;;
 			logs)
 				read_input_json
@@ -313,7 +355,7 @@ case "$1" in
 				json_cleanup
 				case "$n" in ''|*[!0-9]*) n=120 ;; esac
 				[ "$n" -gt 400 ] && n=400
-				out="$(logread 2>/dev/null | grep -Ei 'prism|mihomo|npu_tun|sec|tun:' | tail -n "$n" || true)"
+				out="$(logread 2>/dev/null | grep -Ei 'prism|mihomo|sing-box|zxsec|npu_tun|sec|tun:' | tail -n "$n" || true)"
 				if [ -z "$out" ] && [ -s /var/run/prism/prism.log ]; then
 					out="$(tail -n "$n" /var/run/prism/prism.log 2>/dev/null || true)"
 				fi

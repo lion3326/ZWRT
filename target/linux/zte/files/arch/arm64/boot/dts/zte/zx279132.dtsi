@@ -655,7 +655,7 @@
 			#interrupt-cells = <1>;
 			linux,pci-domain = <0>;
 			msi-parent = <&msi0>;
-			bus-range = <0x00 0x7f>;
+			bus-range = <0x00 0xff>;
 			num-lanes = <1>;
 			max-link-speed = <1>;
 			reg = <0x0 0x15200000 0x0 0x2000>,
@@ -709,7 +709,7 @@
 			#interrupt-cells = <1>;
 			linux,pci-domain = <1>;
 			msi-parent = <&msi1>;
-			bus-range = <0x00 0x7f>;
+			bus-range = <0x00 0xff>;
 			num-lanes = <1>;
 			max-link-speed = <2>;
 			reg = <0x0 0x15204000 0x0 0x2000>,
@@ -763,7 +763,7 @@
 			#interrupt-cells = <1>;
 			linux,pci-domain = <2>;
 			msi-parent = <&msi2>;
-			bus-range = <0x00 0x7f>;
+			bus-range = <0x00 0xff>;
 			num-lanes = <1>;
 			max-link-speed = <2>;
 			reg = <0x0 0x15202000 0x0 0x2000>,

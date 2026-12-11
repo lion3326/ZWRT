@@ -26,33 +26,65 @@ kill_stale_postup() {
 }
 
 prism_core_pids() {
-	local p comm
-	for p in $(pgrep -f "[-][d] ${RUNTIME_DIR} [-][f] ${RUNTIME_DIR}/[c]onfig[.]yaml" 2>/dev/null || true); do
+	local p comm seen=""
+	for p in \
+		$(pgrep -f "[-][d] ${RUNTIME_DIR} [-][f] ${RUNTIME_DIR}/[c]onfig[.]yaml" 2>/dev/null || true) \
+		$(pgrep -f "[r]un -D ${RUNTIME_DIR} -c ${RUNTIME_DIR}/[c]onfig[.]json" 2>/dev/null || true); do
 		[ "$p" != "$$" ] && [ "$p" != "${PPID:-0}" ] || continue
+		case " $seen " in *" $p "*) continue ;; esac
 		if [ -r "/proc/$p/comm" ]; then
 			comm="$(cat "/proc/$p/comm" 2>/dev/null || true)"
 			case "$comm" in
 				sh|ash|bash|busybox|pgrep|pkill|prism-ctl|luci-sysupgrade*) continue ;;
 			esac
 		fi
+		seen="${seen:+$seen }$p"
 		printf '%s\n' "$p"
 	done
 }
 
+STOPPING_TUN_DEV=""
+
+short_wait_step() {
+	sleep 0.2 2>/dev/null || sleep 1
+}
+
 wait_core_stopped() {
-	local tun_dev pids i=0
+	local tun_dev prev_tun pids i=0 max_ticks=40
+	if ! sleep 0.2 2>/dev/null; then
+		max_ticks=8
+	fi
 	tun_dev="$(uci -q get prism.config.tun_device || echo 'prism0')"
-	while [ "$i" -lt 6 ]; do
+	prev_tun="${STOPPING_TUN_DEV:-}"
+	if [ -z "$prev_tun" ] && [ -f "$RUNTIME_DIR/applied.state" ]; then
+		prev_tun="$(sed -n 's/^tun=//p' "$RUNTIME_DIR/applied.state" 2>/dev/null | head -n 1)"
+	fi
+	while [ "$i" -lt "$max_ticks" ]; do
 		pids="$(prism_core_pids)"
-		if [ -z "$pids" ] && [ ! -d "/sys/class/net/$tun_dev" ]; then
+		if [ -z "$pids" ] && [ ! -d "/sys/class/net/$tun_dev" ] && \
+		   { [ -z "$prev_tun" ] || [ ! -d "/sys/class/net/$prev_tun" ]; }; then
 			return 0
 		fi
-		if [ "$i" -eq 4 ] && [ -n "$pids" ]; then
-			kill $pids 2>/dev/null || true
+		if [ -n "$pids" ]; then
+			if [ "$max_ticks" -eq 40 ]; then
+				if [ "$i" -eq 15 ]; then
+					kill $pids 2>/dev/null || true
+				elif [ "$i" -ge 30 ]; then
+					kill -9 $pids 2>/dev/null || true
+				fi
+			else
+				if [ "$i" -eq 3 ]; then
+					kill $pids 2>/dev/null || true
+				elif [ "$i" -ge 6 ]; then
+					kill -9 $pids 2>/dev/null || true
+				fi
+			fi
 		fi
-		sleep 1
+		short_wait_step
 		i=$((i + 1))
 	done
+	pids="$(prism_core_pids)"
+	[ -n "$pids" ] && kill -9 $pids 2>/dev/null || true
 	return 0
 }
 
@@ -61,7 +93,7 @@ boot() {
 }
 
 start_service() {
-	local enabled core_bin npu_offload
+	local enabled core_bin core_type npu_offload
 	kill_stale_postup
 
 	config_load prism
@@ -71,6 +103,11 @@ start_service() {
 		return 0
 	fi
 
+	config_get core_type config core_type "mihomo"
+	case "$core_type" in
+		singbox|sing-box) core_type="singbox" ;;
+		*) core_type="mihomo" ;;
+	esac
 	config_get_bool npu_offload config npu_offload 1
 
 	if [ ! -c /dev/net/tun ]; then
@@ -89,17 +126,21 @@ start_service() {
 	core_bin="$("$PROG_CTL" resolve-core)"
 	[ -n "$core_bin" ] && [ -x "$core_bin" ] || {
 		"$PROG_CTL" down >/dev/null 2>&1 || true
-		"$PROG_CTL" set-error "core binary not found or not executable (upload or download core in Core tab)" >/dev/null 2>&1 || true
-		logger -t prism "core binary not found or not executable"
+		"$PROG_CTL" set-error "core binary ($core_type) not found or not executable (upload or download core in Diagnostics tab)" >/dev/null 2>&1 || true
+		logger -t prism "core binary ($core_type) not found or not executable"
 		return 1
 	}
 
-	logger -t prism "starting core: $core_bin -d $RUNTIME_DIR -f $RUNTIME_DIR/config.yaml (npu_offload=$npu_offload)"
-
 	procd_open_instance "core"
-	procd_set_param command "$core_bin" -d "$RUNTIME_DIR" -f "$RUNTIME_DIR/config.yaml"
+	if [ "$core_type" = "singbox" ]; then
+		logger -t prism "starting sing-box core: $core_bin run -D $RUNTIME_DIR -c $RUNTIME_DIR/config.json --disable-color (npu_offload=$npu_offload)"
+		procd_set_param command "$core_bin" run -D "$RUNTIME_DIR" -c "$RUNTIME_DIR/config.json" --disable-color
+	else
+		logger -t prism "starting mihomo core: $core_bin -d $RUNTIME_DIR -f $RUNTIME_DIR/config.yaml (npu_offload=$npu_offload)"
+		procd_set_param command "$core_bin" -d "$RUNTIME_DIR" -f "$RUNTIME_DIR/config.yaml"
+	fi
 	if [ "$npu_offload" -eq 0 ]; then
-		procd_set_param env MIHOMO_NO_HW_SEC=1
+		procd_set_param env MIHOMO_NO_HW_SEC=1 SINGBOX_NO_HW_SEC=1 PRISM_NO_HW_SEC=1
 	fi
 	procd_set_param limits nofile="65535 65535"
 	procd_set_param respawn 3600 5 5
@@ -124,13 +165,15 @@ start_service() {
 }
 
 stop_service() {
+	if [ -f "$RUNTIME_DIR/applied.state" ]; then
+		STOPPING_TUN_DEV="$(sed -n 's/^tun=//p' "$RUNTIME_DIR/applied.state" 2>/dev/null | head -n 1)"
+	fi
 	kill_stale_postup
 	"$PROG_CTL" down >/dev/null 2>&1 || true
 }
 
 reload_service() {
 	stop
-	wait_core_stopped
 	start
 }
 

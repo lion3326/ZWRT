@@ -220,6 +220,43 @@
 		zte,split-write;
 		zte,frame-gap-us = <12>;
 		phy-handle = <&rtl8221b>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* XMAC0: CPU-facing conduit to the 9132 peer link.  Not a
+			 * user netdev; the SoC side is the eth0 conduit.
+			 */
+			port@0 {
+				reg = <0>;
+				phy-mode = "10gbase-r";
+				fixed-link {
+					speed = <10000>;
+					full-duplex;
+				};
+			};
+
+			/* XMAC2: downstream FTTR mini-OLT (not a user Ethernet LAN
+			 * port); keep disabled until FTTR OLT support is implemented.
+			 */
+			port@2 {
+				reg = <2>;
+				phy-mode = "10gbase-r";
+				status = "disabled";
+			};
+
+			/* XMAC3: 2.5G RTL8226B user port.  The SoC side is the
+			 * XMAC0 conduit (eth0); this label is the user-facing
+			 * netdev created by the companion LAN driver.
+			 */
+			zx201_lan: port@3 {
+				reg = <3>;
+				label = "lan1";
+				phy-mode = "2500base-x";
+				phy-handle = <&rtl8221b>;
+			};
+		};
 	};
 };
 
@@ -255,8 +292,9 @@
  * here so MT7916 uses 16B WOE (patch 428) cleanly alongside UNI57 (patch 431).
  */
 &nppt {
-	label = "lan1";
+	label = "eth0";
 	zte,companion-port;
+	zte,companion-lan = <&zx201_lan>;
 	phy-mode = "10gbase-r";
 
 	fixed-link {

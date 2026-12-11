@@ -1,11 +1,60 @@
 'use strict';
 'require baseclass';
 'require fs';
+'require rpc';
 'require ui';
 
 var CSS_ID = 'zpon-stylesheet-v3-r10';
 var CSS_HREF = L.resource('zte-pon/zte-pon.css') + '?v=3.0.0-10';
-var BIND_REQ_PATH = '/tmp/.zte-pon-bind.req';
+
+var MGR_RPC_METHODS = {
+	'status-json': 'status_json',
+	'bind-context': 'bind_context',
+	'l2br-json': 'l2br_json',
+	'l2br': 'l2br',
+	'status': 'status',
+	'events': 'events',
+	'hw-regs': 'hw_regs',
+	'capture-omci': 'capture_omci',
+	'capture-omci-json': 'capture_omci_json',
+	'apply': 'apply',
+	'reinit': 'reinit',
+	'register': 'register',
+	'stop': 'stop',
+	'calibrate': 'calibrate',
+	'sync-factory': 'sync_factory',
+	'backup-param': 'backup_param',
+	'backup-calib': 'backup_calib',
+	'collect-debug': 'collect_debug'
+};
+
+var BIND_RPC_METHODS = {
+	'bind-wan': 'bind_wan',
+	'bind-iptv': 'bind_iptv',
+	'bind-bridge': 'bind_bridge',
+	'unbind-bridge': 'unbind_bridge'
+};
+
+var rpcCache = {};
+
+function getMgrRpc(methodName, params) {
+	if (!rpcCache[methodName]) {
+		rpcCache[methodName] = rpc.declare({
+			object: 'luci.zte-pon',
+			method: methodName,
+			params: params || [],
+			expect: { '': {} }
+		});
+	}
+	return rpcCache[methodName];
+}
+
+var callCleanupDownload = rpc.declare({
+	object: 'luci.zte-pon',
+	method: 'cleanup_download',
+	params: ['path'],
+	expect: { '': {} }
+});
 
 function ensureCss() {
 	if (typeof document === 'undefined' || document.getElementById(CSS_ID))
@@ -30,17 +79,27 @@ function parseJsonSafe(raw, fallback) {
 	}
 }
 
-function execMgr(cmd) {
-	return fs.exec('/usr/sbin/zte-pon-mgr', [cmd]).then(function(res) {
-		var code = (res && typeof res.code === 'number') ? res.code : 0;
-		var stdout = (res && typeof res.stdout === 'string') ? res.stdout : '';
-		var stderr = (res && typeof res.stderr === 'string') ? res.stderr.trim() : '';
+function unwrapMgrResp(cmd, res) {
+	if (!res || typeof res !== 'object' || typeof res.code !== 'number')
+		throw new Error(_('Invalid JSON response from zte-pon-mgr %s').format(cmd));
 
-		if (code !== 0) {
-			var msg = stderr || stdout.trim() || ('zte-pon-mgr ' + cmd + ' exited with code ' + code);
-			throw new Error(msg);
-		}
-		return stdout;
+	var code = res.code;
+	var stdout = (typeof res.stdout === 'string') ? res.stdout : '';
+	var stderr = (typeof res.stderr === 'string') ? res.stderr.trim() : '';
+
+	if (code !== 0) {
+		var msg = stderr || stdout.trim() || ('zte-pon-mgr ' + cmd + ' exited with code ' + code);
+		throw new Error(msg);
+	}
+	return stdout;
+}
+
+function execMgr(cmd) {
+	var method = MGR_RPC_METHODS[cmd];
+	if (!method)
+		return Promise.reject(new Error('Unsupported zte-pon-mgr command: ' + cmd));
+	return getMgrRpc(method)().then(function(res) {
+		return unwrapMgrResp(cmd, res);
 	});
 }
 
@@ -138,13 +197,16 @@ function fetchBindContext(fallback) {
 }
 
 function execBindAction(subcmd, params) {
+	var method = BIND_RPC_METHODS[subcmd];
+	if (!method)
+		return Promise.reject(new Error('Unsupported zte-pon-mgr bind command: ' + subcmd));
 	var payload = serializeBindReq(params);
-	return fs.write(BIND_REQ_PATH, payload, 384).then(function() {
-		return execMgrJson(subcmd);
-	}).catch(function(err) {
-		return fs.remove(BIND_REQ_PATH).catch(function() {}).then(function() {
-			throw err;
-		});
+	return getMgrRpc(method, ['payload'])(payload).then(function(res) {
+		var out = unwrapMgrResp(subcmd, res);
+		var parsed = parseJsonSafe(out, null);
+		if (parsed === null)
+			throw new Error(_('Invalid JSON response from zte-pon-mgr %s').format(subcmd));
+		return parsed;
 	});
 }
 
@@ -177,7 +239,7 @@ function downloadTmpFile(tmpPath, filename) {
 			document.body.removeChild(a);
 			window.URL.revokeObjectURL(url);
 		}, 1500);
-		return fs.remove(tmpPath).catch(function() {});
+		return callCleanupDownload(tmpPath).catch(function() {});
 	});
 }
 

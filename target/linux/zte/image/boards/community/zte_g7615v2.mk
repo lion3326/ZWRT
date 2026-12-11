@@ -13,9 +13,9 @@
 #    bob_GN28L96_gpon.bin for GN28L97, plus UX336x/GN28L95/EEPROM auto-probe)
 #    loaded automatically from "parameter tags" / "wlan" / "usercfg" by
 #    zte-pon-calibrate.
-#  - MediaTek MT7916 Wi-Fi 6 (192 KiB 0x7916 caldata in "wlan") supports
-#    optional mt76 or mtwifi packages; FTTR downstream mini-OLT and VoIP POTS
-#    are unadapted.
+#  - MediaTek MT7916 DBDC Wi-Fi 6 (dual PCIe HIF 0x7906 + 0x790a, 4 KiB JFFS2
+#    0x7916 caldata in "wlan") via OpenWrt native mac80211/mt76 (kmod-mt7915e);
+#    FTTR downstream mini-OLT and VoIP POTS are unadapted.
 
 define Device/zte_g7615v2
   $(Device/zte-xgpon-onu-nand-ubi)
@@ -23,6 +23,11 @@ define Device/zte_g7615v2
   DEVICE_MODEL := ZXHN G7615V2
   DEVICE_DTS := zx279133-zte-g7615v2
   KERNEL_SIZE := 16384k
+  DEVICE_PACKAGES += \
+	kmod-mt7915e \
+	kmod-mt7916-firmware \
+	wpad-openssl \
+	zte-wlan-caldata
   SUPPORTED_DEVICES := zte,g7615v2 zte,zxhn-g7615v2
 endef
 TARGET_DEVICES += zte_g7615v2

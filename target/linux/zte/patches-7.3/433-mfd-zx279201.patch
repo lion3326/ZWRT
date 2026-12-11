@@ -76,7 +76,7 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +obj-$(CONFIG_MFD_ZX279201)		+= zx279201.o
 --- /dev/null
 +++ b/drivers/mfd/zx279201.c
-@@ -0,0 +1,921 @@
+@@ -0,0 +1,929 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Copyright (C) 2026 Enceka <enceka@yeah.net> */
 +#include <linux/bitfield.h>
@@ -99,7 +99,7 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +#define ZX201_ID_REG 0x4c
 +#define ZX201_ID 0x201d
 +
-+#define ZX201_CPU_MAC		0x090000
++#define ZX201_INNERPORT_MAC		0x090000
 +#define ZX201_RJ45_MAC		0x0a0000
 +#define ZX201_CPU_PCS_CTRL	0x10c0000
 +#define ZX201_RJ45_PCS_CTRL	0x18c0000
@@ -114,10 +114,12 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +#define ZX201_MAC_TX_CTRL	0x000
 +#define ZX201_MAC_RX_CTRL	0x004
 +#define ZX201_MAC_FRAME_CFG	0x008
++#define ZX201_MAC_FLOW_CTRL	0x070
 +#define ZX201_MAC_MODE_CFG	0x0a0
 +#define ZX201_MAC_DUPLEX	0x140
 +#define ZX201_MAC_MISC_CFG	0xd00
 +#define ZX201_MAC_ENABLE	BIT(0)
++#define ZX201_MAC_TFE		BIT(1)
 +#define ZX201_MAC_TX_JABBER	BIT(16)
 +#define ZX201_MAC_SPEED_MASK	GENMASK(31, 29)
 +#define ZX201_MAC_HALF_DUPLEX	BIT(24)
@@ -221,8 +223,8 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +	    (reg >= 0x050000 && reg <= 0x050fff) || reg == 0x0b0035)
 +		return true;
 +
-+	return !write && (reg == ZX201_ID_REG || reg == ZX201_CPU_MAC ||
-+			  reg == ZX201_CPU_MAC + 1 || reg == ZX201_CPU_MAC + 9);
++	return !write && (reg == ZX201_ID_REG || reg == ZX201_INNERPORT_MAC ||
++			  reg == ZX201_INNERPORT_MAC + 1 || reg == ZX201_INNERPORT_MAC + 9);
 +}
 +
 +static long zx201_miniolt_ioctl(struct file *file, unsigned int cmd,
@@ -441,6 +443,12 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +	ret = regmap_set_bits(map, base + ZX201_MAC_MISC_CFG, BIT(9));
 +	if (ret)
 +		return ret;
++	if (base == ZX201_RJ45_MAC) {
++		ret = regmap_set_bits(map, base + ZX201_MAC_FLOW_CTRL,
++				      ZX201_MAC_TFE);
++		if (ret)
++			return ret;
++	}
 +	ret = regmap_set_bits(map, base + ZX201_MAC_RX_CTRL, ZX201_MAC_ENABLE);
 +	if (ret)
 +		return ret;
@@ -453,8 +461,8 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +
 +	regmap_clear_bits(map, ZX201_RJ45_MAC + ZX201_MAC_TX_CTRL, ZX201_MAC_ENABLE);
 +	regmap_clear_bits(map, ZX201_RJ45_MAC + ZX201_MAC_RX_CTRL, ZX201_MAC_ENABLE);
-+	regmap_clear_bits(map, ZX201_CPU_MAC + ZX201_MAC_TX_CTRL, ZX201_MAC_ENABLE);
-+	regmap_clear_bits(map, ZX201_CPU_MAC + ZX201_MAC_RX_CTRL, ZX201_MAC_ENABLE);
++	regmap_clear_bits(map, ZX201_INNERPORT_MAC + ZX201_MAC_TX_CTRL, ZX201_MAC_ENABLE);
++	regmap_clear_bits(map, ZX201_INNERPORT_MAC + ZX201_MAC_RX_CTRL, ZX201_MAC_ENABLE);
 +}
 +
 +static int zx201_configure_cpu_port(struct regmap *map)
@@ -486,7 +494,7 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +	ret = zx201_pcs_restart(map, ZX201_CPU_PCS_CTRL);
 +	if (ret)
 +		return ret;
-+	return zx201_mac_configure(map, ZX201_CPU_MAC, 0);
++	return zx201_mac_configure(map, ZX201_INNERPORT_MAC, 0);
 +}
 +
 +static int zx201_configure_rj45_phy(struct device *dev)
@@ -507,7 +515,7 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +		goto out;
 +	}
 +	if (phydev->attached_dev) {
-+		ret = -EBUSY;
++		ret = 0; /* netdev owns PHY init once attached */
 +		goto out;
 +	}
 +	phydev->interface = PHY_INTERFACE_MODE_2500BASEX;
@@ -728,7 +736,7 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +	if (ret)
 +		return ret;
 +	len += sysfs_emit_at(buf, len,
-+		"innerport_status=%#x cpu_xmac2_link=%u rj45_xmac3_link=%u\n",
++		"innerport_status=%#x innerport_xmac0_link=%u rj45_xmac3_link=%u\n",
 +		cpu_pll, !!(cpu_pll & BIT(0)), !!(cpu_pll & BIT(1)));
 +
 +	ret = zx201_rj45_phy_status(dev, &speed, &full_duplex);
@@ -746,7 +754,7 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +		const char *name;
 +		unsigned int base;
 +	} ports[] = {
-+		{ "cpu_xmac2", ZX201_CPU_MAC },
++		{ "innerport_xmac0", ZX201_INNERPORT_MAC },
 +		{ "rj45_xmac3", ZX201_RJ45_MAC },
 +	};
 +	struct regmap *map = dev_get_drvdata(dev);
@@ -944,12 +952,12 @@ Subject: [PATCH] mfd: add ZTE ZX279201 companion switch management driver
 +	zx201_disable_ports(regmap);
 +	ret = zx201_configure_cpu_port(regmap);
 +	if (ret)
-+		return dev_err_probe(&spi->dev, ret, "XMAC2 10GBASE-R setup failed\n");
++		return dev_err_probe(&spi->dev, ret, "XMAC0 innerport 10GBASE-R setup failed\n");
 +	ret = zx201_configure_rj45_port(regmap);
 +	if (ret)
 +		return dev_err_probe(&spi->dev, ret, "XMAC3 2500BASE-X setup failed\n");
 +	if (!regmap_read(regmap, ZX201_UNI_RX_STATUS, &id))
-+		dev_info(&spi->dev, "XMAC2 10GBASE-R and XMAC3 2500BASE-X configured, CPU CDR %s\n",
++		dev_info(&spi->dev, "XMAC0 innerport 10GBASE-R and XMAC3 2500BASE-X configured, CPU CDR %s\n",
 +			 id & ZX201_UNI_CDR_LOCK ? "locked" : "unlocked");
 +
 +	dt_miniolt = of_property_read_bool(spi->dev.of_node, "zte,miniolt-enable");

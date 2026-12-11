@@ -14,6 +14,124 @@ var CUSTOM_OAF_PATH = '/etc/sqm-npu/custom_oaf.cfg';
 var OAF_DB_PATH = '/etc/sqm-npu/oaf.db';
 var OAF_DB_STAGE_PATH = '/tmp/sqm-npu-oaf.db.upload';
 
+/* Optional app-icon pack carried inside the user's oaf.db (ZOAF v3):
+ * zte-core extracts it to /tmp/run/sqm-npu-icons, and the static path
+ * /luci-static/resources/zte-sqm-icons is a symlink to that tmpfs dir.
+ * The repo/firmware carry zero icon assets; without an icon pack every
+ * chip renders as plain text. Sprite/apps.json URLs are cache-busted
+ * with the oaf.db CRC/size so replacing oaf.db refreshes immediately. */
+var APP_ICON_MAP = {};
+var APP_ICON_SPRITE = '';
+var APP_ICON_COLS = 24;
+var APP_ICON_VER = '';
+var APP_ICON_LOADING = false;
+var APP_ICON_LOADING_VER = '';
+var APP_ICON_REQ_SEQ = 0;
+var APP_ICON_FAIL_VER = '';
+var APP_ICON_RETRY_AT = 0;
+
+function resetIconPack() {
+	APP_ICON_REQ_SEQ++;
+	APP_ICON_MAP = {};
+	APP_ICON_SPRITE = '';
+	APP_ICON_COLS = 24;
+	APP_ICON_VER = '';
+	APP_ICON_LOADING = false;
+	APP_ICON_LOADING_VER = '';
+	APP_ICON_FAIL_VER = '';
+	APP_ICON_RETRY_AT = 0;
+}
+
+function loadIconPack(cfg, onReady) {
+	if (!cfg || !cfg.oaf_db_present || cfg.oaf_db_valid === false ||
+	    cfg.oaf_db_enabled === false || cfg.oaf_db_icons !== true) {
+		resetIconPack();
+		return;
+	}
+	var ver = String(Number(cfg.oaf_db_crc) || 0) + '_' +
+		String(Number(cfg.oaf_db_size) || 0) + '_' +
+		String(Number(cfg.oaf_db_icon_bytes) || 0);
+	if (ver === APP_ICON_VER && APP_ICON_SPRITE)
+		return;
+	if (APP_ICON_VER && ver !== APP_ICON_VER) {
+		APP_ICON_MAP = {};
+		APP_ICON_SPRITE = '';
+		APP_ICON_VER = '';
+	}
+	if (APP_ICON_LOADING && APP_ICON_LOADING_VER === ver)
+		return;
+	if (APP_ICON_FAIL_VER === ver && Date.now() < APP_ICON_RETRY_AT)
+		return;
+	if (typeof fetch !== 'function' || typeof L === 'undefined' || !L ||
+	    typeof L.resource !== 'function')
+		return;
+	var reqSeq = ++APP_ICON_REQ_SEQ;
+	APP_ICON_LOADING = true;
+	APP_ICON_LOADING_VER = ver;
+	var verParam = encodeURIComponent(ver);
+	fetch(L.resource('zte-sqm-icons/apps.json') + '?v=' + verParam)
+		.then(function(r) { return r && r.ok ? r.json() : null; })
+		.then(function(j) {
+			if (reqSeq !== APP_ICON_REQ_SEQ)
+				return;
+			var spriteUrl = L.resource('zte-sqm-icons/sprite.webp') + '?v=' + verParam;
+			if (j && j.apps && typeof j.apps === 'object' && !Array.isArray(j.apps) &&
+			    !/['"()\\\r\n]/.test(spriteUrl)) {
+				var cols = Math.floor(Number(j.cols));
+				APP_ICON_MAP = j.apps;
+				APP_ICON_COLS = (isFinite(cols) && cols >= 1 && cols <= 256) ? cols : 24;
+				APP_ICON_SPRITE = spriteUrl;
+				APP_ICON_VER = ver;
+				APP_ICON_FAIL_VER = '';
+				APP_ICON_RETRY_AT = 0;
+				if (typeof onReady === 'function')
+					onReady();
+			} else {
+				APP_ICON_MAP = {};
+				APP_ICON_SPRITE = '';
+				APP_ICON_VER = '';
+				APP_ICON_FAIL_VER = ver;
+				APP_ICON_RETRY_AT = Date.now() + 15000;
+			}
+		})
+		.catch(function() {
+			if (reqSeq !== APP_ICON_REQ_SEQ)
+				return;
+			APP_ICON_MAP = {};
+			APP_ICON_SPRITE = '';
+			APP_ICON_VER = '';
+			APP_ICON_FAIL_VER = ver;
+			APP_ICON_RETRY_AT = Date.now() + 15000;
+		})
+		.then(function() {
+			if (reqSeq === APP_ICON_REQ_SEQ) {
+				APP_ICON_LOADING = false;
+				APP_ICON_LOADING_VER = '';
+			}
+		});
+}
+
+function appIconEl(appId) {
+	if (!appId || !APP_ICON_SPRITE)
+		return null;
+	var key = String(appId);
+	if (!Object.prototype.hasOwnProperty.call(APP_ICON_MAP, key))
+		return null;
+	var pos = APP_ICON_MAP[key];
+	if (!Array.isArray(pos) || pos.length < 2)
+		return null;
+	var col = Number(pos[0]);
+	var row = Number(pos[1]);
+	if (!isFinite(col) || !isFinite(row) || col < 0 || row < 0)
+		return null;
+	return E('span', {
+		'class': 'zsqm-appico',
+		'style': 'background-image:url(\'' + APP_ICON_SPRITE + '\');' +
+			'background-size:' + (APP_ICON_COLS * 16) + 'px auto;' +
+			'background-position:-' + (col * 16) + 'px -' + (row * 16) + 'px;'
+	});
+}
+
 var callUciCommit = rpc.declare({
 	object: 'uci',
 	method: 'commit',
@@ -264,6 +382,9 @@ function describeOafDb(cfg) {
 	var domains = Number(cfg.oaf_db_domains) || 0;
 	var sigs = Number(cfg.oaf_db_sigs) || 0;
 	var rules = domains + sigs;
+	var hasIcons = !!(valid && cfg.oaf_db_icons === true);
+	var iconBytes = Number(cfg.oaf_db_icon_bytes) || 0;
+	var iconNote = hasIcons ? (' · 含图标包' + (iconBytes ? (' (' + fmtBytes(iconBytes) + ')') : '')) : '';
 	var verLabel = ver ? ('ZOAF v' + ver) : 'ZOAF';
 	var info = {
 		present: present,
@@ -274,7 +395,9 @@ function describeOafDb(cfg) {
 		apps: apps,
 		domains: domains,
 		sigs: sigs,
-		rules: rules
+		rules: rules,
+		hasIcons: hasIcons,
+		iconBytes: iconBytes
 	};
 
 	if (!present) {
@@ -284,7 +407,7 @@ function describeOafDb(cfg) {
 		info.tagText = '未安装';
 		info.shortText = 'oaf.db · 未安装';
 		info.kpiText = 'oaf.db 未安装';
-		info.detailText = '未检测到外部编译规则库 /etc/sqm-npu/oaf.db；可点击「上传 oaf.db」导入 ZOAF v2 规则包，或在下方编写 custom_oaf.cfg。';
+		info.detailText = '未检测到外部编译规则库 /etc/sqm-npu/oaf.db；可点击「上传 oaf.db」导入 ZOAF v2/v3 规则包（v3 可含应用图标包），或在下方编写 custom_oaf.cfg。';
 	} else if (!valid) {
 		info.pillCls = 'zsqm-pill-warn';
 		info.boxCls = 'is-err';
@@ -300,7 +423,7 @@ function describeOafDb(cfg) {
 		info.tagText = verLabel + ' · 已禁用';
 		info.shortText = 'oaf.db · 已禁用 (' + fmtBytes(size) + ')';
 		info.kpiText = 'oaf.db 已禁用 · ' + fmtBytes(size);
-		info.detailText = verLabel + ' · ' + fmtBytes(size) + ' · ' + apps + ' 应用 / ' + domains + ' 域名 / ' + sigs + ' 特征（已在高级参数中关闭加载）。';
+		info.detailText = verLabel + ' · ' + fmtBytes(size) + ' · ' + apps + ' 应用 / ' + domains + ' 域名 / ' + sigs + ' 特征' + iconNote + '（已在高级参数中关闭加载）。';
 	} else {
 		info.pillCls = 'zsqm-pill-ok';
 		info.boxCls = 'is-ok';
@@ -308,7 +431,7 @@ function describeOafDb(cfg) {
 		info.tagText = verLabel + ' · 已就绪';
 		info.shortText = 'oaf.db · ' + (apps ? (apps + ' 应用') : (rules + ' 规则')) + ' (' + fmtBytes(size) + ')';
 		info.kpiText = 'oaf.db ' + verLabel + ' · ' + fmtBytes(size) + ' (' + apps + ' 应用/' + rules + ' 规则)';
-		info.detailText = verLabel + ' · 体积 ' + fmtBytes(size) + ' · 收录 ' + apps + ' 款应用 · ' + domains + ' 条域名规则 · ' + sigs + ' 条七层特征（升级保留）。';
+		info.detailText = verLabel + ' · 体积 ' + fmtBytes(size) + ' · 收录 ' + apps + ' 款应用 · ' + domains + ' 条域名规则 · ' + sigs + ' 条七层特征' + iconNote + '（升级保留）。';
 	}
 	return info;
 }
@@ -464,6 +587,7 @@ var STYLESHEET = (function() {
 		'.zsqm-bar-fill { height:100%; border-radius:999px; transition:width 0.25s ease; }',
 		'.zsqm-chips { display:flex; flex-wrap:wrap; gap:8px; }',
 		'.zsqm-chip { display:inline-flex; align-items:center; gap:6px; padding:5px 10px; border-radius:8px; font-size:12px; background:var(--zsqm-surface-subtle); color:var(--zsqm-text); border:1px solid var(--zsqm-border); }',
+		'.zsqm-appico { display:inline-block; width:16px; height:16px; flex:0 0 16px; border-radius:3px; background-repeat:no-repeat; }',
 		'.zsqm-chip-cust { background:var(--zsqm-warn-bg); color:var(--zsqm-warn-fg); border-color:var(--zsqm-warn-border); }',
 		'.zsqm-chip-cat { display:inline-flex; align-items:center; gap:5px; padding:4px 9px; border-radius:6px; background:var(--zsqm-surface); color:var(--zsqm-text); border:1px solid var(--zsqm-border); font-size:12px; cursor:pointer; }',
 		'.zsqm-chip-app { display:inline-flex; align-items:center; gap:5px; padding:4px 9px; border-radius:6px; background:var(--zsqm-info-bg); color:var(--zsqm-info-fg); border:1px solid var(--zsqm-info-border); font-size:12px; cursor:pointer; }',
@@ -1132,10 +1256,11 @@ return view.extend({
 							self.openAppLimitModal({ app_id: ah.app_id, cat_id: ah.cat_id || 0, name: cleanNm, mac: 'any' });
 						} : null
 					}, [
+						appIconEl(ah.app_id),
 						E('strong', {}, [cleanNm]),
 						E('span', { 'class': 'zsqm-text-accent', 'style': 'font-weight:600;' }, 'Q' + (ah.queue || 0)),
 						E('span', { 'class': 'zsqm-muted' }, fmtCompactNum(ah.hits || 0) + ' 流')
-					]);
+					].filter(function(x) { return x != null; }));
 				})) : E('div', { 'class': 'zsqm-muted' },
 					queueSplit
 						? '当前暂无应用命中记录，产生匹配 OAF 规则的业务流量后将在此实时显示。'
@@ -3430,7 +3555,11 @@ return view.extend({
 	},
 
 	refreshActiveView: function(fromPoll) {
+		var self = this;
 		if (!this.dashRoot || !this.customTextRef) return;
+		loadIconPack(this.lastStatus && this.lastStatus.config, function() {
+			self.refreshActiveView(true);
+		});
 
 		/* Self-heal stale hover flag if the previous .zsqm-dev-list lost hover or was detached */
 		var existList = this.dashRoot.querySelector ? this.dashRoot.querySelector('.zsqm-dev-list') : null;
@@ -3656,7 +3785,7 @@ return view.extend({
 		o.default = '0';
 
 		o = s.taboption('advanced', form.Flag, 'enable_oaf_db', '启用外部编译规则库 (/etc/sqm-npu/oaf.db)',
-			'若已上传外部 ZOAF v2 编译规则库 (/etc/sqm-npu/oaf.db)，开启后自动加载。');
+			'若已上传外部 ZOAF v2/v3 编译规则库 (/etc/sqm-npu/oaf.db)，开启后自动加载（v3 可附带应用图标包）。');
 		o.default = '1';
 
 		o = s.taboption('advanced', form.Flag, 'enable_custom_oaf', '启用自定义文本规则 (/etc/sqm-npu/custom_oaf.cfg)',

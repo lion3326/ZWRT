@@ -178,25 +178,49 @@ case "${1:-}" in
 		} > "$LEASE_FILE.tmp"
 		mv -f "$LEASE_FILE.tmp" "$LEASE_FILE"
 
-		PASS_DNS="$(iptv_get_uci pass_iptv_dns 1)"
-		CUSTOM_DNS="$(iptv_get_uci custom_dns '')"
-		DHCP_EN="$(iptv_get_uci dhcp_enable 1)"
-		if [ "$DHCP_EN" = "1" ] && uci -q get dhcp.zte_iptv_lan >/dev/null 2>&1; then
-			WANT_OPT=""
-			if [ -n "$CUSTOM_DNS" ]; then
-				DNS_CSV="$(printf '%s' "$CUSTOM_DNS" | tr ',' ' ' | awk '{for(i=1;i<=NF;i++){printf "%s%s",(i>1?",":""),$i}}')"
-				[ -n "$DNS_CSV" ] && WANT_OPT="6,$DNS_CSV"
-			elif [ "$PASS_DNS" = "1" ] && [ -n "${dns:-}" ]; then
-				DNS_CSV="$(printf '%s' "$dns" | awk '{for(i=1;i<=NF;i++){printf "%s%s",(i>1?",":""),$i}}')"
-				[ -n "$DNS_CSV" ] && WANT_OPT="6,$DNS_CSV"
+		mkdir -p /var/lock 2>/dev/null || true
+		DHCP_CHANGED=0
+		if (
+			tries=20
+			while [ "$tries" -gt 0 ]; do
+				if flock -n 9 2>/dev/null; then
+					break
+				fi
+				tries=$((tries - 1))
+				sleep 1
+			done
+			[ "$tries" -gt 0 ] || exit 2
+
+			[ "$(iptv_get_uci enabled 0)" = "1" ] || exit 0
+			PASS_DNS="$(iptv_get_uci pass_iptv_dns 1)"
+			CUSTOM_DNS="$(iptv_get_uci custom_dns '')"
+			DHCP_EN="$(iptv_get_uci dhcp_enable 1)"
+			if [ "$DHCP_EN" = "1" ] && uci -q get dhcp.zte_iptv_lan >/dev/null 2>&1; then
+				WANT_OPT=""
+				if [ -n "$CUSTOM_DNS" ]; then
+					DNS_CSV="$(printf '%s' "$CUSTOM_DNS" | tr ',' ' ' | awk '{for(i=1;i<=NF;i++){printf "%s%s",(i>1?",":""),$i}}')"
+					[ -n "$DNS_CSV" ] && WANT_OPT="6,$DNS_CSV"
+				elif [ "$PASS_DNS" = "1" ] && [ -n "${dns:-}" ]; then
+					DNS_CSV="$(printf '%s' "$dns" | awk '{for(i=1;i<=NF;i++){printf "%s%s",(i>1?",":""),$i}}')"
+					[ -n "$DNS_CSV" ] && WANT_OPT="6,$DNS_CSV"
+				fi
+				CUR_OPT="$(uci -q get dhcp.zte_iptv_lan.dhcp_option 2>/dev/null || true)"
+				if [ "$CUR_OPT" != "$WANT_OPT" ]; then
+					uci -q delete dhcp.zte_iptv_lan.dhcp_option 2>/dev/null || true
+					[ -n "$WANT_OPT" ] && uci -q add_list "dhcp.zte_iptv_lan.dhcp_option=$WANT_OPT"
+					uci -q commit dhcp && exit 10
+				fi
 			fi
-			CUR_OPT="$(uci -q get dhcp.zte_iptv_lan.dhcp_option 2>/dev/null || true)"
-			if [ "$CUR_OPT" != "$WANT_OPT" ]; then
-				uci -q delete dhcp.zte_iptv_lan.dhcp_option 2>/dev/null || true
-				[ -n "$WANT_OPT" ] && uci -q add_list "dhcp.zte_iptv_lan.dhcp_option=$WANT_OPT"
-				uci -q commit dhcp
-				/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
-			fi
+			exit 0
+		) 9>"/var/lock/zte-iptv.flock"; then
+			:
+		else
+			case "$?" in
+				10) DHCP_CHANGED=1 ;;
+			esac
+		fi
+		if [ "$DHCP_CHANGED" = "1" ]; then
+			/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
 		fi
 
 		if [ "$(uci -q get zte_omcproxy.main.enabled 2>/dev/null || echo 0)" = "1" ] && [ -x /etc/init.d/zte-iptv-omcproxy ]; then

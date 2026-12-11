@@ -36,13 +36,13 @@
  *              S45BSP_power_and_driver_cap (vid=63) writes 0x10e2006c = 0x228a2890;
  *              laser TX power-down sits on gpio2.2 (active-low).
  *  - USB:      Dual xHCI (&usb2 @ 0x15008000 and &usb3 @ 0x15010000)
+ *  - Wi-Fi:    MediaTek MT7916 Wi-Fi 6 DBDC (4 KiB 0x7916 caldata in "wlan"
+ *              extracted read-only by zte-wlan-caldata for mt76; dual PCIe0/1
+ *              HIFs & 32 MiB WOE offload window @ 0x93000000 enabled).
  *  - Unadapted subsystems:
  *              * FTTR downstream optical port (OEM netdev "mini-olt"): no
  *                open-source mini-OLT driver in ZWRT; omitted without
  *                placeholder bindings.
- *              * MediaTek MT7916 Wi-Fi 6: factory 192 KiB caldata in "wlan"
- *                is preserved read-only, PCIe0/PCIe1 RC & 32 MiB WOE offload
- *                window (0x93000000) are enabled for mtkfeeds mtwifi.
  *              * Front-panel status LEDs / buttons: LAN1..LAN4 socket LEDs are
  *                verified on gpio4.2..gpio4.5 (active-low); PON/LOS/WLAN lamps
  *                are not wired on this GPIO bank and remain untouched.

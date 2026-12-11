@@ -399,6 +399,11 @@
 			status = "disabled";
 		};
 
+		usb_cci: syscon@1903000 {
+			compatible = "zte,zx279133-usb-cci", "syscon";
+			reg = <0x0 0x01903000 0x0 0x4>;
+		};
+
 		usb_top: syscon@15000000 {
 			compatible = "zte,zx279133-usb-top", "syscon";
 			reg = <0x0 0x15000000 0x0 0x100>;
@@ -425,6 +430,7 @@
 			resets = <&top_reset ZX279133_TOP_RESET_USB>;
 			zte,usb-top = <&usb_top>;
 			zte,usb-phy = <&usb2_phy>;
+			zte,usb-cci = <&usb_cci>;
 			zte,usb-port = <0>;
 			#address-cells = <1>;
 			#size-cells = <0>;
@@ -448,6 +454,7 @@
 			resets = <&top_reset ZX279133_TOP_RESET_USB>;
 			zte,usb-top = <&usb_top>;
 			zte,usb-phy = <&usb3_phy>;
+			zte,usb-cci = <&usb_cci>;
 			zte,usb-port = <1>;
 			#address-cells = <1>;
 			#size-cells = <0>;
@@ -776,7 +783,7 @@
 		#interrupt-cells = <1>;
 		linux,pci-domain = <0>;
 		msi-parent = <&msi0>;
-		bus-range = <0x00 0x7f>;
+		bus-range = <0x00 0xff>;
 		num-lanes = <1>;
 		max-link-speed = <2>;
 		reg = <0x0 0x15200000 0x0 0x2000>,
@@ -831,7 +838,7 @@
 		#interrupt-cells = <1>;
 		linux,pci-domain = <1>;
 		msi-parent = <&msi1>;
-		bus-range = <0x00 0x7f>;
+		bus-range = <0x00 0xff>;
 		num-lanes = <1>;
 		max-link-speed = <2>;
 		reg = <0x0 0x15202000 0x0 0x2000>,

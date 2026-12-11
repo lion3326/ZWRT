@@ -21,15 +21,19 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <mtd/mtd-user.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#define FWSLOT_LOCK_PATH "/var/lock/zte-fwslot.lock"
 
 #define VER_HDR_SIZE	0x200
 #define UBOOT_SIZE	0x180000
@@ -324,6 +328,43 @@ static void region_feed(struct region *r, uint64_t pos, const uint8_t *buf,
  * itself, then the U-Boot, the kernel and (when H_FS_SIZE > 0) the root
  * filesystem. Returns NULL for an intact slot, otherwise what is wrong with it.
  */
+static int fwslot_lock_acquire(void)
+{
+	const char *path = getenv("ZTE_FWSLOT_LOCK");
+	int fd;
+
+	if (!path || !path[0])
+		path = FWSLOT_LOCK_PATH;
+	fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+	if (fd < 0 && strcmp(path, FWSLOT_LOCK_PATH) == 0 &&
+	    (errno == ENOENT || errno == EACCES || errno == EROFS))
+		fd = open("/tmp/zte-fwslot.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+	if (fd < 0)
+		die("open fwslot lock");
+	while (flock(fd, LOCK_EX) < 0) {
+		if (errno == EINTR)
+			continue;
+		close(fd);
+		die("lock fwslot");
+	}
+	return fd;
+}
+
+static bool parse_u32_strict(const char *s, uint32_t *out)
+{
+	char *end = NULL;
+	unsigned long long v;
+
+	if (!s || !isdigit((unsigned char)s[0]))
+		return false;
+	errno = 0;
+	v = strtoull(s, &end, 10);
+	if (errno != 0 || !end || *end != '\0' || v > UINT32_MAX)
+		return false;
+	*out = (uint32_t)v;
+	return true;
+}
+
 static const char *slot_verify(struct mtd *m, const uint8_t *hdr)
 {
 	uint32_t bs = m->info.erasesize;
@@ -338,10 +379,12 @@ static const char *slot_verify(struct mtd *m, const uint8_t *hdr)
 	int nr = fsz ? 3 : 2;
 	uint8_t *buf;
 
+	if (bs == 0 || bs > MAX_ERASE_SIZE || m->info.size < bs)
+		return "invalid MTD geometry";
 	if (crc32(hdr, H_CRC) != rd32(hdr, H_CRC) ||
 	    crc32(hdr, H_CRC2) != rd32(hdr, H_CRC2))
 		return "version header CRC mismatch";
-	if (foff < koff)
+	if (fsz && foff < koff)
 		return "bad firmware layout";
 
 	r[0] = (struct region){ "U-Boot CRC mismatch", 0, UBOOT_SIZE,
@@ -403,7 +446,7 @@ static void package_load(struct package *p, const char *path)
 {
 	FILE *f = fopen(path, "rb");
 	long size = 0;
-	uint32_t hdr_ofs, body_ofs;
+	uint64_t hdr_ofs, body_ofs;
 
 	if (!f)
 		die(path);
@@ -427,13 +470,14 @@ static void package_load(struct package *p, const char *path)
 
 	if (memcmp(p->data, outer_magic, 16))
 		errno = EINVAL, die("not an SR1010 upgrade package");
-	hdr_ofs = 0x14 + rd32(p->data, 0x10);
-	body_ofs = hdr_ofs + VER_HDR_SIZE;
-	if (body_ofs > p->size)
+	hdr_ofs = (uint64_t)OUTER_HDR_SIZE + (uint64_t)rd32(p->data, 0x10);
+	body_ofs = hdr_ofs + (uint64_t)VER_HDR_SIZE;
+	if (body_ofs > (uint64_t)p->size ||
+	    (uint64_t)p->size - body_ofs > UINT32_MAX)
 		errno = EINVAL, die("truncated header");
 	p->hdr = p->data + hdr_ofs;
 	p->body = p->data + body_ofs;
-	p->body_len = p->size - body_ofs;
+	p->body_len = (uint32_t)((uint64_t)p->size - body_ofs);
 
 	if (memcmp(p->hdr + H_INNER_MAGIC, inner_magic, 16))
 		errno = EINVAL, die("bad version header");
@@ -449,9 +493,15 @@ static void package_load(struct package *p, const char *path)
 	uint32_t ksz = rd32(p->hdr, H_KERNEL_SIZE);
 	uint32_t foff = rd32(p->hdr, H_FS_FILEOFS);
 	uint32_t fsz = rd32(p->hdr, H_FS_SIZE);
+	uint64_t kstart = (uint64_t)UBOOT_SIZE + (uint64_t)KERNEL_MAGIC_SIZE;
 
 	if (!ksz || (uint64_t)koff + ksz > p->size || (uint64_t)foff + fsz > p->size)
 		errno = EINVAL, die("region outside package");
+	if ((uint64_t)koff != body_ofs + kstart ||
+	    (fsz > 0 && foff < koff) ||
+	    kstart + (uint64_t)ksz > (uint64_t)p->body_len ||
+	    (fsz > 0 && kstart + (uint64_t)(foff - koff) + (uint64_t)fsz > (uint64_t)p->body_len))
+		errno = EINVAL, die("bad firmware layout");
 	if (crc32(p->body, UBOOT_SIZE) != rd32(p->hdr, H_UBOOT_CRC))
 		errno = EINVAL, die("U-Boot CRC mismatch");
 	if (crc32(p->data + koff, ksz) != rd32(p->hdr, H_KERNEL_CRC))
@@ -631,7 +681,7 @@ static int cmd_check_kernel(const char *path)
 static int cmd_flash(const char *path)
 {
 	struct package p;
-	int target_slot, idx, running;
+	int target_slot, idx, running, lock_fd;
 	struct mtd m;
 	uint32_t bs, serial;
 
@@ -641,6 +691,8 @@ static int cmd_flash(const char *path)
 		errno = EINVAL;
 		die("kernel-only package requires flash-single");
 	}
+
+	lock_fd = fwslot_lock_acquire();
 
 	/* The running slot comes from the bootinfo driver; flash the other one. */
 	running = slot_index(running_slot_offset());
@@ -653,16 +705,20 @@ static int cmd_flash(const char *path)
 		errno = ENODEV, die("target slot partition not found");
 	mtd_open(&m, idx, true);
 	bs = m.info.erasesize;
-	if (p.body_len > m.info.size - bs)
+	if (bs == 0 || m.info.size <= bs || p.body_len > m.info.size - bs)
 		errno = ENOSPC, die("package larger than slot");
 
-	serial = max_serial() + 1;
+	serial = max_serial();
+	if (serial == UINT32_MAX)
+		errno = ERANGE, die("slot serial overflow");
+	serial += 1;
 	fprintf(stderr, "flashing slot %d (mtd%d), serial %u, body %#x\n",
 		target_slot, idx, serial, p.body_len);
 
 	write_and_verify_slot(&m, &p, slot_start[target_slot], serial);
 
 	close(m.fd);
+	close(lock_fd);
 	free(p.data);
 	fprintf(stderr, "ok: slot %d now holds serial %u; reboot to run it\n",
 		target_slot, serial);
@@ -678,7 +734,7 @@ static int cmd_flash_single(const char *dev, const char *path)
 	struct package p;
 	struct mtd m;
 	char devpath[64];
-	int idx;
+	int idx, lock_fd;
 	long sys_ofs = -1;
 	uint32_t slot_ofs = slot_start[0];
 	uint32_t cur_serial = 0, serial;
@@ -689,6 +745,8 @@ static int cmd_flash_single(const char *dev, const char *path)
 		errno = EINVAL;
 		die("flash-single only accepts kernel-only SR1010 Max packages (H_FS_SIZE=0)");
 	}
+
+	lock_fd = fwslot_lock_acquire();
 
 	idx = mtd_parse_index(dev);
 	if (idx >= 0 && strchr(dev, '/') == NULL)
@@ -703,12 +761,15 @@ static int cmd_flash_single(const char *dev, const char *path)
 	}
 
 	mtd_open_path(&m, devpath, true);
-	if (p.body_len > m.info.size - m.info.erasesize)
+	if (m.info.erasesize == 0 || m.info.size <= m.info.erasesize ||
+	    p.body_len > m.info.size - m.info.erasesize)
 		errno = ENOSPC, die("package larger than target MTD partition");
 
 	serial = max_serial();
 	if (slot_scan(&m, &cur_serial) >= 0 && cur_serial > serial)
 		serial = cur_serial;
+	if (serial == UINT32_MAX)
+		errno = ERANGE, die("slot serial overflow");
 	serial += 1;
 
 	fprintf(stderr, "flashing single slot %s (start %#x), serial %u, body %#x, fs %#x\n",
@@ -717,23 +778,32 @@ static int cmd_flash_single(const char *dev, const char *path)
 	write_and_verify_slot(&m, &p, slot_ofs, serial);
 
 	close(m.fd);
+	close(lock_fd);
 	free(p.data);
 	fprintf(stderr, "ok: %s now holds serial %u\n", devpath, serial);
 	return 0;
 }
 
-static int cmd_switch(void)
+static int cmd_switch(int expect_slot, bool has_expect_serial, uint32_t expect_serial)
 {
+	int lock_fd = fwslot_lock_acquire();
 	int running = slot_index(running_slot_offset()), other, idx;
 	struct mtd m;
 	long hpos;
-	uint32_t serial;
+	uint32_t serial, cur_serial, next_serial;
 	uint8_t hdr[VER_HDR_SIZE];
 	const char *why;
 
 	if (running < 0)
 		errno = ENODEV, die("cannot tell which slot is running");
 	other = running ^ 1;
+	if (expect_slot >= 0 && expect_slot != other) {
+		fprintf(stderr,
+			"zte-fwslot: slot state changed (expected target slot %d, current inactive slot is %d); reload and retry\n",
+			expect_slot, other);
+		close(lock_fd);
+		return 1;
+	}
 
 	idx = mtd_find_by_offset(slot_start[other]);
 	if (idx < 0)
@@ -744,9 +814,19 @@ static int cmd_switch(void)
 	if (hpos < 0) {
 		fprintf(stderr, "zte-fwslot: slot %d holds no firmware\n", other);
 		close(m.fd);
+		close(lock_fd);
 		return 1;
 	}
 	mtd_read(&m, hpos, hdr, sizeof(hdr));
+	cur_serial = rd32(hdr, H_SERIAL);
+	if (has_expect_serial && cur_serial != expect_serial) {
+		fprintf(stderr,
+			"zte-fwslot: slot %d changed (expected serial %u, found %u); reload and retry\n",
+			other, expect_serial, cur_serial);
+		close(m.fd);
+		close(lock_fd);
+		return 1;
+	}
 
 	/* The bootloader does not fall back: never point it at a broken slot. */
 	why = slot_verify(&m, hdr);
@@ -754,10 +834,18 @@ static int cmd_switch(void)
 		fprintf(stderr, "zte-fwslot: slot %d is damaged (%s), not switching\n",
 			other, why);
 		close(m.fd);
+		close(lock_fd);
 		return 1;
 	}
 
-	wr32(hdr, H_SERIAL, max_serial() + 1);
+	next_serial = max_serial();
+	if (next_serial == UINT32_MAX) {
+		fprintf(stderr, "zte-fwslot: slot serial overflow\n");
+		close(m.fd);
+		close(lock_fd);
+		return 1;
+	}
+	wr32(hdr, H_SERIAL, next_serial + 1);
 	wr32(hdr, H_CRC2, crc32(hdr, H_CRC2));
 
 	/* NAND takes whole pages only: rewrite the full block, padded with 0xff. */
@@ -774,6 +862,7 @@ static int cmd_switch(void)
 	}
 
 	close(m.fd);
+	close(lock_fd);
 	fprintf(stderr, "ok: next boot selects slot %d (serial %u)\n",
 		other, rd32(hdr, H_SERIAL));
 	return 0;
@@ -892,8 +981,34 @@ int main(int argc, char **argv)
 		return cmd_check(argv[2]);
 	if (argc == 3 && !strcmp(argv[1], "check-kernel"))
 		return cmd_check_kernel(argv[2]);
-	if (argc == 2 && !strcmp(argv[1], "switch"))
-		return cmd_switch();
+	if (argc >= 2 && !strcmp(argv[1], "switch")) {
+		int expect_slot = -1;
+		bool has_expect_serial = false;
+		uint32_t expect_serial = 0;
+
+		for (int i = 2; i < argc; i++) {
+			uint32_t v = 0;
+
+			if (!strcmp(argv[i], "--slot") && i + 1 < argc) {
+				if (!parse_u32_strict(argv[++i], &v) || v > 1) {
+					fprintf(stderr, "zte-fwslot: invalid --slot value\n");
+					return 1;
+				}
+				expect_slot = (int)v;
+			} else if (!strcmp(argv[i], "--serial") && i + 1 < argc) {
+				if (!parse_u32_strict(argv[++i], &v)) {
+					fprintf(stderr, "zte-fwslot: invalid --serial value\n");
+					return 1;
+				}
+				has_expect_serial = true;
+				expect_serial = v;
+			} else {
+				fprintf(stderr, "zte-fwslot: unknown switch argument: %s\n", argv[i]);
+				return 1;
+			}
+		}
+		return cmd_switch(expect_slot, has_expect_serial, expect_serial);
+	}
 	if (argc == 2 && !strcmp(argv[1], "info"))
 		return cmd_info(false);
 	if (argc == 3 && !strcmp(argv[1], "info") && !strcmp(argv[2], "-j"))

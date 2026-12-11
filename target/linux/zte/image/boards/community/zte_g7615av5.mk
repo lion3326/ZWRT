@@ -10,10 +10,8 @@
 #    companion switch (SSP0 spi-cpha + 10GBASE-R UNI57 PPU D-19/D-20 offload)
 #    + 3x 1G + dual USB xHCI + 16-bit front-panel shift-register LEDs.
 #  - Upstream Combo PON (XG-PON/GPON/10G-EPON, GN28L95 BOSA on SoC I2C0).
-#  - MediaTek MT7916 DBDC Wi-Fi 6 (192 KiB JFFS2 0x7916 caldata in "wlan")
-#    enabled by default via mtwifi (kmod-zte-mt7916-mtwifi + 0-CPU WOE +
-#    luci-app-zte-mtwifi); users wishing to switch to open-source mt76
-#    (kmod-mt7915e) may deselect kmod-zte-mt7916-mtwifi in menuconfig.
+#  - MediaTek MT7916 DBDC Wi-Fi 6 (dual PCIe HIF 0x7906 + 0x790a, 4 KiB JFFS2
+#    0x7916 caldata in "wlan") via OpenWrt native mac80211/mt76 (kmod-mt7915e).
 
 define Device/zte_g7615av5
   $(Device/zte-xgpon-onu-nand-ubi)
@@ -24,10 +22,10 @@ define Device/zte_g7615av5
   DEVICE_PACKAGES += \
 	kmod-zte-zx279201 \
 	kmod-leds-zx279133-sr \
-	kmod-zte-mt7916-mtwifi \
-	luci-app-zte-mtwifi \
-	luci-i18n-zte-mtwifi-zh-cn \
-	zte-mtwifi-support
+	kmod-mt7915e \
+	kmod-mt7916-firmware \
+	wpad-openssl \
+	zte-wlan-caldata
   SUPPORTED_DEVICES := zte,g7615av5 zte,zxhn-g7615av5
 endef
 TARGET_DEVICES += zte_g7615av5

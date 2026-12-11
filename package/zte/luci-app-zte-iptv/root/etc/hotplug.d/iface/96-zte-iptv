@@ -21,9 +21,24 @@ BRIDGE_IPOE="$(uci -q get zte_iptv.main.bridge_router_ipoe 2>/dev/null || echo 0
 AUTH_TYPE="$(uci -q get zte_iptv.main.auth_type 2>/dev/null || echo none)"
 
 if [ "$MODE" = "ipoe_bridge" ]; then
+	BRIDGE_SNOOP="$(uci -q get zte_iptv.main.bridge_igmp_snooping 2>/dev/null || echo 0)"
+	[ "$BRIDGE_SNOOP" = "1" ] || BRIDGE_SNOOP=0
 	MCAST_VLAN="$(uci -q get zte_iptv.main.mcast_vlan 2>/dev/null || true)"
 	VLAN_ID="$(uci -q get zte_iptv.main.vlan_id 2>/dev/null || true)"
+	WAN_DEV="$(uci -q get network.zte_iptv_wan_dev.name 2>/dev/null || true)"
 	MCAST_DEV="$(uci -q get network.zte_iptv_mcast_dev.name 2>/dev/null || true)"
+	if [ -d /sys/class/net/br-iptv/bridge ]; then
+		[ -w /sys/class/net/br-iptv/bridge/multicast_snooping ] && \
+			echo "$BRIDGE_SNOOP" > /sys/class/net/br-iptv/bridge/multicast_snooping 2>/dev/null || true
+		[ -w /sys/class/net/br-iptv/bridge/multicast_querier ] && \
+			echo 0 > /sys/class/net/br-iptv/bridge/multicast_querier 2>/dev/null || true
+	fi
+	if [ "$BRIDGE_SNOOP" = "1" ]; then
+		for up_dev in "$WAN_DEV" "$MCAST_DEV"; do
+			[ -n "$up_dev" ] && [ -w "/sys/class/net/br-iptv/brif/$up_dev/multicast_router" ] && \
+				echo 2 > "/sys/class/net/br-iptv/brif/$up_dev/multicast_router" 2>/dev/null || true
+		done
+	fi
 	if [ -n "$MCAST_VLAN" ] && [ "$MCAST_VLAN" != "$VLAN_ID" ] && [ -n "$MCAST_DEV" ] && \
 	   [ -d "/sys/class/net/br-iptv/brif/$MCAST_DEV" ]; then
 		[ -w "/sys/class/net/br-iptv/brif/$MCAST_DEV/unicast_flood" ] && \

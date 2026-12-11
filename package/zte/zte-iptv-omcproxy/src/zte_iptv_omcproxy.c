@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <ifaddrs.h>
 #include <inttypes.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -56,6 +57,9 @@
 #define IGMPV3_ALLOW_NEW_SOURCES	5
 #define IGMPV3_BLOCK_OLD_SOURCES	6
 
+#ifndef MLD_LISTENER_QUERY
+#define MLD_LISTENER_QUERY	130
+#endif
 #ifndef MLD2_LISTENER_REPORT
 #define MLD2_LISTENER_REPORT	143
 #endif
@@ -66,6 +70,8 @@ struct downlink_iface {
 	vifi_t vif4;
 	mifi_t mif6;
 	struct in_addr addr4;
+	struct in6_addr addr6_ll;
+	bool has_addr6_ll;
 };
 
 struct group_v4 {
@@ -646,6 +652,115 @@ static struct group_v6 *find_or_create_group_v6(struct omc_ctx *ctx,
 	return &ctx->groups6[free_idx];
 }
 
+static void fetch_iface_ipv6_ll(const char *ifname, struct in6_addr *out, bool *has_out)
+{
+	struct ifaddrs *ifa = NULL;
+
+	memset(out, 0, sizeof(*out));
+	*has_out = false;
+	if (!ifname || !*ifname || getifaddrs(&ifa) < 0)
+		return;
+
+	for (struct ifaddrs *p = ifa; p != NULL; p = p->ifa_next) {
+		if (!p->ifa_name || !p->ifa_addr ||
+		    p->ifa_addr->sa_family != AF_INET6 ||
+		    strcmp(p->ifa_name, ifname) != 0)
+			continue;
+		const struct sockaddr_in6 *sa6 = (const struct sockaddr_in6 *)p->ifa_addr;
+		if (IN6_IS_ADDR_LINKLOCAL(&sa6->sin6_addr)) {
+			*out = sa6->sin6_addr;
+			*has_out = true;
+			break;
+		}
+	}
+	freeifaddrs(ifa);
+}
+
+static uint8_t encode_qqic(int qi)
+{
+	if (qi < 1)
+		return 1;
+	if (qi < 128)
+		return (uint8_t)qi;
+	if (qi >= 31744)
+		return 0xffU;
+	unsigned int exp = 0;
+	unsigned int val = (unsigned int)qi >> 3;
+	while (val >= 32U && exp < 7U) {
+		val >>= 1;
+		exp++;
+	}
+	return (uint8_t)(0x80U | (exp << 4) | (val & 0x0fU));
+}
+
+static void send_mld_query(struct omc_ctx *ctx, int dl_idx,
+			   const struct in6_addr *grp, uint16_t max_resp_ms)
+{
+	if (ctx->mld_fd < 0 || dl_idx < 0 || dl_idx >= ctx->num_downs)
+		return;
+	struct downlink_iface *dl = &ctx->downs[dl_idx];
+	if (!dl->has_addr6_ll || dl->ifindex <= 0)
+		return;
+	if (max_resp_ms >= 32768U)
+		max_resp_ms = 32767U;
+
+	/* RFC 3810 MLDv2 Listener Query (28 bytes, kernel computes ICMPv6 checksum) */
+	uint8_t pkt[28];
+	memset(pkt, 0, sizeof(pkt));
+	pkt[0] = MLD_LISTENER_QUERY;
+	pkt[1] = 0;
+	pkt[4] = (uint8_t)(max_resp_ms >> 8);
+	pkt[5] = (uint8_t)(max_resp_ms & 0xffU);
+	memcpy(&pkt[8], grp, 16);
+	int qrv = ctx->robustness;
+	if (qrv < 1)
+		qrv = 2;
+	else if (qrv > 7)
+		qrv = 7;
+	pkt[24] = (uint8_t)qrv;
+	pkt[25] = encode_qqic(ctx->query_interval);
+
+	struct sockaddr_in6 dst;
+	memset(&dst, 0, sizeof(dst));
+	dst.sin6_family = AF_INET6;
+	dst.sin6_scope_id = (uint32_t)dl->ifindex;
+	if (IN6_IS_ADDR_UNSPECIFIED(grp))
+		inet_pton(AF_INET6, "ff02::1", &dst.sin6_addr);
+	else
+		dst.sin6_addr = *grp;
+
+	struct iovec iov = {
+		.iov_base = pkt,
+		.iov_len = sizeof(pkt),
+	};
+	union {
+		struct cmsghdr hdr;
+		uint8_t buf[CMSG_SPACE(sizeof(struct in6_pktinfo))];
+	} cmsg_u;
+	memset(&cmsg_u, 0, sizeof(cmsg_u));
+
+	struct msghdr msg;
+	memset(&msg, 0, sizeof(msg));
+	msg.msg_name = &dst;
+	msg.msg_namelen = sizeof(dst);
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+	msg.msg_control = cmsg_u.buf;
+	msg.msg_controllen = sizeof(cmsg_u.buf);
+
+	struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+	cm->cmsg_level = IPPROTO_IPV6;
+	cm->cmsg_type = IPV6_PKTINFO;
+	cm->cmsg_len = CMSG_LEN(sizeof(struct in6_pktinfo));
+	struct in6_pktinfo pi;
+	memset(&pi, 0, sizeof(pi));
+	pi.ipi6_ifindex = (unsigned int)dl->ifindex;
+	pi.ipi6_addr = dl->addr6_ll;
+	memcpy(CMSG_DATA(cm), &pi, sizeof(pi));
+
+	(void)sendmsg(ctx->mld_fd, &msg, MSG_DONTWAIT);
+}
+
 static void handle_downlink_join_v6(struct omc_ctx *ctx, int dl_idx,
 				    const struct in6_addr *grp)
 {
@@ -681,6 +796,11 @@ static void handle_downlink_leave_v6(struct omc_ctx *ctx, int dl_idx,
 		uint64_t short_exp = mono_sec() + 3ULL;
 		if (g->expire_sec[dl_idx] > short_exp)
 			g->expire_sec[dl_idx] = short_exp;
+		if (!ctx->downs[dl_idx].has_addr6_ll)
+			fetch_iface_ipv6_ll(ctx->downs[dl_idx].name,
+					    &ctx->downs[dl_idx].addr6_ll,
+					    &ctx->downs[dl_idx].has_addr6_ll);
+		send_mld_query(ctx, dl_idx, grp, 1000); /* 1.0s MASQ */
 	}
 }
 
@@ -886,12 +1006,18 @@ static void on_periodic_tick(struct omc_ctx *ctx)
 
 	uint64_t now = mono_sec();
 
-	/* 1. Periodic IGMP General Queries on downlinks */
+	/* 1. Periodic IGMP & MLD General Queries on downlinks */
 	if (now >= ctx->next_query_sec) {
 		struct in_addr zero_grp = { .s_addr = 0 };
 		for (int d = 0; d < ctx->num_downs; d++) {
 			fetch_iface_ipv4(ctx->downs[d].name, &ctx->downs[d].addr4);
 			send_igmp_query(ctx, d, zero_grp, 100); /* 10.0s max resp */
+			if (ctx->mld_fd >= 0) {
+				fetch_iface_ipv6_ll(ctx->downs[d].name,
+						    &ctx->downs[d].addr6_ll,
+						    &ctx->downs[d].has_addr6_ll);
+				send_mld_query(ctx, d, &in6addr_any, 10000); /* 10.0s max resp */
+			}
 		}
 		if (ctx->startup_queries_left > 0) {
 			ctx->startup_queries_left--;
@@ -1032,6 +1158,14 @@ static void setup_ipv6_mroute(struct omc_ctx *ctx)
 		return;
 	}
 	(void)setsockopt(ctx->mld_fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof(one));
+	{
+		/* RFC 3810 §6.2: MLD queries MUST have Hop Limit=1 and Hop-by-Hop Router Alert (MLD=0) */
+		static const uint8_t hbh_ra[8] = { 0, 0, 5, 2, 0, 0, 1, 0 };
+		int hops = 1, loop = 0;
+		(void)setsockopt(ctx->mld_fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof(hops));
+		(void)setsockopt(ctx->mld_fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &loop, sizeof(loop));
+		(void)setsockopt(ctx->mld_fd, IPPROTO_IPV6, IPV6_HOPOPTS, hbh_ra, sizeof(hbh_ra));
+	}
 
 	ctx->up_sub6_fd = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 
@@ -1042,6 +1176,10 @@ static void setup_ipv6_mroute(struct omc_ctx *ctx)
 	mc.vifc_threshold = 1;
 	mc.mif6c_pifi = (uint16_t)ctx->up_ifindex;
 	if (setsockopt(ctx->mld_fd, IPPROTO_IPV6, MRT6_ADD_MIF, &mc, sizeof(mc)) < 0) {
+		if (ctx->up_sub6_fd >= 0) {
+			close(ctx->up_sub6_fd);
+			ctx->up_sub6_fd = -1;
+		}
 		close(ctx->mld_fd);
 		ctx->mld_fd = -1;
 		return;
@@ -1054,6 +1192,9 @@ static void setup_ipv6_mroute(struct omc_ctx *ctx)
 
 	for (int i = 0; i < ctx->num_downs; i++) {
 		ctx->downs[i].mif6 = (mifi_t)(i + 1);
+		fetch_iface_ipv6_ll(ctx->downs[i].name,
+				    &ctx->downs[i].addr6_ll,
+				    &ctx->downs[i].has_addr6_ll);
 		memset(&mc, 0, sizeof(mc));
 		mc.mif6c_mifi = ctx->downs[i].mif6;
 		mc.vifc_threshold = 1;

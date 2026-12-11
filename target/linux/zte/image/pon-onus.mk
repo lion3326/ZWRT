@@ -82,25 +82,6 @@ define Device/star_sg350h
 endef
 TARGET_DEVICES += star_sg350h
 
-# CMDC HX5-9saLite (OEM board "F627"): same zxboot pure-FIT + shared-UBI layout
-# as the SG350H, but its zxboot (V32.AA1.04) resolves the FIT configuration from
-# the per-unit SOFT VID stored as "ZXICVID" at others+0x400000 (0x00180491 and
-# 0x00180191 have both been observed) before falling back to #conf@133, so the
-# FIT carries a configuration node for every id a unit may report instead of
-# the SG350H's single 0x00080002. The 2.5G port is a Realtek RTL8226 /
-# RTL8221B (clause 45, MDIO1 address 5) rather than the SG350H's GPY211C.
-define Device/cmdc_hx5-9salite
-  $(Device/zte-xgpon-onu-zxboot-ubi)
-  DEVICE_VENDOR := CMDC
-  DEVICE_MODEL := HX5-9saLite
-  DEVICE_DTS := zx279133-cmdc-hx5-9salite
-  # zxboot builds #conf@<SOFT VID> from that 8-digit id; emit every known id,
-  # both unpadded forms and the zxboot fallback node so any unit matches.
-  DEVICE_DTS_CONFIG := conf@00180491 conf@180491 conf@00180191 conf@180191 conf@133
-  SUPPORTED_DEVICES += cmdc,hx5-9salite
-endef
-TARGET_DEVICES += cmdc_hx5-9salite
-
 define Device/zte_f7005mv3
   $(Device/zte-xgpon-onu-nand-ubi)
   DEVICE_VENDOR := ZTE
@@ -119,8 +100,12 @@ define Device/zte_g7615
   DEVICE_DTS_CONFIG := conf@132SG
   KERNEL_INITRAMFS = kernel-bin | gzip | fit-64bit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd
   KERNEL = kernel-bin | gzip | fit-64bit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
-  # Temporarily disable sysupgrade.bin while the community webuboot partition layout is finalized.
-  IMAGES :=
+  DEVICE_PACKAGES += \
+	kmod-mt7915e \
+	kmod-mt7916-firmware \
+	wpad-openssl \
+	zte-wlan-caldata
+  IMAGES := sysupgrade.bin
   SUPPORTED_DEVICES += zte,g7615 zte,g7615-cu zte,g7615-ct
 endef
 TARGET_DEVICES += zte_g7615

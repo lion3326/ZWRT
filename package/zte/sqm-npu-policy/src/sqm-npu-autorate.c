@@ -43,7 +43,6 @@
 #define STATE_TMP_PATH			"/var/run/sqm-npu-autorate.state.tmp"
 #define GUARD_FLAG_PATH			"/var/run/sqm-npu-mac-guard.enable"
 #define HIST_FLAG_PATH			"/var/run/sqm-npu-hist.flag"
-#define HIST_LOCK_PATH			"/etc/sqm-npu/history/.zbh.lock"
 
 #define MAX_PORTS			8
 #define MAX_REFLECTORS			8
@@ -196,28 +195,30 @@ struct hist_flush_state {
 	bool     pre_midnight_done;
 };
 
-static void invoke_hist_flush(bool force)
+static void invoke_hist_flush(bool force, bool if_active)
 {
+	char *av[6];
+	int ac = 0;
+
 #ifdef ZTE_CORE_MULTICALL
-	if (force) {
-		char *av[] = { "sqm-npu-ctl", "hist-flush", "--force", "--quiet", NULL };
-		(void)sqm_npu_ctl_main(4, av);
-	} else {
-		char *av[] = { "sqm-npu-ctl", "hist-flush", "--quiet", NULL };
-		(void)sqm_npu_ctl_main(3, av);
-	}
+	av[ac++] = "sqm-npu-ctl";
+#else
+	av[ac++] = "/usr/sbin/sqm-npu-ctl";
+#endif
+	av[ac++] = "hist-flush";
+	if (force)
+		av[ac++] = "--force";
+	if (if_active)
+		av[ac++] = "--if-active";
+	av[ac++] = "--quiet";
+	av[ac] = NULL;
+
+#ifdef ZTE_CORE_MULTICALL
+	(void)sqm_npu_ctl_main(ac, av);
 #else
 	pid_t pid = fork();
 	if (pid == 0) {
-		if (force) {
-			char *av[] = { "/usr/sbin/sqm-npu-ctl", "hist-flush",
-				       "--force", "--quiet", NULL };
-			execv(av[0], av);
-		} else {
-			char *av[] = { "/usr/sbin/sqm-npu-ctl", "hist-flush",
-				       "--quiet", NULL };
-			execv(av[0], av);
-		}
+		execv(av[0], av);
 		_exit(127);
 	} else if (pid > 0) {
 		int st = 0;
@@ -244,42 +245,24 @@ static void maybe_flush_mac_history(struct hist_flush_state *hs, bool force)
 {
 	uint64_t now_ns = monotonic_ns();
 
+	if (force) {
+		/*
+		 * Delegate the HIST_FLAG_PATH check + flush atomically to
+		 * `sqm-npu-ctl hist-flush --force --if-active` so both multicall
+		 * and standalone builds acquire locks in canonical order
+		 * (ctl.lock -> hist.lock) without AB-BA deadlock or premature unlock.
+		 */
+		invoke_hist_flush(true, true);
+		hs->last_flush_ns = now_ns;
+		return;
+	}
+
 #ifdef ZTE_CORE_MULTICALL
 	char flag_rel[384];
 	const char *flag_path = zc_rel_path(HIST_FLAG_PATH, flag_rel, sizeof(flag_rel));
 #else
 	const char *flag_path = HIST_FLAG_PATH;
 #endif
-	if (force) {
-		/*
-		 * Synchronize with cmd_stop_policy() under .zbh.lock and re-verify
-		 * HIST_FLAG_PATH so shutdown SIGTERM + stop never double-flushes.
-		 */
-#ifdef ZTE_CORE_MULTICALL
-		int ltok = sqm_hist_lock_acquire();
-		if (access(flag_path, F_OK) == 0) {
-			invoke_hist_flush(true);
-			hs->last_flush_ns = now_ns;
-		}
-		sqm_hist_lock_release(ltok);
-#else
-		int lfd = open(HIST_LOCK_PATH, O_RDWR | O_CLOEXEC);
-		if (lfd >= 0) {
-			while (flock(lfd, LOCK_EX) != 0 && errno == EINTR)
-				;
-		}
-		bool still_active = (access(flag_path, F_OK) == 0);
-		if (lfd >= 0) {
-			(void)flock(lfd, LOCK_UN);
-			close(lfd);
-		}
-		if (still_active) {
-			invoke_hist_flush(true);
-			hs->last_flush_ns = now_ns;
-		}
-#endif
-		return;
-	}
 
 	if (!hist_clock_is_synced())
 		return;
@@ -334,7 +317,7 @@ static void maybe_flush_mac_history(struct hist_flush_state *hs, bool force)
 	}
 
 	if (do_flush) {
-		invoke_hist_flush(do_force);
+		invoke_hist_flush(do_force, true);
 		hs->last_flush_ns = now_ns;
 	}
 }
@@ -996,6 +979,22 @@ int main(int argc, char **argv)
 	uint32_t dec_ms = argc > 7 ? (uint32_t)strtoul(argv[7], NULL, 10) : 12U;
 	uint32_t min_pct = argc > 8 ? (uint32_t)strtoul(argv[8], NULL, 10) : 35U;
 	uint32_t max_pct = argc > 9 ? (uint32_t)strtoul(argv[9], NULL, 10) : 105U;
+	if (inc_ms < 1U)
+		inc_ms = 1U;
+	if (inc_ms > 500U)
+		inc_ms = 500U;
+	if (dec_ms < inc_ms)
+		dec_ms = inc_ms;
+	if (dec_ms > 1000U)
+		dec_ms = 1000U;
+	if (min_pct < 10U)
+		min_pct = 10U;
+	if (min_pct > 100U)
+		min_pct = 100U;
+	if (max_pct < min_pct)
+		max_pct = min_pct;
+	if (max_pct > 120U)
+		max_pct = 120U;
 	uint32_t ds_mode = argc > 10 ? (uint32_t)strtoul(argv[10], NULL, 10) : 0U;
 	uint32_t ds_bt_pct = argc > 11 ? (uint32_t)strtoul(argv[11], NULL, 10) : 65U;
 	uint32_t ds_bulk_pct = argc > 12 ? (uint32_t)strtoul(argv[12], NULL, 10) : 85U;
@@ -1060,6 +1059,8 @@ int main(int argc, char **argv)
 	uint64_t last_plcr_ns = 0ULL;
 	uint32_t refl_base_rtt_us[MAX_REFLECTORS] = { 0 };
 	uint32_t consec_timeouts = 0;
+	uint32_t alarm_score = 0;
+	uint64_t last_cut_ns = 0ULL;
 	uint64_t last_idle_probe_ns = 0;
 	uint16_t icmp_ident = (uint16_t)(getpid() & 0xffff);
 	uint16_t icmp_seq = 1;
@@ -1119,6 +1120,7 @@ int main(int argc, char **argv)
 
 		if (load_pct < 25U && ul_qlen == 0 && dl_qlen == 0) {
 			consec_timeouts = 0;
+			alarm_score = 0;
 			autorate_idle_recover_step(ctl_fd, &wan_ports, &lan_ports,
 						   base_up, base_down,
 						   min_up, max_up, min_down, max_down,
@@ -1193,26 +1195,37 @@ int main(int argc, char **argv)
 				cur_base = rtt_us;
 				refl_base_rtt_us[cur_idx] = cur_base;
 				delta_us = 0;
+				alarm_score = 0;
 			} else {
 				delta_us = (rtt_us > cur_base) ? (rtt_us - cur_base) : 0;
 				if (rtt_us < cur_base) {
-					cur_base = (cur_base * 90U + rtt_us * 10U) / 100U;
+					/*
+					 * Gentle downward convergence under load (5% vs 30% idle)
+					 * avoids a single fast outlier pinning the baseline low
+					 * while still recovering if started during congestion.
+					 */
+					cur_base = (cur_base * 95U + rtt_us * 5U) / 100U;
 					refl_base_rtt_us[cur_idx] = cur_base;
 				} else if (delta_us <= dec_ms * 1000U) {
 					/* Only drift upward when NOT in congestion alarm. */
-					cur_base = (cur_base * 998U + rtt_us * 2U) / 1000U;
+					cur_base = (cur_base * 995U + rtt_us * 5U) / 1000U;
 					refl_base_rtt_us[cur_idx] = cur_base;
 				}
+				if (delta_us > dec_ms * 1000U) {
+					alarm_score++;
+					if (alarm_score >= 2U)
+						trigger_alarm = true;
+				} else {
+					alarm_score = 0;
+				}
 			}
-
-			if (delta_us > dec_ms * 1000U)
-				trigger_alarm = true;
-		} else {
+		} else if (icmp4_fd >= 0 || icmp6_fd >= 0) {
 			/*
 			 * Severe bufferbloat (>750ms) or 100% congestion drop causes
-			 * ICMP probe timeout (rtt_us == 0). Require consecutive
-			 * timeouts across distinct reflectors while loaded to isolate
-			 * single dead reflector from genuine link congestion.
+			 * ICMP probe timeout (rtt_us == 0). Preserve alarm_score on a
+			 * single timeout so one dead reflector or 750ms-boundary jitter
+			 * cannot reset an active congestion streak; require consecutive
+			 * timeouts across distinct reflectors while loaded for loss cut.
 			 */
 			uint32_t loss_thresh = (refl_cnt > 1) ? 2U : 1U;
 
@@ -1226,75 +1239,118 @@ int main(int argc, char **argv)
 		}
 
 		if (trigger_alarm) {
-			bool ul_busy = (base_up > 0) &&
-				       (ul_load_pct >= 55U || ul_qlen >= 4U);
-			bool dl_busy = (base_down > 0) &&
-				       (dl_load_pct >= 55U || dl_qlen >= 4U);
+			bool in_cooldown = (last_cut_ns != 0ULL) &&
+					   (now_ns > last_cut_ns) &&
+					   ((now_ns - last_cut_ns) < 2500000000ULL);
+			if (in_cooldown) {
+				zone = "hold";
+			} else {
+				bool ul_busy = (base_up > 0) &&
+					       (ul_load_pct >= 55U || ul_qlen >= 4U);
+				bool dl_busy = (base_down > 0) &&
+					       (dl_load_pct >= 55U || dl_qlen >= 4U);
 
-			if (!ul_busy && !dl_busy) {
-				if (base_up > 0 && ul_load_pct >= dl_load_pct)
-					ul_busy = true;
-				if (base_down > 0 && dl_load_pct >= ul_load_pct)
-					dl_busy = true;
+				if (!ul_busy && !dl_busy) {
+					if (base_up > 0 && ul_load_pct >= dl_load_pct)
+						ul_busy = true;
+					if (base_down > 0 && dl_load_pct >= ul_load_pct)
+						dl_busy = true;
+				}
+
+				zone = alarm_from_loss ? "alarm_loss" :
+				       (ul_busy && !dl_busy) ? "alarm_ul" :
+				       (!ul_busy && dl_busy) ? "alarm_dl" : "alarm";
+
+				if (ul_busy) {
+					uint32_t next_up = (uint32_t)(((uint64_t)cur_up * 85ULL) / 100ULL);
+					if (next_up < min_up)
+						next_up = min_up;
+					int wr = write_npu_qos_rate(ctl_fd, &wan_ports, next_up,
+								    applied_up, base_up,
+								    min_up, max_up, q0_pct);
+					if (wr >= 0) {
+						cur_up = next_up;
+						if (wr > 0)
+							applied_up = next_up;
+					}
+				}
+				if (dl_busy) {
+					uint32_t next_down = (uint32_t)(((uint64_t)cur_down * 85ULL) / 100ULL);
+					if (next_down < min_down)
+						next_down = min_down;
+					int wr = write_npu_qos_rate(ctl_fd, &lan_ports, next_down,
+								    applied_down, base_down,
+								    min_down, max_down, 0U);
+					if (wr >= 0) {
+						cur_down = next_down;
+						if (wr > 0)
+							applied_down = next_down;
+					}
+				}
+				last_cut_ns = now_ns;
+				alarm_score = 0;
 			}
+		} else if (rtt_us > 0 && delta_us <= dec_ms * 1000U) {
+			bool rtt_clean = (delta_us <= inc_ms * 1000U);
 
-			zone = alarm_from_loss ? "alarm_loss" :
-			       (ul_busy && !dl_busy) ? "alarm_ul" :
-			       (!ul_busy && dl_busy) ? "alarm_dl" : "alarm";
+			if (base_up > 0) {
+				uint32_t cap_up = 0;
+				uint32_t step_num = 100U;
 
-			if (ul_busy) {
-				uint32_t next_up = (uint32_t)(((uint64_t)cur_up * 85ULL) / 100ULL);
-				if (next_up < min_up)
-					next_up = min_up;
-				int wr = write_npu_qos_rate(ctl_fd, &wan_ports, next_up,
-							    applied_up, base_up,
-							    min_up, max_up, q0_pct);
-				if (wr >= 0) {
-					cur_up = next_up;
-					if (wr > 0)
-						applied_up = next_up;
+				if (rtt_clean && ul_load_pct >= 65U) {
+					cap_up = max_up;
+					step_num = 105U;
+					zone = "safe";
+				} else if ((cur_up < base_up || applied_up < base_up) &&
+					   (rtt_clean || ul_load_pct < 55U)) {
+					cap_up = base_up;
+					step_num = 106U;
+					zone = "safe";
+				}
+				if (cap_up > 0 && (cur_up < cap_up || applied_up < cap_up)) {
+					uint32_t next_up = (uint32_t)(((uint64_t)cur_up * (uint64_t)step_num) / 100ULL);
+					if (next_up <= cur_up)
+						next_up = cur_up + 1U;
+					if (next_up > cap_up)
+						next_up = cap_up;
+					int wr = write_npu_qos_rate(ctl_fd, &wan_ports, next_up,
+								    applied_up, base_up,
+								    min_up, max_up, q0_pct);
+					if (wr >= 0) {
+						cur_up = next_up;
+						if (wr > 0)
+							applied_up = next_up;
+					}
 				}
 			}
-			if (dl_busy) {
-				uint32_t next_down = (uint32_t)(((uint64_t)cur_down * 85ULL) / 100ULL);
-				if (next_down < min_down)
-					next_down = min_down;
-				int wr = write_npu_qos_rate(ctl_fd, &lan_ports, next_down,
-							    applied_down, base_down,
-							    min_down, max_down, 0U);
-				if (wr >= 0) {
-					cur_down = next_down;
-					if (wr > 0)
-						applied_down = next_down;
+			if (base_down > 0) {
+				uint32_t cap_down = 0;
+				uint32_t step_num = 100U;
+
+				if (rtt_clean && dl_load_pct >= 65U) {
+					cap_down = max_down;
+					step_num = 105U;
+					zone = "safe";
+				} else if ((cur_down < base_down || applied_down < base_down) &&
+					   (rtt_clean || dl_load_pct < 55U)) {
+					cap_down = base_down;
+					step_num = 106U;
+					zone = "safe";
 				}
-			}
-		} else if (rtt_us > 0 && delta_us < inc_ms * 1000U) {
-			if (base_up > 0 && ul_load_pct >= 65U) {
-				uint32_t next_up = (uint32_t)(((uint64_t)cur_up * 103ULL) / 100ULL);
-				zone = "safe";
-				if (next_up > max_up)
-					next_up = max_up;
-				int wr = write_npu_qos_rate(ctl_fd, &wan_ports, next_up,
-							    applied_up, base_up,
-							    min_up, max_up, q0_pct);
-				if (wr >= 0) {
-					cur_up = next_up;
-					if (wr > 0)
-						applied_up = next_up;
-				}
-			}
-			if (base_down > 0 && dl_load_pct >= 65U) {
-				uint32_t next_down = (uint32_t)(((uint64_t)cur_down * 103ULL) / 100ULL);
-				zone = "safe";
-				if (next_down > max_down)
-					next_down = max_down;
-				int wr = write_npu_qos_rate(ctl_fd, &lan_ports, next_down,
-							    applied_down, base_down,
-							    min_down, max_down, 0U);
-				if (wr >= 0) {
-					cur_down = next_down;
-					if (wr > 0)
-						applied_down = next_down;
+				if (cap_down > 0 && (cur_down < cap_down || applied_down < cap_down)) {
+					uint32_t next_down = (uint32_t)(((uint64_t)cur_down * (uint64_t)step_num) / 100ULL);
+					if (next_down <= cur_down)
+						next_down = cur_down + 1U;
+					if (next_down > cap_down)
+						next_down = cap_down;
+					int wr = write_npu_qos_rate(ctl_fd, &lan_ports, next_down,
+								    applied_down, base_down,
+								    min_down, max_down, 0U);
+					if (wr >= 0) {
+						cur_down = next_down;
+						if (wr > 0)
+							applied_down = next_down;
+					}
 				}
 			}
 		}

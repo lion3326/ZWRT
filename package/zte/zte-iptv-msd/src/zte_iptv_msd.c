@@ -23,6 +23,7 @@
 #include <netinet/tcp.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -56,11 +57,29 @@ enum ep_kind {
 	EP_CLIENT_RTSP,
 };
 
-struct ep_item {
-	enum ep_kind kind;
-	int fd;
-	void *owner;
-};
+#define EP_GEN_MASK ((1ULL << 40) - 1ULL)
+
+static inline uint64_t ep_make_token(enum ep_kind kind, uint16_t slot, uint64_t gen)
+{
+	return ((uint64_t)((unsigned int)kind & 0xffU) << 56) |
+	       ((uint64_t)slot << 40) |
+	       (gen & EP_GEN_MASK);
+}
+
+static inline enum ep_kind ep_token_kind(uint64_t tok)
+{
+	return (enum ep_kind)((tok >> 56) & 0xffU);
+}
+
+static inline uint16_t ep_token_slot(uint64_t tok)
+{
+	return (uint16_t)((tok >> 40) & 0xffffU);
+}
+
+static inline uint64_t ep_token_gen(uint64_t tok)
+{
+	return tok & EP_GEN_MASK;
+}
 
 enum fcc_state {
 	FCC_OFF = 0,
@@ -75,6 +94,7 @@ struct http_client;
 
 struct channel_hub {
 	bool used;
+	uint16_t slot;
 	struct msd_ctx *ctx;
 
 	struct in_addr mcast_addr;
@@ -88,9 +108,9 @@ struct channel_hub {
 	int fcc_rtp_fd;
 	int fcc_rtcp_fd;
 	uint16_t fcc_cli_port;
-	struct ep_item ep_mcast;
-	struct ep_item ep_fcc_rtp;
-	struct ep_item ep_fcc_rtcp;
+	uint64_t mcast_gen;
+	uint64_t fcc_rtp_gen;
+	uint64_t fcc_rtcp_gen;
 
 	bool mcast_joined;
 	bool have_seq;
@@ -99,6 +119,8 @@ struct channel_hub {
 	uint64_t fcc_start_ms;
 	uint64_t fcc_fallback_ms;
 	uint64_t next_rejoin_ms;
+	uint64_t next_join_retry_ms;
+	int join_fail_count;
 
 	uint8_t *ring;
 	size_t ring_size;
@@ -124,7 +146,6 @@ enum rtsp_state {
 struct rtsp_proxy {
 	enum rtsp_state st;
 	int fd;
-	struct ep_item ep;
 	char host[128];
 	uint16_t port;
 	char uri[512];
@@ -155,10 +176,12 @@ enum cli_mode {
 
 struct http_client {
 	bool used;
+	uint16_t slot;
 	struct msd_ctx *ctx;
 	enum cli_mode mode;
 	int fd;
-	struct ep_item ep;
+	uint64_t http_gen;
+	uint64_t rtsp_gen;
 	uint32_t ep_events;
 	struct sockaddr_in peer;
 	uint64_t connected_ms;
@@ -214,8 +237,7 @@ struct msd_ctx {
 	int ep_fd;
 	int listen_fd;
 	int tmr_fd;
-	struct ep_item ep_listen;
-	struct ep_item ep_tmr;
+	uint64_t ep_gen;
 
 	uint64_t start_ms;
 	uint64_t last_rate_ms;
@@ -250,6 +272,14 @@ static size_t round_pow2(size_t v)
 	return p;
 }
 
+static uint64_t next_ep_gen(struct msd_ctx *ctx)
+{
+	ctx->ep_gen = (ctx->ep_gen + 1ULL) & EP_GEN_MASK;
+	if (ctx->ep_gen == 0ULL)
+		ctx->ep_gen = 1ULL;
+	return ctx->ep_gen;
+}
+
 static void refresh_iface_indices(struct msd_ctx *ctx)
 {
 	if (ctx->mcast_ifname[0])
@@ -258,6 +288,7 @@ static void refresh_iface_indices(struct msd_ctx *ctx)
 		ctx->igmp_ifindex = (int)if_nametoindex(ctx->igmp_ifname);
 	else
 		ctx->igmp_ifindex = 0;
+	ctx->ucast_local_ip.s_addr = 0;
 	if (ctx->ucast_ifname[0]) {
 		ctx->ucast_ifindex = (int)if_nametoindex(ctx->ucast_ifname);
 		int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -277,9 +308,12 @@ static void refresh_iface_indices(struct msd_ctx *ctx)
 
 static void ep_update_client(struct http_client *c, uint32_t events)
 {
-	if (c->fd < 0 || c->ep_events == events)
+	if (c->fd < 0 || c->ep_events == events || c->http_gen == 0)
 		return;
-	struct epoll_event ev = { .events = events, .data.ptr = &c->ep };
+	struct epoll_event ev = {
+		.events = events,
+		.data.u64 = ep_make_token(EP_CLIENT_HTTP, c->slot, c->http_gen),
+	};
 	if (epoll_ctl(c->ctx->ep_fd, EPOLL_CTL_MOD, c->fd, &ev) == 0)
 		c->ep_events = events;
 }
@@ -400,11 +434,13 @@ static void hub_close_fcc(struct channel_hub *h, bool send_term)
 		close(h->fcc_rtp_fd);
 		h->fcc_rtp_fd = -1;
 	}
+	h->fcc_rtp_gen = 0;
 	if (h->fcc_rtcp_fd >= 0) {
 		(void)epoll_ctl(h->ctx->ep_fd, EPOLL_CTL_DEL, h->fcc_rtcp_fd, NULL);
 		close(h->fcc_rtcp_fd);
 		h->fcc_rtcp_fd = -1;
 	}
+	h->fcc_rtcp_gen = 0;
 }
 
 static int hub_join_igmp_control(struct channel_hub *h)
@@ -451,6 +487,8 @@ static int hub_join_igmp_control(struct channel_hub *h)
 
 static int hub_join_multicast(struct channel_hub *h)
 {
+	bool created_fd = false;
+
 	if (h->mcast_joined && h->mcast_fd >= 0) {
 		if (h->igmp_fd < 0) {
 			refresh_iface_indices(h->ctx);
@@ -494,12 +532,18 @@ static int hub_join_multicast(struct channel_hub *h)
 			}
 		}
 
+		uint64_t gen = next_ep_gen(h->ctx);
+		struct epoll_event ev = {
+			.events = EPOLLIN,
+			.data.u64 = ep_make_token(EP_HUB_MCAST, h->slot, gen),
+		};
+		if (epoll_ctl(h->ctx->ep_fd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+			close(fd);
+			return -1;
+		}
 		h->mcast_fd = fd;
-		h->ep_mcast.kind = EP_HUB_MCAST;
-		h->ep_mcast.fd = fd;
-		h->ep_mcast.owner = h;
-		struct epoll_event ev = { .events = EPOLLIN, .data.ptr = &h->ep_mcast };
-		(void)epoll_ctl(h->ctx->ep_fd, EPOLL_CTL_ADD, fd, &ev);
+		h->mcast_gen = gen;
+		created_fd = true;
 	}
 
 	struct group_req gr;
@@ -509,19 +553,43 @@ static int hub_join_multicast(struct channel_hub *h)
 	gsin->sin_family = AF_INET;
 	gsin->sin_addr = h->mcast_addr;
 
-	if (setsockopt(h->mcast_fd, IPPROTO_IP, MCAST_JOIN_GROUP, &gr, sizeof(gr)) < 0 &&
-	    errno != EADDRINUSE) {
+	bool joined = false;
+	if (setsockopt(h->mcast_fd, IPPROTO_IP, MCAST_JOIN_GROUP, &gr, sizeof(gr)) == 0 ||
+	    errno == EADDRINUSE) {
+		joined = true;
+	} else {
 		struct ip_mreqn mr;
 		memset(&mr, 0, sizeof(mr));
 		mr.imr_multiaddr = h->mcast_addr;
 		mr.imr_ifindex = h->ctx->mcast_ifindex;
-		(void)setsockopt(h->mcast_fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof(mr));
+		if (setsockopt(h->mcast_fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof(mr)) == 0 ||
+		    errno == EADDRINUSE) {
+			joined = true;
+		}
+	}
+	if (!joined) {
+		char mstr[INET_ADDRSTRLEN];
+		inet_ntop(AF_INET, &h->mcast_addr, mstr, sizeof(mstr));
+		syslog(LOG_WARNING, "multicast join %s:%u on %s failed: %s",
+		       mstr, (unsigned int)h->mcast_port,
+		       h->ctx->mcast_ifname[0] ? h->ctx->mcast_ifname : "any",
+		       strerror(errno));
+		if (created_fd) {
+			(void)epoll_ctl(h->ctx->ep_fd, EPOLL_CTL_DEL, h->mcast_fd, NULL);
+			close(h->mcast_fd);
+			h->mcast_fd = -1;
+			h->mcast_gen = 0;
+		}
+		h->mcast_joined = false;
+		return -1;
 	}
 
 	if (h->igmp_fd < 0)
 		(void)hub_join_igmp_control(h);
 
 	h->mcast_joined = true;
+	h->join_fail_count = 0;
+	h->next_join_retry_ms = 0;
 	if (h->ctx->rejoin_sec > 0)
 		h->next_rejoin_ms = mono_ms() + (uint64_t)h->ctx->rejoin_sec * 1000ULL;
 	return 0;
@@ -553,31 +621,40 @@ static void hub_send_fcc_request(struct channel_hub *h)
 		     (struct sockaddr *)&dst, sizeof(dst));
 }
 
+static int create_fcc_udp_socket(const struct msd_ctx *ctx, bool set_rcvbuf)
+{
+	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return -1;
+	if (set_rcvbuf) {
+		int rcv = ctx->rcvbuf_bytes;
+		(void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+	}
+	if (ctx->ucast_ifname[0]) {
+		(void)setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE,
+				 ctx->ucast_ifname, (socklen_t)strlen(ctx->ucast_ifname));
+	}
+	return fd;
+}
+
 static int hub_start_fcc(struct channel_hub *h)
 {
 	refresh_iface_indices(h->ctx);
-	int rtp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-	int rtcp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-	if (rtp_fd < 0 || rtcp_fd < 0) {
-		if (rtp_fd >= 0) close(rtp_fd);
-		if (rtcp_fd >= 0) close(rtcp_fd);
-		return -1;
-	}
+	int rtp_fd = -1;
+	int rtcp_fd = -1;
 
-	int rcv = h->ctx->rcvbuf_bytes;
-	(void)setsockopt(rtp_fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
-	if (h->ctx->ucast_ifname[0]) {
-		(void)setsockopt(rtp_fd, SOL_SOCKET, SO_BINDTODEVICE,
-				 h->ctx->ucast_ifname, (socklen_t)strlen(h->ctx->ucast_ifname));
-		(void)setsockopt(rtcp_fd, SOL_SOCKET, SO_BINDTODEVICE,
-				 h->ctx->ucast_ifname, (socklen_t)strlen(h->ctx->ucast_ifname));
-	}
-
-	/* Bind even RTP port + odd RTCP port (P, P+1) */
+	/* Bind even RTP port + odd RTCP port (P, P+1) within 32000..51998 */
 	uint16_t base_port = (uint16_t)(32000U + ((mono_ms() * 2U) % 20000U));
 	base_port &= ~1U;
 	bool bound = false;
-	for (int tries = 0; tries < 32; tries++, base_port = (uint16_t)(base_port + 2U)) {
+	for (int tries = 0; tries < 32; tries++) {
+		if (rtp_fd < 0)
+			rtp_fd = create_fcc_udp_socket(h->ctx, true);
+		if (rtcp_fd < 0)
+			rtcp_fd = create_fcc_udp_socket(h->ctx, false);
+		if (rtp_fd < 0 || rtcp_fd < 0)
+			break;
+
 		struct sockaddr_in sa = {
 			.sin_family = AF_INET,
 			.sin_addr = h->ctx->ucast_local_ip,
@@ -589,9 +666,36 @@ static int hub_start_fcc(struct channel_hub *h)
 				bound = true;
 				break;
 			}
+			/* rtp_fd is already bound to base_port: recreate before next try */
+			close(rtp_fd);
+			rtp_fd = -1;
 		}
+		base_port = (uint16_t)(32000U + (((unsigned int)(base_port - 32000U) + 2U) % 20000U));
 	}
 	if (!bound) {
+		if (rtp_fd >= 0) close(rtp_fd);
+		if (rtcp_fd >= 0) close(rtcp_fd);
+		return -1;
+	}
+
+	uint64_t rtp_gen = next_ep_gen(h->ctx);
+	uint64_t rtcp_gen = next_ep_gen(h->ctx);
+	struct epoll_event ev1 = {
+		.events = EPOLLIN,
+		.data.u64 = ep_make_token(EP_HUB_FCC_RTP, h->slot, rtp_gen),
+	};
+	if (epoll_ctl(h->ctx->ep_fd, EPOLL_CTL_ADD, rtp_fd, &ev1) < 0) {
+		close(rtp_fd);
+		close(rtcp_fd);
+		return -1;
+	}
+
+	struct epoll_event ev2 = {
+		.events = EPOLLIN,
+		.data.u64 = ep_make_token(EP_HUB_FCC_RTCP, h->slot, rtcp_gen),
+	};
+	if (epoll_ctl(h->ctx->ep_fd, EPOLL_CTL_ADD, rtcp_fd, &ev2) < 0) {
+		(void)epoll_ctl(h->ctx->ep_fd, EPOLL_CTL_DEL, rtp_fd, NULL);
 		close(rtp_fd);
 		close(rtcp_fd);
 		return -1;
@@ -600,18 +704,8 @@ static int hub_start_fcc(struct channel_hub *h)
 	h->fcc_rtp_fd = rtp_fd;
 	h->fcc_rtcp_fd = rtcp_fd;
 	h->fcc_cli_port = base_port;
-
-	h->ep_fcc_rtp.kind = EP_HUB_FCC_RTP;
-	h->ep_fcc_rtp.fd = rtp_fd;
-	h->ep_fcc_rtp.owner = h;
-	struct epoll_event ev1 = { .events = EPOLLIN, .data.ptr = &h->ep_fcc_rtp };
-	(void)epoll_ctl(h->ctx->ep_fd, EPOLL_CTL_ADD, rtp_fd, &ev1);
-
-	h->ep_fcc_rtcp.kind = EP_HUB_FCC_RTCP;
-	h->ep_fcc_rtcp.fd = rtcp_fd;
-	h->ep_fcc_rtcp.owner = h;
-	struct epoll_event ev2 = { .events = EPOLLIN, .data.ptr = &h->ep_fcc_rtcp };
-	(void)epoll_ctl(h->ctx->ep_fd, EPOLL_CTL_ADD, rtcp_fd, &ev2);
+	h->fcc_rtp_gen = rtp_gen;
+	h->fcc_rtcp_gen = rtcp_gen;
 
 	uint64_t now = mono_ms();
 	h->fcc_st = FCC_REQ_SENT;
@@ -623,9 +717,13 @@ static int hub_start_fcc(struct channel_hub *h)
 
 static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 {
+	uint64_t gen = is_fcc ? h->fcc_rtp_gen : h->mcast_gen;
 	uint8_t bufs[BATCH_PKTS][MAX_UDP_PKT];
 	struct iovec iovs[BATCH_PKTS];
 	struct mmsghdr msgs[BATCH_PKTS];
+
+	if (!h->used || !h->ring || fd < 0 || gen == 0)
+		return;
 
 	for (int i = 0; i < BATCH_PKTS; i++) {
 		iovs[i].iov_base = bufs[i];
@@ -636,6 +734,10 @@ static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 	}
 
 	for (;;) {
+		if (!h->used || !h->ring ||
+		    (is_fcc ? (h->fcc_rtp_fd != fd || h->fcc_rtp_gen != gen)
+			    : (h->mcast_fd != fd || h->mcast_gen != gen)))
+			return;
 		int n = recvmmsg(fd, msgs, BATCH_PKTS, MSG_DONTWAIT, NULL);
 		if (n <= 0)
 			break;
@@ -677,6 +779,11 @@ static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 				}
 				hub_push_ts(h, pkt + hdr, pay_len);
 			}
+			/* hub_push_ts -> flush_client_stream may close last client & release h */
+			if (!h->used || !h->ring ||
+			    (is_fcc ? (h->fcc_rtp_fd != fd || h->fcc_rtp_gen != gen)
+				    : (h->mcast_fd != fd || h->mcast_gen != gen)))
+				return;
 		}
 		if (n < BATCH_PKTS)
 			break;
@@ -825,8 +932,15 @@ static struct channel_hub *get_or_create_hub(struct msd_ctx *ctx,
 		struct channel_hub *h = &ctx->hubs[i];
 		if (h->used) {
 			if (h->mcast_addr.s_addr == mcast_addr.s_addr &&
-			    h->mcast_port == mcast_port)
+			    h->mcast_port == mcast_port) {
+				if (h->fcc_st == FCC_MCAST_ACTIVE && !h->mcast_joined) {
+					if (hub_join_multicast(h) < 0 && h->client_count == 0) {
+						hub_release_if_unused(h);
+						return NULL;
+					}
+				}
 				return h;
+			}
 		} else if (free_idx < 0) {
 			free_idx = i;
 		}
@@ -841,6 +955,7 @@ static struct channel_hub *get_or_create_hub(struct msd_ctx *ctx,
 		return NULL;
 
 	h->used = true;
+	h->slot = (uint16_t)free_idx;
 	h->ctx = ctx;
 	h->mcast_addr = mcast_addr;
 	h->mcast_port = mcast_port;
@@ -857,18 +972,14 @@ static struct channel_hub *get_or_create_hub(struct msd_ctx *ctx,
 		if (hub_start_fcc(h) < 0) {
 			h->fcc_st = FCC_MCAST_ACTIVE;
 			if (hub_join_multicast(h) < 0) {
-				free(h->ring);
-				h->ring = NULL;
-				h->used = false;
+				hub_release_if_unused(h);
 				return NULL;
 			}
 		}
 	} else {
 		h->fcc_st = FCC_MCAST_ACTIVE;
 		if (hub_join_multicast(h) < 0) {
-			free(h->ring);
-			h->ring = NULL;
-			h->used = false;
+			hub_release_if_unused(h);
 			return NULL;
 		}
 	}
@@ -889,9 +1000,24 @@ static void hub_release_if_unused(struct channel_hub *h)
 		close(h->mcast_fd);
 		h->mcast_fd = -1;
 	}
+	h->mcast_gen = 0;
+	h->mcast_joined = false;
 	free(h->ring);
 	h->ring = NULL;
 	h->used = false;
+}
+
+static bool parse_port_strict(const char *s, uint16_t *port_out)
+{
+	if (!s || !isdigit((unsigned char)s[0]))
+		return false;
+	char *endp = NULL;
+	errno = 0;
+	long v = strtol(s, &endp, 10);
+	if (errno != 0 || !endp || *endp != '\0' || v <= 0 || v > 65535)
+		return false;
+	*port_out = (uint16_t)v;
+	return true;
 }
 
 /* ==================== RTSP TCP-Interleaved Replay Proxy ==================== */
@@ -919,10 +1045,8 @@ static bool parse_rtsp_url(const char *raw, char *host, size_t hsz,
 	uint16_t port = 554;
 	if (colon) {
 		*colon++ = '\0';
-		int pv = atoi(colon);
-		if (pv <= 0 || pv > 65535)
+		if (!parse_port_strict(colon, &port))
 			return false;
-		port = (uint16_t)pv;
 	}
 	if (!hp[0])
 		return false;
@@ -936,6 +1060,7 @@ static bool parse_rtsp_url(const char *raw, char *host, size_t hsz,
 static void rtsp_close(struct http_client *c)
 {
 	struct rtsp_proxy *r = c->rtsp;
+	c->rtsp_gen = 0;
 	if (!r)
 		return;
 	if (r->fd >= 0) {
@@ -967,7 +1092,10 @@ static void rtsp_queue_cmd(struct http_client *c, const char *method,
 		r->session_id[0] ? "\r\n" : "",
 		extra_hdrs ? extra_hdrs : "");
 
-	struct epoll_event ev = { .events = EPOLLIN | EPOLLOUT, .data.ptr = &r->ep };
+	struct epoll_event ev = {
+		.events = EPOLLIN | EPOLLOUT,
+		.data.u64 = ep_make_token(EP_CLIENT_RTSP, c->slot, c->rtsp_gen),
+	};
 	(void)epoll_ctl(c->ctx->ep_fd, EPOLL_CTL_MOD, r->fd, &ev);
 }
 
@@ -1001,25 +1129,31 @@ static int rtsp_connect(struct http_client *c)
 		return -1;
 	}
 
+	uint64_t gen = next_ep_gen(c->ctx);
+	struct epoll_event ev = {
+		.events = EPOLLIN | EPOLLOUT,
+		.data.u64 = ep_make_token(EP_CLIENT_RTSP, c->slot, gen),
+	};
+	if (epoll_ctl(c->ctx->ep_fd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+		close(fd);
+		return -1;
+	}
+
 	r->fd = fd;
 	r->st = RTSP_CONNECTING;
 	r->rx_len = 0;
 	r->tx_len = 0;
 	r->tx_sent = 0;
 	r->deadline_ms = mono_ms() + 8000ULL;
-	r->ep.kind = EP_CLIENT_RTSP;
-	r->ep.fd = fd;
-	r->ep.owner = c;
-
-	struct epoll_event ev = { .events = EPOLLIN | EPOLLOUT, .data.ptr = &r->ep };
-	(void)epoll_ctl(c->ctx->ep_fd, EPOLL_CTL_ADD, fd, &ev);
+	c->rtsp_gen = gen;
 	return 0;
 }
 
 static void rtsp_on_event(struct http_client *c, uint32_t events)
 {
 	struct rtsp_proxy *r = c->rtsp;
-	if (!r || r->fd < 0)
+	uint64_t gen = c->rtsp_gen;
+	if (!c->used || !r || r->fd < 0 || gen == 0)
 		return;
 
 	if (events & (EPOLLERR | EPOLLHUP)) {
@@ -1050,7 +1184,10 @@ static void rtsp_on_event(struct http_client *c, uint32_t events)
 		} else {
 			r->tx_sent += (size_t)n;
 			if (r->tx_sent >= r->tx_len) {
-				struct epoll_event ev = { .events = EPOLLIN, .data.ptr = &r->ep };
+				struct epoll_event ev = {
+					.events = EPOLLIN,
+					.data.u64 = ep_make_token(EP_CLIENT_RTSP, c->slot, gen),
+				};
 				(void)epoll_ctl(c->ctx->ep_fd, EPOLL_CTL_MOD, r->fd, &ev);
 			}
 		}
@@ -1060,6 +1197,8 @@ static void rtsp_on_event(struct http_client *c, uint32_t events)
 		return;
 
 	for (;;) {
+		if (!c->used || c->rtsp != r || c->rtsp_gen != gen || r->fd < 0)
+			return;
 		if (r->rx_len >= sizeof(r->rx_buf) - 1U)
 			break;
 		ssize_t n = recv(r->fd, r->rx_buf + r->rx_len,
@@ -1100,6 +1239,8 @@ static void rtsp_on_event(struct http_client *c, uint32_t events)
 						ring_write_bytes(r->ring, RTSP_RING_SIZE, r->ring_mask,
 								 &r->write_pos, pkt + hdr, flen - hdr);
 						flush_client_stream(c);
+						if (!c->used || c->rtsp != r || c->rtsp_gen != gen)
+							return;
 					}
 				}
 				size_t consumed = 4U + (size_t)flen;
@@ -1114,6 +1255,8 @@ static void rtsp_on_event(struct http_client *c, uint32_t events)
 						 &r->write_pos, r->rx_buf, r->rx_len);
 				r->rx_len = 0;
 				flush_client_stream(c);
+				if (!c->used || c->rtsp != r || c->rtsp_gen != gen)
+					return;
 				break;
 			}
 
@@ -1160,6 +1303,7 @@ static void rtsp_on_event(struct http_client *c, uint32_t events)
 			/* Handle 301/302 Redirect from IPTV EPG/EDS */
 			if ((status_code == 301 || status_code == 302) && location[0] && r->redirects < 4) {
 				r->redirects++;
+				c->rtsp_gen = 0;
 				(void)epoll_ctl(c->ctx->ep_fd, EPOLL_CTL_DEL, r->fd, NULL);
 				close(r->fd);
 				r->fd = -1;
@@ -1243,12 +1387,56 @@ static void send_http_error(struct http_client *c, int code, const char *msg)
 	ep_update_client(c, EPOLLOUT);
 }
 
+static void buf_appendf(char *buf, size_t cap, size_t *pos, const char *fmt, ...)
+{
+	if (*pos >= cap)
+		return;
+	size_t rem = cap - *pos;
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(buf + *pos, rem, fmt, ap);
+	va_end(ap);
+	if (n <= 0)
+		return;
+	if ((size_t)n >= rem)
+		*pos = cap - 1U;
+	else
+		*pos += (size_t)n;
+}
+
+static void json_append_escaped(char *buf, size_t cap, size_t *pos, const char *s)
+{
+	if (!s)
+		return;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+		unsigned char ch = *p;
+		switch (ch) {
+		case '"':  buf_appendf(buf, cap, pos, "\\\""); break;
+		case '\\': buf_appendf(buf, cap, pos, "\\\\"); break;
+		case '\b': buf_appendf(buf, cap, pos, "\\b"); break;
+		case '\f': buf_appendf(buf, cap, pos, "\\f"); break;
+		case '\n': buf_appendf(buf, cap, pos, "\\n"); break;
+		case '\r': buf_appendf(buf, cap, pos, "\\r"); break;
+		case '\t': buf_appendf(buf, cap, pos, "\\t"); break;
+		default:
+			if (ch < 0x20U)
+				buf_appendf(buf, cap, pos, "\\u%04x", (unsigned int)ch);
+			else if (*pos + 1U < cap) {
+				buf[(*pos)++] = (char)ch;
+				buf[*pos] = '\0';
+			}
+			break;
+		}
+	}
+}
+
 static char *render_status_payload(struct msd_ctx *ctx, bool as_html, size_t *out_len)
 {
 	size_t cap = 16384U;
 	char *buf = malloc(cap);
 	if (!buf)
 		return NULL;
+	buf[0] = '\0';
 	size_t pos = 0;
 	uint64_t now = mono_ms();
 	uint64_t up_sec = (now - ctx->start_ms) / 1000ULL;
@@ -1265,13 +1453,17 @@ static char *render_status_payload(struct msd_ctx *ctx, bool as_html, size_t *ou
 	const char *eff_igmp_json = ctx->igmp_ifname[0] ? ctx->igmp_ifname : ctx->mcast_ifname;
 
 	if (!as_html) {
-		pos += (size_t)snprintf(buf + pos, cap - pos,
-			"{\"running\":true,\"pid\":%d,\"uptime\":%" PRIu64 ",\"port\":%u,"
-			"\"mcast_iface\":\"%s\",\"igmp_iface\":\"%s\",\"ucast_iface\":\"%s\","
-			"\"ring_kb\":%zu,\"precache_kb\":%zu,"
+		buf_appendf(buf, cap, &pos,
+			"{\"running\":true,\"pid\":%d,\"uptime\":%" PRIu64 ",\"port\":%u,\"mcast_iface\":\"",
+			(int)getpid(), up_sec, (unsigned int)ctx->bind_port);
+		json_append_escaped(buf, cap, &pos, ctx->mcast_ifname);
+		buf_appendf(buf, cap, &pos, "\",\"igmp_iface\":\"");
+		json_append_escaped(buf, cap, &pos, eff_igmp_json);
+		buf_appendf(buf, cap, &pos, "\",\"ucast_iface\":\"");
+		json_append_escaped(buf, cap, &pos, ctx->ucast_ifname);
+		buf_appendf(buf, cap, &pos,
+			"\",\"ring_kb\":%zu,\"precache_kb\":%zu,"
 			"\"active_channels\":%d,\"active_clients\":%d,\"total_kbps\":%u,\"channels\":[",
-			(int)getpid(), up_sec, (unsigned int)ctx->bind_port,
-			ctx->mcast_ifname, eff_igmp_json, ctx->ucast_ifname,
 			ctx->ring_bytes / 1024U, ctx->precache_bytes / 1024U,
 			active_hubs, ctx->active_clients, total_kbps);
 
@@ -1284,7 +1476,7 @@ static char *render_status_payload(struct msd_ctx *ctx, bool as_html, size_t *ou
 			inet_ntop(AF_INET, &h->mcast_addr, mstr, sizeof(mstr));
 			const char *fcc_lbl = (h->fcc_st == FCC_UNICAST || h->fcc_st == FCC_REQ_SENT) ? "fcc_burst" :
 					      (h->fcc_st == FCC_SYNCING ? "fcc_sync" : "multicast");
-			pos += (size_t)snprintf(buf + pos, cap - pos,
+			buf_appendf(buf, cap, &pos,
 				"%s{\"group\":\"%s:%u\",\"mode\":\"%s\",\"clients\":%d,"
 				"\"kbps\":%u,\"bytes\":%" PRIu64 "}",
 				first ? "" : ",", mstr, (unsigned int)h->mcast_port,
@@ -1292,7 +1484,7 @@ static char *render_status_payload(struct msd_ctx *ctx, bool as_html, size_t *ou
 			first = 0;
 		}
 
-		pos += (size_t)snprintf(buf + pos, cap - pos, "],\"clients\":[");
+		buf_appendf(buf, cap, &pos, "],\"clients\":[");
 		first = 1;
 		for (int i = 0; i < ctx->max_clients && pos + 512U < cap; i++) {
 			struct http_client *c = &ctx->clients[i];
@@ -1300,17 +1492,18 @@ static char *render_status_payload(struct msd_ctx *ctx, bool as_html, size_t *ou
 				continue;
 			char pstr[INET_ADDRSTRLEN];
 			inet_ntop(AF_INET, &c->peer.sin_addr, pstr, sizeof(pstr));
-			pos += (size_t)snprintf(buf + pos, cap - pos,
-				"%s{\"ip\":\"%s\",\"stream\":\"%s\",\"type\":\"%s\","
-				"\"uptime\":%" PRIu64 ",\"bytes\":%" PRIu64 "}",
-				first ? "" : ",", pstr, c->req_label,
+			buf_appendf(buf, cap, &pos, "%s{\"ip\":\"%s\",\"stream\":\"",
+				    first ? "" : ",", pstr);
+			json_append_escaped(buf, cap, &pos, c->req_label);
+			buf_appendf(buf, cap, &pos,
+				"\",\"type\":\"%s\",\"uptime\":%" PRIu64 ",\"bytes\":%" PRIu64 "}",
 				c->mode == CLI_RTSP_STREAM ? "rtsp" : "mcast",
 				(uint64_t)((now - c->connected_ms) / 1000U), c->bytes_sent);
 			first = 0;
 		}
-		pos += (size_t)snprintf(buf + pos, cap - pos, "]}\n");
+		buf_appendf(buf, cap, &pos, "]}\n");
 	} else {
-		pos += (size_t)snprintf(buf + pos, cap - pos,
+		buf_appendf(buf, cap, &pos,
 			"<!doctype html><html><head><meta charset='utf-8'>"
 			"<title>zte-iptv-msd Status</title>"
 			"<style>body{font-family:system-ui,sans-serif;max-width:860px;margin:24px auto;padding:0 16px}"
@@ -1331,14 +1524,14 @@ static char *render_status_payload(struct msd_ctx *ctx, bool as_html, size_t *ou
 				continue;
 			char mstr[INET_ADDRSTRLEN];
 			inet_ntop(AF_INET, &h->mcast_addr, mstr, sizeof(mstr));
-			pos += (size_t)snprintf(buf + pos, cap - pos,
+			buf_appendf(buf, cap, &pos,
 				"<tr><td>%s:%u</td><td>%s</td><td>%d</td><td>%.2f Mbps</td><td>%.2f MiB</td></tr>",
 				mstr, (unsigned int)h->mcast_port,
 				h->fcc_st == FCC_MCAST_ACTIVE ? "Multicast" : "FCC Fast-Burst",
 				h->client_count, (double)h->bitrate_kbps / 1000.0,
 				(double)h->total_bytes / 1048576.0);
 		}
-		pos += (size_t)snprintf(buf + pos, cap - pos, "</table></body></html>\n");
+		buf_appendf(buf, cap, &pos, "</table></body></html>\n");
 	}
 
 	*out_len = pos;
@@ -1482,18 +1675,20 @@ static bool parse_ip_port(const char *s, struct in_addr *ip_out, uint16_t *port_
 		return false;
 	if (*s == '@')
 		s++;
+	if (strlen(s) >= 96U)
+		return false;
 	char tmp[96];
 	snprintf(tmp, sizeof(tmp), "%s", s);
 	char *colon = strchr(tmp, ':');
 	if (!colon)
 		return false;
 	*colon++ = '\0';
-	int p = atoi(colon);
-	if (p <= 0 || p > 65535)
+	uint16_t p = 0;
+	if (!parse_port_strict(colon, &p))
 		return false;
 	if (inet_pton(AF_INET, tmp, ip_out) != 1)
 		return false;
-	*port_out = (uint16_t)p;
+	*port_out = p;
 	return true;
 }
 
@@ -1605,7 +1800,19 @@ static void handle_http_request(struct http_client *c)
 		c->hub = h;
 		h->client_count++;
 		c->mode = CLI_HUB_STREAM;
-		snprintf(c->req_label, sizeof(c->req_label), "%s", path + 5);
+		{
+			char mstr[INET_ADDRSTRLEN];
+			inet_ntop(AF_INET, &m_ip, mstr, sizeof(mstr));
+			if (strncmp(path, "/fcc/", 5) == 0 && f_ip.s_addr != 0 && f_port > 0) {
+				char fstr[INET_ADDRSTRLEN];
+				inet_ntop(AF_INET, &f_ip, fstr, sizeof(fstr));
+				snprintf(c->req_label, sizeof(c->req_label), "%s:%u/%s:%u",
+					 fstr, (unsigned int)f_port, mstr, (unsigned int)m_port);
+			} else {
+				snprintf(c->req_label, sizeof(c->req_label), "%s:%u",
+					 mstr, (unsigned int)m_port);
+			}
+		}
 
 		uint64_t avail = h->write_pos > h->ring_size ? h->ring_size : h->write_pos;
 		uint64_t back = avail < c->ctx->precache_bytes ? avail : c->ctx->precache_bytes;
@@ -1718,6 +1925,7 @@ static void close_client(struct http_client *c)
 {
 	if (!c || !c->used)
 		return;
+	c->http_gen = 0;
 	if (c->fd >= 0) {
 		(void)epoll_ctl(c->ctx->ep_fd, EPOLL_CTL_DEL, c->fd, NULL);
 		close(c->fd);
@@ -1771,20 +1979,24 @@ static void on_accept(struct msd_ctx *ctx)
 		struct http_client *c = &ctx->clients[slot];
 		memset(c, 0, sizeof(*c));
 		c->used = true;
+		c->slot = (uint16_t)slot;
 		c->ctx = ctx;
 		c->mode = CLI_READING_REQ;
 		c->fd = fd;
 		c->peer = peer;
 		c->connected_ms = mono_ms();
 		c->last_active_ms = c->connected_ms;
-		c->ep.kind = EP_CLIENT_HTTP;
-		c->ep.fd = fd;
-		c->ep.owner = c;
+		c->http_gen = next_ep_gen(ctx);
 		c->ep_events = EPOLLIN | EPOLLRDHUP;
 
-		struct epoll_event ev = { .events = c->ep_events, .data.ptr = &c->ep };
+		struct epoll_event ev = {
+			.events = c->ep_events,
+			.data.u64 = ep_make_token(EP_CLIENT_HTTP, c->slot, c->http_gen),
+		};
 		if (epoll_ctl(ctx->ep_fd, EPOLL_CTL_ADD, fd, &ev) < 0) {
 			close(fd);
+			c->fd = -1;
+			c->http_gen = 0;
 			c->used = false;
 			continue;
 		}
@@ -1831,7 +2043,10 @@ static void on_timer_tick(struct msd_ctx *ctx)
 			/* FCC server did not answer within 450ms -> immediate multicast fallback */
 			hub_close_fcc(h, false);
 			h->fcc_st = FCC_MCAST_ACTIVE;
-			(void)hub_join_multicast(h);
+			if (hub_join_multicast(h) < 0) {
+				h->join_fail_count++;
+				h->next_join_retry_ms = now + 2000ULL;
+			}
 		} else if (h->fcc_st == FCC_UNICAST && now >= h->fcc_start_ms + 1200ULL) {
 			/* Proactively join multicast if FMT=4 sync wasn't sent yet */
 			h->fcc_st = FCC_SYNCING;
@@ -1840,7 +2055,34 @@ static void on_timer_tick(struct msd_ctx *ctx)
 			   now >= h->fcc_start_ms + ctx->fcc_timeout_ms) {
 			hub_close_fcc(h, true);
 			h->fcc_st = FCC_MCAST_ACTIVE;
-			(void)hub_join_multicast(h);
+			if (hub_join_multicast(h) < 0) {
+				h->join_fail_count++;
+				h->next_join_retry_ms = now + 2000ULL;
+			}
+		}
+
+		/* Recover or retire a hub that failed multicast join (e.g. after FCC fallback) */
+		if (h->fcc_st == FCC_MCAST_ACTIVE && !h->mcast_joined &&
+		    (h->next_join_retry_ms == 0 || now >= h->next_join_retry_ms)) {
+			if (hub_join_multicast(h) < 0) {
+				h->join_fail_count++;
+				if (h->join_fail_count >= 5) {
+					char mstr[INET_ADDRSTRLEN];
+					inet_ntop(AF_INET, &h->mcast_addr, mstr, sizeof(mstr));
+					syslog(LOG_WARNING,
+					       "retiring dead channel %s:%u after %d failed multicast joins",
+					       mstr, (unsigned int)h->mcast_port, h->join_fail_count);
+					for (int ci = 0; ci < ctx->max_clients; ci++) {
+						struct http_client *cl = &ctx->clients[ci];
+						if (cl->used && cl->hub == h)
+							close_client(cl);
+					}
+					if (h->used && h->client_count == 0)
+						hub_release_if_unused(h);
+					continue;
+				}
+				h->next_join_retry_ms = now + 2000ULL;
+			}
 		}
 
 		if (ctx->rejoin_sec > 0 && h->mcast_joined && h->mcast_fd >= 0 &&
@@ -1853,7 +2095,21 @@ static void on_timer_tick(struct msd_ctx *ctx)
 			gsin->sin_family = AF_INET;
 			gsin->sin_addr = h->mcast_addr;
 			(void)setsockopt(h->mcast_fd, IPPROTO_IP, MCAST_LEAVE_GROUP, &gr, sizeof(gr));
-			(void)setsockopt(h->mcast_fd, IPPROTO_IP, MCAST_JOIN_GROUP, &gr, sizeof(gr));
+			bool rejoined = (setsockopt(h->mcast_fd, IPPROTO_IP, MCAST_JOIN_GROUP, &gr, sizeof(gr)) == 0 ||
+					 errno == EADDRINUSE);
+			if (!rejoined) {
+				struct ip_mreqn mr;
+				memset(&mr, 0, sizeof(mr));
+				mr.imr_multiaddr = h->mcast_addr;
+				mr.imr_ifindex = ctx->mcast_ifindex;
+				rejoined = (setsockopt(h->mcast_fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof(mr)) == 0 ||
+					    errno == EADDRINUSE);
+			}
+			if (!rejoined) {
+				h->mcast_joined = false;
+				h->join_fail_count = 1;
+				h->next_join_retry_ms = now + 2000ULL;
+			}
 			if (h->igmp_fd >= 0 && ctx->igmp_ifindex > 0) {
 				struct ip_mreqn mr;
 				memset(&mr, 0, sizeof(mr));
@@ -2041,11 +2297,12 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	ctx.ep_listen.kind = EP_LISTEN;
-	ctx.ep_listen.fd = ctx.listen_fd;
-	ctx.ep_listen.owner = &ctx;
-	struct epoll_event lev = { .events = EPOLLIN, .data.ptr = &ctx.ep_listen };
-	(void)epoll_ctl(ctx.ep_fd, EPOLL_CTL_ADD, ctx.listen_fd, &lev);
+	struct epoll_event lev = {
+		.events = EPOLLIN,
+		.data.u64 = ep_make_token(EP_LISTEN, 0, next_ep_gen(&ctx)),
+	};
+	if (epoll_ctl(ctx.ep_fd, EPOLL_CTL_ADD, ctx.listen_fd, &lev) < 0)
+		return 1;
 
 	ctx.tmr_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
 	if (ctx.tmr_fd < 0)
@@ -2055,11 +2312,12 @@ int main(int argc, char **argv)
 		.it_value = { .tv_sec = 0, .tv_nsec = 500000000L },
 	};
 	(void)timerfd_settime(ctx.tmr_fd, 0, &its, NULL);
-	ctx.ep_tmr.kind = EP_TIMER;
-	ctx.ep_tmr.fd = ctx.tmr_fd;
-	ctx.ep_tmr.owner = &ctx;
-	struct epoll_event tev = { .events = EPOLLIN, .data.ptr = &ctx.ep_tmr };
-	(void)epoll_ctl(ctx.ep_fd, EPOLL_CTL_ADD, ctx.tmr_fd, &tev);
+	struct epoll_event tev = {
+		.events = EPOLLIN,
+		.data.u64 = ep_make_token(EP_TIMER, 0, next_ep_gen(&ctx)),
+	};
+	if (epoll_ctl(ctx.ep_fd, EPOLL_CTL_ADD, ctx.tmr_fd, &tev) < 0)
+		return 1;
 
 	ctx.start_ms = mono_ms();
 	ctx.last_rate_ms = ctx.start_ms;
@@ -2084,10 +2342,12 @@ int main(int argc, char **argv)
 			break;
 		}
 		for (int i = 0; i < n; i++) {
-			struct ep_item *it = (struct ep_item *)events[i].data.ptr;
-			if (!it)
-				continue;
-			switch (it->kind) {
+			uint64_t tok = events[i].data.u64;
+			enum ep_kind kind = ep_token_kind(tok);
+			uint16_t slot = ep_token_slot(tok);
+			uint64_t gen = ep_token_gen(tok);
+
+			switch (kind) {
 			case EP_LISTEN:
 				on_accept(&ctx);
 				break;
@@ -2095,19 +2355,41 @@ int main(int argc, char **argv)
 				on_timer_tick(&ctx);
 				break;
 			case EP_HUB_MCAST:
-				hub_on_udp_readable((struct channel_hub *)it->owner, it->fd, false);
+				if (slot < MAX_HUBS) {
+					struct channel_hub *h = &ctx.hubs[slot];
+					if (h->used && h->mcast_fd >= 0 && h->mcast_gen == gen)
+						hub_on_udp_readable(h, h->mcast_fd, false);
+				}
 				break;
 			case EP_HUB_FCC_RTP:
-				hub_on_udp_readable((struct channel_hub *)it->owner, it->fd, true);
+				if (slot < MAX_HUBS) {
+					struct channel_hub *h = &ctx.hubs[slot];
+					if (h->used && h->fcc_rtp_fd >= 0 && h->fcc_rtp_gen == gen)
+						hub_on_udp_readable(h, h->fcc_rtp_fd, true);
+				}
 				break;
 			case EP_HUB_FCC_RTCP:
-				hub_on_fcc_rtcp((struct channel_hub *)it->owner);
+				if (slot < MAX_HUBS) {
+					struct channel_hub *h = &ctx.hubs[slot];
+					if (h->used && h->fcc_rtcp_fd >= 0 && h->fcc_rtcp_gen == gen)
+						hub_on_fcc_rtcp(h);
+				}
 				break;
 			case EP_CLIENT_HTTP:
-				on_client_http_event((struct http_client *)it->owner, events[i].events);
+				if (slot < (uint16_t)ctx.max_clients) {
+					struct http_client *c = &ctx.clients[slot];
+					if (c->used && c->fd >= 0 && c->http_gen == gen)
+						on_client_http_event(c, events[i].events);
+				}
 				break;
 			case EP_CLIENT_RTSP:
-				rtsp_on_event((struct http_client *)it->owner, events[i].events);
+				if (slot < (uint16_t)ctx.max_clients) {
+					struct http_client *c = &ctx.clients[slot];
+					if (c->used && c->rtsp && c->rtsp->fd >= 0 && c->rtsp_gen == gen)
+						rtsp_on_event(c, events[i].events);
+				}
+				break;
+			default:
 				break;
 			}
 		}

@@ -3,7 +3,6 @@
 		"description": "ZTE ZX279133 Native PON v3.0 link dashboard, optical telemetry, custom parameters, and diagnostics",
 		"read": {
 			"cgi-io": [
-				"exec",
 				"download"
 			],
 			"uci": [
@@ -12,54 +11,30 @@
 				"zte_iptv"
 			],
 			"ubus": {
-				"file": [
-					"exec",
-					"read",
-					"stat"
+				"luci.zte-pon": [
+					"status_json",
+					"bind_context",
+					"l2br_json",
+					"l2br",
+					"status",
+					"events",
+					"hw_regs",
+					"capture_omci",
+					"capture_omci_json"
 				],
 				"network.interface": [
 					"dump"
 				]
 			},
 			"file": {
-				"/usr/sbin/zte-pon-mgr status-json": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr bind-context": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr l2br": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr l2br-json": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr status": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr events": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr hw-regs": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr capture-omci": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr capture-omci-json": [
-					"exec"
-				],
 				"/tmp/zte-pon-debug.tar.gz": [
-					"read",
-					"list"
+					"read"
 				],
 				"/tmp/zte-pon-mtd-param.bin": [
-					"read",
-					"list"
+					"read"
 				],
 				"/tmp/zte-pon-mtd-calib.bin": [
-					"read",
-					"list"
+					"read"
 				]
 			}
 		},
@@ -69,78 +44,24 @@
 				"network"
 			],
 			"ubus": {
-				"file": [
-					"exec",
-					"write",
-					"remove"
+				"luci.zte-pon": [
+					"bind_wan",
+					"bind_iptv",
+					"bind_bridge",
+					"unbind_bridge",
+					"apply",
+					"reinit",
+					"register",
+					"stop",
+					"calibrate",
+					"sync_factory",
+					"backup_param",
+					"backup_calib",
+					"collect_debug",
+					"cleanup_download"
 				],
 				"uci": [
 					"commit"
-				]
-			},
-			"file": {
-				"/tmp/.zte-pon-bind.req": [
-					"write"
-				],
-				"/usr/sbin/zte-pon-mgr bind-wan": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr bind-wan *": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr bind-iptv": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr bind-iptv *": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr bind-bridge": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr bind-bridge *": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr unbind-bridge": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr unbind-bridge *": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr apply": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr reinit": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr register": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr stop": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr calibrate": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr sync-factory": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr backup-param": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr backup-calib": [
-					"exec"
-				],
-				"/usr/sbin/zte-pon-mgr collect-debug": [
-					"exec"
-				],
-				"/tmp/zte-pon-debug.tar.gz": [
-					"write"
-				],
-				"/tmp/zte-pon-mtd-param.bin": [
-					"write"
-				],
-				"/tmp/zte-pon-mtd-calib.bin": [
-					"write"
 				]
 			}
 		}

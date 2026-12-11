@@ -37,6 +37,7 @@ return view.extend({
 		latestSt = latestSt || {};
 		var pollInFlight = false;
 		var statusTableWrap = E('div', {});
+		var m = null;
 
 		var syncEnabledDom = function(valStr) {
 			var cb = document.getElementById('widget.cbid.prism.config.enabled');
@@ -47,7 +48,12 @@ return view.extend({
 
 		var runServiceAction = function(act, busyText, doneTitle, doneMsg) {
 			api.showBusyModal(_('服务控制'), busyText);
-			return api.action(act, '', '').then(function(res) {
+			var preSave = (act === 'start' || act === 'restart' || act === 'fw_reload')
+				? api.savePendingFormToUci(m)
+				: Promise.resolve();
+			return preSave.then(function() {
+				return api.action(act, '', '');
+			}).then(function(res) {
 				return api.status().catch(function() { return latestSt; }).then(function(nextSt) {
 					if (nextSt) {
 						latestSt = nextSt;
@@ -73,9 +79,13 @@ return view.extend({
 			var npu = api.parseKvLine(st.npu_tun || '');
 			var hw = st.hw || {};
 			var sec = hw.sec || {};
+			var coreType = st.core_type || uci.get('prism', 'config', 'core_type') || 'mihomo';
+			var coreLabel = (coreType === 'singbox') ? 'sing-box' : 'Mihomo';
 			var ctrlPort = st.ctrl_port || uci.get('prism', 'config', 'ctrl_port') || '9090';
 			var ctrlSecret = uci.get('prism', 'config', 'ctrl_secret') || '';
-			var activeProf = uci.get('prism', 'config', 'active_profile') || '/etc/prism/profiles/default.yaml';
+			var activeProf = st.active_profile || ((coreType === 'singbox')
+				? (uci.get('prism', 'config', 'active_profile_singbox') || '/etc/prism/profiles/default.json')
+				: (uci.get('prism', 'config', 'active_profile') || '/etc/prism/profiles/default.yaml'));
 			var profShort = activeProf.replace(/^.*\//, '');
 
 			var dpBadge = (st.dataplane_mode === 'hybrid')
@@ -94,7 +104,19 @@ return view.extend({
 				'class': 'btn cbi-button cbi-button-action',
 				'href': api.buildDashboardUrl(ctrlPort, ctrlSecret),
 				'target': '_blank',
-				'rel': 'noreferrer'
+				'rel': 'noreferrer',
+				'click': function(ev) {
+					if (!st.running || st.ctrl_listening === false) {
+						ev.preventDefault();
+						api.showResultModal(
+							_('控制面板尚未就绪'),
+							false,
+							!st.running
+								? _('Prism 核心服务当前未运行，请先启动服务后再打开控制面板。')
+								: (_('外部控制端口 :') + ctrlPort + _(' 当前未监听，请检查日志或前往“运行诊断”部署静态面板资源。'))
+						);
+					}
+				}
 			}, _('打开控制面板 (:') + ctrlPort + ')');
 
 			var rows = [
@@ -104,10 +126,11 @@ return view.extend({
 						st.running
 							? api.badge('success', _('运行中 (PID ') + (st.pid || '-') + ')')
 							: api.badge('danger', _('未运行')),
+						api.badge('info', coreLabel),
 						st.nft_active
 							? api.badge('success', _('FW4 规则已挂载'))
 							: api.badge('neutral', _('FW4 未激活')),
-						E('span', {}, _('核心：') + (st.core_version || _('未安装')) + _(' ｜ 配置：') + profShort)
+						E('span', {}, _('版本：') + (st.core_version || _('未安装')) + _(' ｜ 配置：') + profShort)
 					])
 				]),
 				E('tr', { 'class': 'tr' }, [
@@ -181,8 +204,8 @@ return view.extend({
 			});
 		}, 10);
 
-		var m = new form.Map('prism', _('Prism'),
-			_('基于 nftables 与硬件快转协同的轻量级路由转发服务。常规选项修改后点击页面底部“保存并应用”即可弹窗生效。'));
+		m = new form.Map('prism', _('Prism'),
+			_('基于 nftables 与硬件快转协同的轻量级路由转发服务。常规选项修改后点击页面底部“保存并应用”或上方“启动/重启服务”即可生效。'));
 
 		var s = m.section(form.NamedSection, 'config', 'main', _('核心参数'));
 		s.addremove = false;
@@ -196,6 +219,12 @@ return view.extend({
 		o = s.taboption('general', form.Flag, 'enabled', _('启用服务'),
 			_('开启后由系统进程守护托管运行，并按路由策略接管指定网络流量。'));
 		o.rmempty = false;
+
+		o = s.taboption('general', form.ListValue, 'core_type', _('转发引擎内核'),
+			_('支持在 Mihomo 与轻量化定制 sing-box 引擎间无缝热切换，共享同一套 nftables 防火墙、黑白名单 ACL 与 NPU / SEC 硬件加速链路。'));
+		o.value('mihomo', _('Mihomo 内核（YAML 配置，完整策略组生态）'));
+		o.value('singbox', _('sing-box 内核（JSON 配置，超低内存精简引擎）'));
+		o.default = 'mihomo';
 
 		o = s.taboption('general', form.ListValue, 'mode', _('路由运行模式'));
 		o.value('rule', _('规则路由 (Rule — 按策略与区域规则判定)'));
@@ -239,7 +268,8 @@ return view.extend({
 		o.datatype = 'network';
 		o.default = 'prism0';
 
-		o = s.taboption('advanced', form.ListValue, 'tun_stack', _('协议栈实现'));
+		o = s.taboption('advanced', form.ListValue, 'tun_stack', _('协议栈实现'),
+			_('使用无 gVisor 裁剪版 sing-box 二进制时，系统将自动采用零额外内存开销的 System 内核原生栈。'));
 		o.value('system', _('System 内核原生栈 (推荐)'));
 		o.value('mixed', _('Mixed 混合协议栈'));
 		o.value('gvisor', _('gVisor 用户态协议栈'));

@@ -152,6 +152,54 @@ migrate_legacy_pon_uci() {
 	[ "$changed" -eq 1 ] && uci -q commit pon || true
 }
 
+pon_mode_to_id() {
+	case "$(printf '%s' "${1:-xgpon}" | tr 'A-Z' 'a-z')" in
+		0|epon|epon-1g|1gepon) printf '0' ;;
+		1|10gepon|10gepon_asym|10gepon-asym|epon-10g|xepon) printf '1' ;;
+		4|10gepon_sym|10gepon-sym) printf '4' ;;
+		6|gpon|2.5g-gpon) printf '6' ;;
+		8|xgspon|xgs-pon) printf '8' ;;
+		7|xgpon|xg-pon|*) printf '7' ;;
+	esac
+}
+
+driver_pon_mode_id() {
+	[ -x /usr/sbin/zte-ponctl ] || return 0
+	/usr/sbin/zte-ponctl status --json 2>/dev/null | \
+		sed -n 's/.*"driver":{[^}]*"mode_id":\([0-9]*\).*/\1/p' | head -n 1
+}
+
+sync_npu_pon_initial_mode() {
+	local mod_file="/etc/modules.d/32-zte-npu-pon"
+	local cur_mode mode_id want_line cur_line
+
+	[ -f "$mod_file" ] || return 0
+	cur_mode="$(uci -q get pon.main.mode || echo xgpon)"
+	mode_id="$(pon_mode_to_id "$cur_mode")"
+	if [ "$mode_id" = "7" ]; then
+		want_line="npu-pon"
+	else
+		want_line="npu-pon initial_mode=$mode_id"
+	fi
+	cur_line="$(head -n 1 "$mod_file" 2>/dev/null || true)"
+	if [ "$cur_line" != "$want_line" ]; then
+		printf '%s\n' "$want_line" > "${mod_file}.tmp" 2>/dev/null && \
+			mv -f "${mod_file}.tmp" "$mod_file" 2>/dev/null || \
+			rm -f "${mod_file}.tmp" 2>/dev/null || true
+	fi
+}
+
+prepare_pon_mode_switch() {
+	local pon_dev="$1" want_id drv_id
+
+	[ -n "$pon_dev" ] && [ -d "/sys/class/net/$pon_dev" ] || return 0
+	want_id="$(pon_mode_to_id "$(uci -q get pon.main.mode || echo xgpon)")"
+	drv_id="$(driver_pon_mode_id || true)"
+	if [ -n "$drv_id" ] && [ "$drv_id" != "$want_id" ]; then
+		ip link set dev "$pon_dev" down >/dev/null 2>&1 || true
+	fi
+}
+
 ensure_bosa_calibration() {
 	local auto_cal cal_err cur_mode want_mode="gpon" cal_req=""
 
@@ -200,24 +248,32 @@ start_service() {
 		return 0
 	fi
 
+	sync_npu_pon_initial_mode
+
 	if [ -e /sys/firmware/devicetree/base/soc/ethernet@19000000/pon/zte,defer-tx-until-configured ] || \
 	   [ -e /proc/device-tree/soc/ethernet@19000000/pon/zte,defer-tx-until-configured ]; then
-		ensure_bosa_calibration
+		prepare_pon_mode_switch "$pon_dev"
 		if [ -x /usr/sbin/zte-ponctl ]; then
 			if ! /usr/sbin/zte-ponctl apply --require-sn >/dev/null 2>&1; then
+				ensure_bosa_calibration
 				logger -t zte-pond "deferred PON TX: valid PON SN not configured yet"
 				return 0
 			fi
 		fi
+		ensure_bosa_calibration
 		if [ -d "/sys/class/net/$pon_dev" ]; then
 			ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
 		fi
 	else
-		ensure_bosa_calibration
-
+		# Match OEM S99modules ordering (plat_132 -> np -> GN28L96): switch
+		# PON PLL/SerDes/MAC to the target mode while BOSA is still uncalibrated,
+		# then calibrate BOSA and bring the PON netdev up.
+		prepare_pon_mode_switch "$pon_dev"
 		if [ -x /usr/sbin/zte-ponctl ]; then
 			/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
 		fi
+
+		ensure_bosa_calibration
 
 		if [ -d "/sys/class/net/$pon_dev" ]; then
 			ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
@@ -230,6 +286,18 @@ start_service() {
 	procd_set_param respawn 3600 2 5
 	procd_set_param stderr 1
 	procd_close_instance
+}
+
+stop_service() {
+	local enabled pon_dev
+
+	has_pon_hardware || return 0
+	enabled="$(uci -q get pon.main.enabled || echo 1)"
+	if [ "$enabled" = "0" ]; then
+		pon_dev="$(find_pon_netdev 2>/dev/null || echo pon)"
+		[ -d "/sys/class/net/$pon_dev" ] && ip link set dev "$pon_dev" down >/dev/null 2>&1 || true
+		[ -x /usr/sbin/zte-ponctl ] && /usr/sbin/zte-ponctl stop >/dev/null 2>&1 || true
+	fi
 }
 
 reload_service() {
@@ -245,20 +313,26 @@ reload_service() {
 		[ -x /usr/sbin/zte-ponctl ] && /usr/sbin/zte-ponctl stop >/dev/null 2>&1 || true
 		return 0
 	fi
-	ensure_bosa_calibration
+	sync_npu_pon_initial_mode
+	prepare_pon_mode_switch "$pon_dev"
 	if [ -e /sys/firmware/devicetree/base/soc/ethernet@19000000/pon/zte,defer-tx-until-configured ] || \
 	   [ -e /proc/device-tree/soc/ethernet@19000000/pon/zte,defer-tx-until-configured ]; then
 		if [ -x /usr/sbin/zte-ponctl ]; then
 			if ! /usr/sbin/zte-ponctl apply --require-sn >/dev/null 2>&1; then
+				ensure_bosa_calibration
 				stop
 				[ -d "/sys/class/net/$pon_dev" ] && ip link set dev "$pon_dev" down >/dev/null 2>&1 || true
 				return 0
 			fi
 		fi
+		ensure_bosa_calibration
 		[ -d "/sys/class/net/$pon_dev" ] && ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
 	elif [ -x /usr/sbin/zte-ponctl ]; then
 		/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
+		ensure_bosa_calibration
 		[ -d "/sys/class/net/$pon_dev" ] && ip link set dev "$pon_dev" up >/dev/null 2>&1 || true
+	else
+		ensure_bosa_calibration
 	fi
 	if pgrep -f '/usr/sbin/zte-pond' >/dev/null 2>&1; then
 		procd_send_signal zte-pond '*' HUP 2>/dev/null || restart

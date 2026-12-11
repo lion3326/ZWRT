@@ -73,16 +73,21 @@ void zc_secure_zero(void *ptr, size_t len)
 		*p++ = 0;
 }
 
-uint32_t zc_crc32_ieee(const uint8_t *buf, size_t len)
+uint32_t zc_crc32_ieee_update(uint32_t state, const uint8_t *buf, size_t len)
 {
-	uint32_t crc = 0xffffffffU;
+	uint32_t crc = state;
 
 	for (size_t i = 0; i < len; i++) {
 		crc ^= (uint32_t)buf[i];
 		for (int b = 0; b < 8; b++)
 			crc = (crc & 1U) ? ((crc >> 1) ^ 0xedb88320U) : (crc >> 1);
 	}
-	return ~crc;
+	return crc;
+}
+
+uint32_t zc_crc32_ieee(const uint8_t *buf, size_t len)
+{
+	return ~zc_crc32_ieee_update(0xffffffffU, buf, len);
 }
 
 uint64_t zc_mono_ns(void)

@@ -5,10 +5,11 @@
  * Device Tree for CMDC HX5-9saLite (ZXIC ZX279133, OEM board "F627" HW V6.0)
  *
  *  - SoC:      ZTE ZXIC ZX279133 (dual Cortex-A53) + 512 MiB DDR3
- *  - Flash:    256 MiB parallel Denali NAND; the OEM partition map is
- *              byte-identical to the STAR SG350H reference design, so the
- *              same 32 MiB zxboot `kernel1` pure-FIT slot @ 0x02200000 and the
- *              same 211 MiB concatenated shared UBI (0x0d300000) are reused.
+ *  - Flash:    256 MiB parallel Denali NAND or SPI-NAND (boot-mode gated); the
+ *              OEM partition map is byte-identical to the STAR SG350H reference
+ *              design, so the same 32 MiB zxboot `kernel1` pure-FIT slot
+ *              @ 0x02200000 and the same 211 MiB concatenated shared UBI
+ *              (0x0d300000) are reused on both flash variants.
  *  - Ethernet: 1x 2.5GbE Realtek RTL8226 / RTL8221B (clause 45, MDIO1
  *              address 5) on XMAC0/XPCS0 (UNI SerDes 2500BASE-X), plus 3x
  *              1GbE on the internal GE PHYs 0xb..0xd (MDIO0, SMAC1..3).
@@ -206,14 +207,40 @@
 	 * Boot-mode gated via zxic,boot-ctrl (0x10e10170 [1:0]):
 	 *  - 1 = Parallel Denali NAND (&nand)
 	 *  - 3 = SPI-NAND (&spifc)
-	 * Only the parallel-NAND variant exists on this board; the SPI-NAND
-	 * sibling is intentionally not described.
+	 * Both hardware variants are described: the parallel Denali NAND and,
+	 * further below, the SPI-NAND sibling (zte,boot-mode-match = <0x3>),
+	 * since HX5-9saLite units ship with either a parallel NAND or a 256 MiB
+	 * SPI-NAND. Only the matching pair of nodes probes on a given unit.
 	 */
 	ubi-concat {
 		compatible = "mtd-concat";
 		zte,boot-mode-mask = <0x3>;
 		zte,boot-mode-match = <0x1>;
 		devices = <&ubiconcat0 &ubiconcat1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x00000000 0x0d300000>;
+			};
+		};
+	};
+
+	/*
+	 * SPI-NAND hardware variant (strap 0x10e10170 [1:0] == 3). Same OEM
+	 * partition map and the same 211 MiB concatenated UBI, only the
+	 * underlying controller differs.
+	 */
+	ubi-concat-spi {
+		compatible = "mtd-concat";
+		zte,boot-mode-mask = <0x3>;
+		zte,boot-mode-match = <0x3>;
+		devices = <&spi_ubiconcat0 &spi_ubiconcat1>;
 
 		partitions {
 			compatible = "fixed-partitions";
@@ -368,6 +395,88 @@
 			};
 
 			/* JFFS2 BOSA calibration batch (UX3361.ini here). */
+			partition@ff00000 {
+				label = "GN25L95_datas";
+				reg = <0x0ff00000 0x00100000>;
+				read-only;
+			};
+		};
+	};
+};
+
+/*
+ * SPI-NAND hardware variant (boot-mode strap 0x10e10170 [1:0] == 3).
+ *
+ * Some HX5-9saLite units (OEM "F627") ship with a 256 MiB SPI-NAND (observed:
+ * Fudan Micro, 128 KiB blocks / 2 KiB pages) instead of the parallel Denali
+ * chip described above. On those units &nand stays disabled (its gate requires
+ * strap 1), so without this node the kernel comes up with zero MTD partitions
+ * and sysupgrade aborts with
+ *   "unsupported ZTE board layout (no kernel1, kernel+ubi, or zte-fwslot)".
+ *
+ * The partition map is identical to the parallel-NAND node, so kernel1, the
+ * read-only OEM areas and the concatenated 211 MiB UBI all land at the same
+ * offsets; only the controller and the concat source devices differ.
+ *
+ * pinctrl-names must stay "active" and not "default": spifc_pins share pads
+ * with the parallel NAND interface, and zx_sfc_probe() only claims them once
+ * the boot-mode strap has confirmed SPI-NAND.
+ */
+&spifc {
+	pinctrl-names = "active";
+	pinctrl-0 = <&spifc_pins>;
+	zte,boot-mode-mask = <0x3>;
+	zte,boot-mode-match = <0x3>;
+	spi-max-frequency = <50000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "boot";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+
+			/* Reclaimed OEM kernel0 (32 MiB), same as the parallel node. */
+			spi_ubiconcat0: partition@200000 {
+				label = "ubiconcat0";
+				reg = <0x00200000 0x02000000>;
+			};
+
+			partition@2200000 {
+				label = "kernel1";
+				reg = <0x02200000 0x02000000>;
+			};
+
+			partition@4200000 {
+				label = "others";
+				reg = <0x04200000 0x00600000>;
+				read-only;
+			};
+
+			partition@4800000 {
+				label = "parameter tags";
+				reg = <0x04800000 0x00400000>;
+				read-only;
+			};
+
+			spi_ubiconcat1: partition@4c00000 {
+				label = "ubiconcat1";
+				reg = <0x04c00000 0x0b300000>;
+			};
+
 			partition@ff00000 {
 				label = "GN25L95_datas";
 				reg = <0x0ff00000 0x00100000>;

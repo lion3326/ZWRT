@@ -2,7 +2,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
 
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/usb/zte,zx279133-xhci.yaml
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,89 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +%YAML 1.2
 +---
@@ -60,6 +60,10 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
 +    $ref: /schemas/types.yaml#/definitions/phandle
 +    description: Phandle to this controller's USB PHY syscon (0x15004000 or 0x1500c000)
 +
++  zte,usb-cci:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: Optional phandle to the ZX279133 CCI-400 S2 snoop control syscon (0x01903000)
++
 +  zte,usb-port:
 +    $ref: /schemas/types.yaml#/definitions/uint32
 +    enum: [0, 1]
@@ -103,7 +107,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  #include <linux/pci.h>
  #include <linux/of.h>
  #include <linux/of_device.h>
-@@ -124,8 +128,293 @@
+@@ -124,8 +128,376 @@
  	.quirks = XHCI_RESET_ON_RESUME | XHCI_SUSPEND_RESUME_CLKS,
  };
  
@@ -127,7 +131,10 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
 +#define ZX_USB_MODE_ZX133_MASK		0x1fU
 +#define ZX_USB_MODE_ZX133_VAL		0x07U
 +#define ZX_USB_MODE_ZX132_VAL		0x03U
-+#define ZX_USB_AXI_EL1_DEFAULT		0x00020002U
++#define ZX_USB_AXI_COHERENT_VAL		0x20022002U
++
++#define ZX_USB_CCI_S2_SNOOP_EN		BIT(0)
++#define ZX_USB_CCI_S2_ENABLE		0x40000001U
 +
 +#define ZX_USB_XHCI_WRAPPER_OFF		0x20b0
 +#define ZX_USB_XHCI_WRAPPER_BIT		BIT(26)
@@ -141,7 +148,6 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
 +static unsigned long zx279133_usb_active_mask;
 +static unsigned long zx279133_usb_port_ready;
 +static bool zx279133_usb_did_top_reset;
-+static u32 zx279133_usb_saved_axi[2];
 +
 +static const struct {
 +	u32 off;
@@ -184,6 +190,91 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
 +			   BIT(5) | BIT(6), BIT(5) | BIT(6));
 +}
 +
++static void xhci_zx279133_set_wrapper_bit(struct usb_hcd *hcd)
++{
++	u32 val;
++
++	if (hcd->rsrc_len >= ZX_USB_XHCI_WRAPPER_OFF + 4) {
++		val = readl(hcd->regs + ZX_USB_XHCI_WRAPPER_OFF);
++		if (!(val & ZX_USB_XHCI_WRAPPER_BIT)) {
++			writel(val | ZX_USB_XHCI_WRAPPER_BIT,
++			       hcd->regs + ZX_USB_XHCI_WRAPPER_OFF);
++			/* Flush posted MMIO write before xHCI DMA/ring ops */
++			readl(hcd->regs + ZX_USB_XHCI_WRAPPER_OFF);
++		}
++	}
++}
++
++static void xhci_zx279133_plat_start(struct usb_hcd *hcd)
++{
++	if (!usb_hcd_is_primary_hcd(hcd))
++		return;
++
++	/* Re-assert wrapper bit in case xhci_reset() (USBCMD.HCRST) cleared it */
++	xhci_zx279133_set_wrapper_bit(hcd);
++}
++
++static int xhci_zx279133_post_resume_quirk(struct usb_hcd *hcd)
++{
++	/* Re-assert wrapper bit in case xhci_resume() triggered a reset */
++	xhci_zx279133_set_wrapper_bit(hcd);
++	return 0;
++}
++
++static void xhci_zx279133_ensure_coherency(struct device *dev,
++					   struct usb_hcd *hcd,
++					   struct regmap *usb_top,
++					   struct regmap *usb_phy,
++					   struct regmap *usb_cci,
++					   u32 port, u32 axi_off,
++					   bool is_zx279132)
++{
++	u32 axi_cur = 0, cci_cur = 0;
++
++	/* Ensure xHCI wrapper (+0x20b0 BIT(26)) is active before xhci_gen_setup */
++	xhci_zx279133_set_wrapper_bit(hcd);
++
++	/* Ensure ZX279133 PHY trim (+0x14 BIT(6)) is active */
++	if (!is_zx279132 && usb_phy)
++		regmap_update_bits(usb_phy, ZX_USB_PHY_TRIM_OFF,
++				   ZX_USB_PHY_TRIM_ZX133_BIT,
++				   ZX_USB_PHY_TRIM_ZX133_BIT);
++
++	/*
++	 * Ensure USB AXI DMA coherency matches OEM pre-bootm zxboot
++	 * (0x20022002). On ZX279133s (EL1 Secure Boot), early U-Boot usb_init
++	 * writes 0x00020002 and relies on zxboot to upgrade it to 0x20022002
++	 * before Linux; booting via direct 'bootm' bypasses zxboot and leaves
++	 * dma-coherent xHCI rings degraded under high-rate USB3 I/O.
++	 */
++	regmap_read(usb_top, axi_off, &axi_cur);
++	if (axi_cur != ZX_USB_AXI_COHERENT_VAL) {
++		u32 axi_verify = 0;
++
++		regmap_write(usb_top, axi_off, ZX_USB_AXI_COHERENT_VAL);
++		regmap_read(usb_top, axi_off, &axi_verify);
++		dev_info(dev, "USB%u normalized AXI coherency (0x%x -> 0x%x)\n",
++			 port, axi_cur, axi_verify);
++	}
++
++	/*
++	 * Ensure ZX279133 CCI-400 S2 snoop control (0x01903000) is enabled
++	 * (OEM U-Boot writes 0x40000001 on both 133 and 133s). Strictly
++	 * skipped on ZX279132 which has a different CCI slave map.
++	 */
++	if (!is_zx279132 && usb_cci) {
++		regmap_read(usb_cci, 0, &cci_cur);
++		if (!(cci_cur & ZX_USB_CCI_S2_SNOOP_EN)) {
++			u32 cci_verify = 0;
++
++			regmap_write(usb_cci, 0, ZX_USB_CCI_S2_ENABLE);
++			regmap_read(usb_cci, 0, &cci_verify);
++			dev_info(dev, "USB%u enabled CCI S2 snoop (0x%x -> 0x%x)\n",
++				 port, cci_cur, cci_verify);
++		}
++	}
++}
++
 +static int xhci_zx279133_pre_hcd_init_common(struct platform_device *pdev,
 +					     struct usb_hcd *hcd,
 +					     bool is_zx279132)
@@ -192,10 +283,10 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
 +	struct device_node *np = dev->of_node;
 +	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
 +	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
-+	struct regmap *usb_top, *usb_phy = NULL;
++	struct regmap *usb_top, *usb_phy = NULL, *usb_cci = NULL;
 +	u32 port, clk_rst_off, phy_ctrl_off, axi_off;
 +	u32 clk_rst = 0, phy_ctrl = 0, aux = 0, mode = 0, axi0 = 0, axi1 = 0;
-+	u32 mode_req, v0, v1, val, axi_cur, axi_val;
++	u32 mode_req, v0, v1, val;
 +	bool is_warm;
 +	int ret;
 +
@@ -213,6 +304,12 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
 +	usb_phy = syscon_regmap_lookup_by_phandle(np, "zte,usb-phy");
 +	if (IS_ERR(usb_phy))
 +		usb_phy = NULL;
++
++	if (!is_zx279132) {
++		usb_cci = syscon_regmap_lookup_by_phandle(np, "zte,usb-cci");
++		if (IS_ERR(usb_cci))
++			usb_cci = NULL;
++	}
 +
 +	if (of_property_read_u32(np, "zte,usb-port", &port))
 +		port = (hcd->rsrc_start == 0x15010000) ? 1 : 0;
@@ -242,6 +339,9 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
 +		dev_dbg(dev,
 +			"USB%u already warm from bootloader (rst=0x%x phy=0x%x aux=0x%x mode=0x%x axi=0x%x/0x%x)\n",
 +			port, clk_rst, phy_ctrl, aux, mode, axi0, axi1);
++		xhci_zx279133_ensure_coherency(dev, hcd, usb_top, usb_phy,
++					       usb_cci, port, axi_off,
++					       is_zx279132);
 +		zx279133_usb_port_ready |= BIT(port);
 +		zx279133_usb_active_mask |= BIT(port);
 +		priv->zx_port = port;
@@ -260,9 +360,6 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
 +	 * usb_close() (including port0 aux 0x15000010) return to POR state.
 +	 */
 +	if (!zx279133_usb_active_mask && !zx279133_usb_did_top_reset) {
-+		zx279133_usb_saved_axi[0] = axi0 ? axi0 : ZX_USB_AXI_EL1_DEFAULT;
-+		zx279133_usb_saved_axi[1] = axi1 ? axi1 : ZX_USB_AXI_EL1_DEFAULT;
-+
 +		if (xhci->reset) {
 +			ret = reset_control_assert(xhci->reset);
 +			if (ret)
@@ -315,24 +412,8 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
 +	regmap_write(usb_top, clk_rst_off, ZX_USB_CLK_RST_ENABLE);
 +	usleep_range(100, 200);
 +
-+	/* Configure xHCI wrapper (+0x20b0 BIT(26)) */
-+	if (hcd->rsrc_len >= ZX_USB_XHCI_WRAPPER_OFF + 4) {
-+		val = readl(hcd->regs + ZX_USB_XHCI_WRAPPER_OFF);
-+		writel(val | ZX_USB_XHCI_WRAPPER_BIT,
-+		       hcd->regs + ZX_USB_XHCI_WRAPPER_OFF);
-+	}
-+
-+	/* ZX279133 PHY trim (+0x14 BIT(6)) */
-+	if (!is_zx279132 && usb_phy)
-+		regmap_update_bits(usb_phy, ZX_USB_PHY_TRIM_OFF,
-+				   ZX_USB_PHY_TRIM_ZX133_BIT,
-+				   ZX_USB_PHY_TRIM_ZX133_BIT);
-+
-+	/* Restore or set USB AXI DMA coherency attributes (EL1 NS fallback) */
-+	axi_cur = port ? axi1 : axi0;
-+	axi_val = zx279133_usb_did_top_reset ? zx279133_usb_saved_axi[port] :
-+		  (axi_cur ? axi_cur : ZX_USB_AXI_EL1_DEFAULT);
-+	regmap_write(usb_top, axi_off, axi_val);
++	xhci_zx279133_ensure_coherency(dev, hcd, usb_top, usb_phy, usb_cci,
++				       port, axi_off, is_zx279132);
 +
 +	zx279133_usb_port_ready |= BIT(port);
 +	zx279133_usb_active_mask |= BIT(port);
@@ -376,14 +457,20 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
 +
 +static const struct xhci_plat_priv xhci_plat_zx279133 = {
 +	.extra_clk_name = "cci",
++	.quirks = XHCI_TRB_OVERFETCH | XHCI_NO_SOFT_RETRY,
++	.plat_start = xhci_zx279133_plat_start,
 +	.pre_hcd_init = xhci_zx279133_pre_hcd_init,
 +	.post_hcd_remove = xhci_zx279133_post_hcd_remove,
++	.post_resume_quirk = xhci_zx279133_post_resume_quirk,
 +};
 +
 +static const struct xhci_plat_priv xhci_plat_zx279132 = {
 +	.extra_clk_name = "cci",
++	.quirks = XHCI_TRB_OVERFETCH | XHCI_NO_SOFT_RETRY,
++	.plat_start = xhci_zx279133_plat_start,
 +	.pre_hcd_init = xhci_zx279132_pre_hcd_init,
 +	.post_hcd_remove = xhci_zx279133_post_hcd_remove,
++	.post_resume_quirk = xhci_zx279133_post_resume_quirk,
 +};
 +
  static const struct of_device_id usb_xhci_of_match[] = {
@@ -397,7 +484,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  		.compatible = "generic-xhci",
  	}, {
  		.compatible = "xhci-platform",
-@@ -153,6 +442,20 @@
+@@ -153,6 +525,20 @@
  MODULE_DEVICE_TABLE(of, usb_xhci_of_match);
  #endif
  
@@ -418,7 +505,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const struct xhci_plat_priv *priv_match)
  {
  	const struct hc_driver	*driver;
-@@ -162,7 +465,7 @@
+@@ -162,7 +548,7 @@
  	struct usb_hcd		*hcd, *usb3_hcd;
  	int			ret;
  	int			irq;
@@ -427,7 +514,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  	const struct of_device_id *of_match;
  
  	if (usb_disabled())
-@@ -203,6 +506,9 @@
+@@ -203,6 +589,9 @@
  	hcd->rsrc_len = resource_size(res);
  
  	xhci = hcd_to_xhci(hcd);
@@ -437,7 +524,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  
  	xhci->allow_single_roothub = 1;
  
-@@ -222,6 +528,17 @@
+@@ -222,6 +611,17 @@
  		goto put_hcd;
  	}
  
@@ -455,7 +542,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  	xhci->reset = devm_reset_control_array_get_optional_shared(&pdev->dev);
  	if (IS_ERR(xhci->reset)) {
  		ret = PTR_ERR(xhci->reset);
-@@ -232,18 +549,22 @@
+@@ -232,18 +632,22 @@
  	if (ret)
  		goto put_hcd;
  
@@ -483,7 +570,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  	}
  
  	device_set_wakeup_capable(&pdev->dev, true);
-@@ -374,10 +695,15 @@
+@@ -374,10 +778,15 @@
  	usb_phy_shutdown(hcd->usb_phy);
  
  disable_clk:
@@ -499,7 +586,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  
  err_reset:
  	reset_control_assert(xhci->reset);
-@@ -436,6 +762,7 @@
+@@ -436,6 +845,7 @@
  {
  	struct usb_hcd	*hcd = platform_get_drvdata(dev);
  	struct xhci_hcd	*xhci = hcd_to_xhci(hcd);
@@ -507,7 +594,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  	struct clk *clk = xhci->clk;
  	struct clk *reg_clk = xhci->reg_clk;
  	struct usb_hcd *shared_hcd = xhci->shared_hcd;
-@@ -457,7 +784,10 @@
+@@ -457,7 +867,10 @@
  
  	clk_disable_unprepare(clk);
  	clk_disable_unprepare(reg_clk);
@@ -518,7 +605,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  	usb_put_hcd(hcd);
  
  	pm_runtime_disable(&dev->dev);
-@@ -489,6 +819,7 @@
+@@ -489,6 +902,7 @@
  	if (!device_may_wakeup(dev) && (xhci->quirks & XHCI_SUSPEND_RESUME_CLKS)) {
  		clk_disable_unprepare(xhci->clk);
  		clk_disable_unprepare(xhci->reg_clk);
@@ -526,7 +613,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  	}
  
  	return 0;
-@@ -521,13 +852,20 @@
+@@ -521,13 +935,20 @@
  	int ret;
  
  	if (!device_may_wakeup(dev) && (xhci->quirks & XHCI_SUSPEND_RESUME_CLKS)) {
@@ -548,7 +635,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  			return ret;
  		}
  	}
-@@ -554,6 +892,7 @@
+@@ -554,6 +975,7 @@
  	if (!device_may_wakeup(dev) && (xhci->quirks & XHCI_SUSPEND_RESUME_CLKS)) {
  		clk_disable_unprepare(xhci->clk);
  		clk_disable_unprepare(xhci->reg_clk);

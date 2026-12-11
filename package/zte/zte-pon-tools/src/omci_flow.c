@@ -276,9 +276,9 @@ static size_t parse_me171_rules(const struct zte_pond_ctx *ctx,
 			 */
 			bool is_transparent =
 				(rm_tags == 0U && trt_in_prio == 15U && trt_out_prio == 15U) ||
-				(rm_tags == 1U && trt_in_prio != 15U &&
+				(rm_tags == 1U && trt_in_prio != 15U && trt_out_prio == 15U &&
 				 (trt_in_vid == 4096U || trt_in_vid == 4097U)) ||
-				(rm_tags == 1U && trt_out_prio != 15U &&
+				(rm_tags == 1U && trt_out_prio != 15U && trt_in_prio == 15U &&
 				 (trt_out_vid == 4096U || trt_out_vid == 4097U));
 
 			if (is_transparent) {

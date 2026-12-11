@@ -12,7 +12,7 @@ var callInfo = rpc.declare({
 var callSwitch = rpc.declare({
 	object: 'luci.zte-fwslot',
 	method: 'switch',
-	params: [ 'reboot' ],
+	params: [ 'reboot', 'slot', 'serial' ],
 	expect: { '': {} }
 });
 
@@ -54,7 +54,7 @@ return view.extend({
 			E('p', { 'class': 'spinning' }, _('Checking the firmware…'))
 		]);
 
-		return callSwitch(true).then(function(res) {
+		return callSwitch(true, other.slot, other.serial).then(function(res) {
 			if (res.result !== 0) {
 				ui.hideModal();
 				ui.addNotification(null, E('p', _('The router did not switch: %s').format(res.message || _('unknown error'))), 'danger');

@@ -13,7 +13,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
 ---
 --- a/include/linux/skbuff.h
 +++ b/include/linux/skbuff.h
-@@ -1032,6 +1032,8 @@
+@@ -1033,6 +1033,8 @@
  #endif
  	__u8			unreadable:1;
  	__u8			tc_depth:2;
@@ -139,7 +139,7 @@ Signed-off-by: OpenWrt ZTE ZX279133 Maintainers <maintainers@immortalwrt.org>
  static int __netif_receive_skb_core(struct sk_buff **pskb, bool pfmemalloc,
  				    struct packet_type **ppt_prev)
  {
-@@ -6128,6 +6205,17 @@
+@@ -6132,6 +6209,17 @@
  		skb_reset_transport_header(skb);
  #endif
  	skb_reset_mac_len(skb);

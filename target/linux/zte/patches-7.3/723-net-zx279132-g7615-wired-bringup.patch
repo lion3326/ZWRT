@@ -143,7 +143,7 @@ zero behavioral impact on ZX279133; Wi-Fi/PCIe/WOE/PON/offload untouched):
  		writel(gate & ~BIT(4), eth->base + 0x00b8);
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -1871,8 +1871,8 @@
+@@ -1913,8 +1913,8 @@
  	ndev->netdev_ops = &zx279133_netdev_ops;
  	ndev->ethtool_ops = &zx279133_ethtool_ops;
  	ndev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
@@ -156,7 +156,7 @@ zero behavioral impact on ZX279133; Wi-Fi/PCIe/WOE/PON/offload untouched):
  		ndev->vlan_features |= NETIF_F_HW_CSUM;
 --- a/drivers/net/ethernet/zte/zx279133-netdev.c
 +++ b/drivers/net/ethernet/zte/zx279133-netdev.c
-@@ -469,8 +469,8 @@
+@@ -490,8 +490,8 @@
  			(ndev == eth->ndev ||
  			 ndev == rcu_access_pointer(eth->miniolt_ndev));
  
@@ -309,10 +309,11 @@ zero behavioral impact on ZX279133; Wi-Fi/PCIe/WOE/PON/offload untouched):
  static int rtl822x_serdes_write(struct phy_device *phydev, u16 reg, u16 val)
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -1977,6 +1977,33 @@
+@@ -2070,6 +2070,33 @@
+ 						    ZX279133_VLAN_ERAM_BASE_BLOCK);
  	u16 vid;
  	int ret;
- 
++
 +	/*
 +	 * On ZX279132, ERAM SDT0 (blocks 4096..8191) is not zeroed by hardware
 +	 * or U-Boot; clear stale VID 1..4095 rows so br-lan PVID/VLAN admission
@@ -339,7 +340,6 @@ zero behavioral impact on ZX279133; Wi-Fi/PCIe/WOE/PON/offload untouched):
 +		if (ret)
 +			return ret;
 +	}
-+
+ 
  	/* SDT0 is a 4096-entry, 128-bit VLAN action table. Apply the board-proven
  	 * port policy to VID 0 and, on DSA-switched boards, to VIDs 59..62.
- 	 */

@@ -416,7 +416,7 @@ return view.extend({
 			: _('Driver Unavailable');
 		var modeText = api.modeLabel(drv.mode || uci.get('pon', 'main', 'mode') || 'xgpon');
 		var srvReady = api.flagOn(drv.service_ready) || (pond && pond.backend_state === 'ready');
-		var rxLos = api.flagOn(drv.rx_los);
+		var rxLos = !drv.present || api.flagOn(drv.rx_los);
 		var txOn = api.flagOn(drv.tx_enabled);
 
 		var oltParts = pond

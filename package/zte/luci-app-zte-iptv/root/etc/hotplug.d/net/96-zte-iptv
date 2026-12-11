@@ -11,24 +11,41 @@ DEV="${DEVICENAME:-${INTERFACE:-}}"
 
 MCAST_VLAN="$(uci -q get zte_iptv.main.mcast_vlan 2>/dev/null || true)"
 VLAN_ID="$(uci -q get zte_iptv.main.vlan_id 2>/dev/null || true)"
-[ -n "$MCAST_VLAN" ] && [ "$MCAST_VLAN" != "$VLAN_ID" ] || exit 0
+BRIDGE_SNOOP="$(uci -q get zte_iptv.main.bridge_igmp_snooping 2>/dev/null || echo 0)"
+[ "$BRIDGE_SNOOP" = "1" ] || BRIDGE_SNOOP=0
 
+WAN_DEV="$(uci -q get network.zte_iptv_wan_dev.name 2>/dev/null || true)"
 MCAST_DEV="$(uci -q get network.zte_iptv_mcast_dev.name 2>/dev/null || true)"
-[ -n "$MCAST_DEV" ] && [ "$DEV" = "$MCAST_DEV" ] || exit 0
+
+IS_MCAST=0
+IS_WAN=0
+if [ -n "$MCAST_VLAN" ] && [ "$MCAST_VLAN" != "$VLAN_ID" ] && [ -n "$MCAST_DEV" ] && [ "$DEV" = "$MCAST_DEV" ]; then
+	IS_MCAST=1
+fi
+if [ "$BRIDGE_SNOOP" = "1" ] && [ -n "$WAN_DEV" ] && [ "$DEV" = "$WAN_DEV" ]; then
+	IS_WAN=1
+fi
+[ "$IS_MCAST" -eq 1 ] || [ "$IS_WAN" -eq 1 ] || exit 0
 
 (
 	i=0
-	while [ "$i" -lt 10 ] && [ ! -d "/sys/class/net/br-iptv/brif/$MCAST_DEV" ]; do
+	while [ "$i" -lt 10 ] && [ ! -d "/sys/class/net/br-iptv/brif/$DEV" ]; do
 		i=$((i + 1))
 		sleep 1
 	done
-	if [ -d "/sys/class/net/br-iptv/brif/$MCAST_DEV" ]; then
-		[ -w "/sys/class/net/br-iptv/brif/$MCAST_DEV/unicast_flood" ] && \
-			echo 0 > "/sys/class/net/br-iptv/brif/$MCAST_DEV/unicast_flood" 2>/dev/null || true
-		[ -w "/sys/class/net/br-iptv/brif/$MCAST_DEV/learning" ] && \
-			echo 0 > "/sys/class/net/br-iptv/brif/$MCAST_DEV/learning" 2>/dev/null || true
-		command -v bridge >/dev/null 2>&1 && \
-			bridge link set dev "$MCAST_DEV" learning off flood off 2>/dev/null || true
+	if [ -d "/sys/class/net/br-iptv/brif/$DEV" ]; then
+		if [ "$IS_MCAST" -eq 1 ]; then
+			[ -w "/sys/class/net/br-iptv/brif/$DEV/unicast_flood" ] && \
+				echo 0 > "/sys/class/net/br-iptv/brif/$DEV/unicast_flood" 2>/dev/null || true
+			[ -w "/sys/class/net/br-iptv/brif/$DEV/learning" ] && \
+				echo 0 > "/sys/class/net/br-iptv/brif/$DEV/learning" 2>/dev/null || true
+			command -v bridge >/dev/null 2>&1 && \
+				bridge link set dev "$DEV" learning off flood off 2>/dev/null || true
+		fi
+		if [ "$BRIDGE_SNOOP" = "1" ]; then
+			[ -w "/sys/class/net/br-iptv/brif/$DEV/multicast_router" ] && \
+				echo 2 > "/sys/class/net/br-iptv/brif/$DEV/multicast_router" 2>/dev/null || true
+		fi
 	fi
 ) >/dev/null 2>&1 &
 

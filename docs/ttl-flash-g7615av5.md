@@ -1,8 +1,8 @@
-# ZTE ZXHN G7615AV5（FTTR 主网关）TTL 刷机教程【测试 / 未实机验证】
+# ZTE ZXHN G7615AV5（FTTR 主网关）TTL 刷机教程
 
-- **适用机型**：ZTE ZXHN G7615AV5（`vid=104`，FTTR 主网关）— **测试 / 未实机验证**
+- **适用机型**：ZTE ZXHN G7615AV5（`vid=104`，FTTR 主网关，**已实测**）
 - **Target Profile**：`zte_g7615av5`
-- **硬件规格**：`ZX279133`（`133s` 安全启动，双核 A53）、512 MiB DDR（含 32 MiB WOE 预留）、256 MiB SPI-NAND、上行 Combo PON（`GN28L95` @ I2C0，支持 XG-PON / GPON / 10G-EPON）+ `ZX279201A` 伴随桥 10GBASE-R `UNI57` 硬件卸载 1× 2.5G (`RTL8226B`) + 3× 1G + 双 USB + 16-bit 前面板移位 LED + 默认内置 `MT7916` Wi-Fi 6（`mtwifi` + 0-CPU WOE + `wlan` JFFS2 校准自动提取；下行 FTTR mini-OLT 暂未适配）
+- **硬件规格**：`ZX279133`（`133s` 安全启动，双核 A53）、512 MiB DDR（含 32 MiB WOE 预留）、256 MiB SPI-NAND、上行 Combo PON（`GN28L95` @ I2C0，支持 XG-PON / GPON / 10G-EPON）+ `ZX279201A` 伴随桥 10GBASE-R `UNI57` 硬件卸载 1× 2.5G (`RTL8226B`) + 3× 1G + 双 USB + 16-bit 前面板移位 LED + 默认内置原生 `MT7916` Wi-Fi 6（`mac80211/mt76` + 0-CPU WOE / `D-21` + 只读 `zte-wlan-caldata` 校准自动提取；下行 FTTR mini-OLT 暂未适配）
 - **引导特点**：**开启 SecBoot 的 `nand-ubi` 方案**（`16 MiB kernel @ 0x01700000` + `217 MiB ubi @ 0x02700000`，裸 FIT `config-1`），**首次刷机须先通过内存版完成备份与正式包升级，最后在重启进入 U-Boot 时修改并保存 `mtdparts` 与 `bootcmd`**
 
 ---
@@ -80,7 +80,7 @@ reset
 执行 `reset` 后由新 `bootcmd` 引导正式系统；后续日常升级直接在 LuCI 上传 `squashfs-sysupgrade.bin` 即可。
 
 > [!NOTE]
-> 本机型尚处于【测试 / 未实机验证】阶段：若实机 U-Boot 存在类似 G7615 的 `bootcmd` 自愈重置逻辑，需在重启后通过 `printenv` 复核 `bootcmd` 是否被改回原厂，必要时配合解锁 U-Boot 或自定义宏变量引导。
+> 若个别运营商定制批次的 U-Boot 存在类似 G7615 的 `bootcmd` 自愈重置逻辑，需在重启后通过 `printenv` 复核 `bootcmd` 是否被改回原厂，必要时配合解锁 U-Boot 或自定义宏变量引导。
 
 ---
 

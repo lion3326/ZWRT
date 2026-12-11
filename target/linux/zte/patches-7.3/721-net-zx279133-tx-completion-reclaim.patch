@@ -1,6 +1,6 @@
 --- a/drivers/net/ethernet/zte/zx279133-netdev.c
 +++ b/drivers/net/ethernet/zte/zx279133-netdev.c
-@@ -439,7 +439,17 @@
+@@ -460,7 +460,17 @@
  	bool sw_csum = false;
  
  	spin_lock_bh(&eth->tx_lock);

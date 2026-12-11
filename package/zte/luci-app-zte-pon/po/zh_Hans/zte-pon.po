@@ -468,6 +468,18 @@ msgstr "PON 工作制式"
 msgid "Select the optical line protocol matching your ISP OLT."
 msgstr "选择与运营商 OLT 匹配的 PON 协议制式。"
 
+msgid "Select the optical line protocol matching your ISP OLT. Single-module 10G BOSA hardware (1577 nm / 1270 nm) supports XG-PON and 10G-EPON Asymmetric only."
+msgstr "选择与运营商 OLT 匹配的 PON 协议制式。本机为单模块 10G 非对称光器件（1577 nm / 1270 nm），硬件仅支持 XG-PON 与 10G-EPON 非对称。"
+
+msgid "Select the optical line protocol matching your ISP OLT. Dual-module Combo optics detected (10G + 2.5G GPON)."
+msgstr "选择与运营商 OLT 匹配的 PON 协议制式。已检测到双模块 Combo 光路（支持 10G PON 与 2.5G GPON）。"
+
+msgid "Unsupported PON Mode in Current Config"
+msgstr "当前配置中的 PON 制式不受本机光模块支持"
+
+msgid "Saved mode \"%s\" is not supported by this device's optical transceiver and has been switched to \"%s\". Click \"Save & Apply\" to update the configuration."
+msgstr "已保存的制式「%s」超出本机光模块硬件能力，已自动切换为「%s」，请点击「保存并应用」写入配置。"
+
 msgid "XG-PON (10G Downstream / 2.5G Upstream)"
 msgstr "XG-PON（下行 10G / 上行 2.5G）"
 

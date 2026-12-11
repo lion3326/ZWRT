@@ -37,10 +37,54 @@ if [ -z "$cur_mode" ]; then
 	prism_dirty=1
 fi
 
+if [ -z "$(uci -q get prism.config.core_type 2>/dev/null || true)" ]; then
+	uci -q set prism.config.core_type='mihomo'
+	prism_dirty=1
+fi
+
+if [ -z "$(uci -q get prism.config.core_path 2>/dev/null || true)" ]; then
+	uci -q set prism.config.core_path='/etc/prism/core/mihomo'
+	prism_dirty=1
+fi
+
+if [ -z "$(uci -q get prism.config.singbox_core_path 2>/dev/null || true)" ]; then
+	uci -q set prism.config.singbox_core_path='/etc/prism/core/sing-box'
+	prism_dirty=1
+fi
+
+cur_sb_repo="$(uci -q get prism.config.singbox_github_repo 2>/dev/null || true)"
+if [ -z "$cur_sb_repo" ] || [ "$cur_sb_repo" = "SagerNet/sing-box" ]; then
+	uci -q set prism.config.singbox_github_repo='v62p7w24s9-pixel/sing-box-zte'
+	prism_dirty=1
+fi
+
+if [ -z "$(uci -q get prism.config.active_profile 2>/dev/null || true)" ]; then
+	uci -q set prism.config.active_profile='/etc/prism/profiles/default.yaml'
+	prism_dirty=1
+fi
+
+if [ -z "$(uci -q get prism.config.active_profile_singbox 2>/dev/null || true)" ]; then
+	uci -q set prism.config.active_profile_singbox='/etc/prism/profiles/default.json'
+	prism_dirty=1
+fi
+
+if [ -z "$(uci -q get prism.config.singbox_sub_ua 2>/dev/null || true)" ]; then
+	uci -q set prism.config.singbox_sub_ua='sing-box'
+	prism_dirty=1
+fi
+
 if [ -z "$(uci -q get prism.config.dport_mode 2>/dev/null || true)" ]; then
 	uci -q set prism.config.dport_mode='all'
 	prism_dirty=1
 fi
+
+cur_chn6_url="$(uci -q get prism.config.chnroute6_url 2>/dev/null || true)"
+case "$cur_chn6_url" in
+	*herrbischoff/country-ip-blocks*/ipv6/cn.cidr)
+		uci -q set prism.config.chnroute6_url=''
+		prism_dirty=1
+		;;
+esac
 
 # Migrate legacy bypass_lan_ips / bypass_ips / bypass_macs into unified ACL rules
 old_lan_ips="$(uci -q get prism.config.bypass_lan_ips 2>/dev/null || true)"

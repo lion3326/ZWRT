@@ -1,11 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Bind dynamically created mac80211 WLAN bridge ports (phy*-ap*, wlan*) into
-# firewall4 hardware flowtable `ft` and pin PCIe Wi-Fi / WOE IRQs to CPU1+
-# when zte-mtwifi-support's 99-zte-mtwifi-fw4 is not installed.
+# firewall4 flowtable `ft` when enabled and pin PCIe Wi-Fi (MSI + HIF2 INTx)
+# and WOE IRQs to CPU1+ off CPU0.
 
 [ "$ACTION" = "add" ] || exit 0
-[ -f /etc/hotplug.d/net/99-zte-mtwifi-fw4 ] && exit 0
 
 case "$INTERFACE" in
 phy[0-9]*-ap[0-9]*|phy[0-9]*-sta[0-9]*|wlan[0-9]*)
@@ -25,7 +24,7 @@ zte_wifi_set_irq_mask() {
 }
 
 zte_wifi_tune_irqs() {
-	local ncpu dev vendor msi line irq mask
+	local ncpu dev vendor msi has_msi legacy_irq line irq mask
 	[ -r /proc/interrupts ] || return 0
 	ncpu=$(grep -c '^processor[[:space:]]*:' /proc/cpuinfo 2>/dev/null || echo 1)
 	[ "$ncpu" -ge 2 ] 2>/dev/null || return 0
@@ -37,11 +36,18 @@ zte_wifi_tune_irqs() {
 		0x17cb|0x14c3) ;;
 		*) continue ;;
 		esac
+		has_msi=0
 		if [ -d "$dev/msi_irqs" ]; then
 			for msi in "$dev"/msi_irqs/*; do
 				[ -e "$msi" ] || continue
+				has_msi=1
 				zte_wifi_set_irq_mask "${msi##*/}" 2
 			done
+		fi
+		if [ "$has_msi" = "0" ] && [ -r "$dev/irq" ]; then
+			read -r legacy_irq < "$dev/irq" 2>/dev/null || legacy_irq=""
+			[ -n "$legacy_irq" ] && [ "$legacy_irq" != "0" ] && \
+				zte_wifi_set_irq_mask "$legacy_irq" 2
 		fi
 	done
 
@@ -56,7 +62,11 @@ zte_wifi_tune_irqs() {
 			[ "$ncpu" -ge 4 ] && mask=8 || mask=2
 			zte_wifi_set_irq_mask "$irq" "$mask"
 			;;
-		*zx-woe0*|*zx-woe-tx*|*zx-woe-rx*|*ath12k*)
+		*zx-woe-tx*)
+			[ "$ncpu" -ge 4 ] && mask=4 || mask=1
+			zte_wifi_set_irq_mask "$irq" "$mask"
+			;;
+		*zx-woe0*|*zx-woe-rx*|*ath12k*|*mt7915e*)
 			zte_wifi_set_irq_mask "$irq" 2
 			;;
 		esac
