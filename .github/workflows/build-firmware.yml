@@ -6,6 +6,7 @@ on:
       - master
     paths:
       - '.github/workflows/build-firmware.yml'
+      - 'feeds.conf.default'
   workflow_dispatch:
 
 permissions:
@@ -54,6 +55,10 @@ jobs:
         run: |
           ./scripts/feeds update -a || ./scripts/feeds update -a
           ./scripts/feeds install -a
+          echo '=== Feeds revisions ==='
+          for d in feeds/packages feeds/luci feeds/routing feeds/telephony; do
+            if [ -d "$d/.git" ]; then echo "$d: $(git -C "$d" rev-parse --short HEAD)"; fi
+          done
 
       - name: Configure ${{ matrix.device }}
         env:
@@ -68,6 +73,8 @@ jobs:
           CONFIG_PACKAGE_kmod-npu-tun=y
           CONFIG_PACKAGE_zte-core=y
           CONFIG_PACKAGE_luci-app-prism=y
+          CONFIG_PACKAGE_luci-app-passwall=n
+          CONFIG_PACKAGE_luci-app-passwall2=n
           EOF
           make defconfig
           echo '=== Selected devices ==='
@@ -76,12 +83,15 @@ jobs:
           grep -E '^CONFIG_TARGET_ROOTFS_INITRAMFS' .config || true
           echo '=== NPU & Prism options ==='
           grep -E '^CONFIG_PACKAGE_(kmod-zte-npu|kmod-zte-fnoffload|kmod-npu-tun|zte-core|luci-app-prism)=' .config
+          echo '=== passwall options (must be n) ==='
+          grep -E '^CONFIG_PACKAGE_luci-app-passwall2?=' .config || true
           COUNT=$(grep -c '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y$' .config)
           test "$COUNT" -eq 1 || { echo "ERROR: expected exactly 1 device profile, got $COUNT"; exit 1; }
           grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y$" .config || { echo "ERROR: device ${DEVICE} not selected"; exit 1; }
           grep -q '^CONFIG_PACKAGE_luci-app-prism=y$' .config || { echo 'ERROR: luci-app-prism not selected'; exit 1; }
           grep -q '^CONFIG_PACKAGE_kmod-zte-npu=y$' .config || { echo 'ERROR: kmod-zte-npu not selected'; exit 1; }
-          echo "OK: device=${DEVICE}, prism and NPU packages confirmed"
+          if grep -qE '^CONFIG_PACKAGE_luci-app-passwall2?=y$' .config; then echo 'ERROR: passwall must be disabled'; exit 1; fi
+          echo "OK: device=${DEVICE}, prism and NPU confirmed, passwall disabled"
 
       - name: Download source packages
         run: |
@@ -122,6 +132,11 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - name: Download firmware artifacts
         uses: actions/download-artifact@v4
         with:
@@ -134,13 +149,15 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
         run: |
           TAG=zwrt-firmware-auto
+          NOTES="Auto-built from commit $COMMIT_SHA. Includes luci-app-prism and pinned ZTE NPU packages; luci-app-passwall explicitly disabled. Devices: ZTE ZXHN F7005MV3 and STAR SG350H."
+          TITLE='ZWRT firmware: F7005MV3 + SG350H (Prism + NPU, no passwall)'
           echo '=== Collected artifacts ==='
           ls -lh artifacts/
           test "$(ls -1 artifacts | wc -l)" -ge 4 || { echo 'ERROR: expected 4 firmware images (2 devices x 2 files)'; exit 1; }
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --target "$COMMIT_SHA" \
-              --title 'ZWRT firmware: F7005MV3 + SG350H (Prism + NPU)' \
-              --notes "Auto-built from commit $COMMIT_SHA. Includes luci-app-prism and pinned ZTE NPU packages. Devices: ZTE ZXHN F7005MV3 and STAR SG350H."
+            gh release create "$TAG" --target "$COMMIT_SHA" --title "$TITLE" --notes "$NOTES"
+          else
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
           fi
           gh release upload "$TAG" artifacts/* --clobber
           echo '=== Release assets ==='
