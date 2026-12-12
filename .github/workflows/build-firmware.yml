@@ -17,9 +17,17 @@ concurrency:
 
 jobs:
   build:
-    name: Build ZX279133 firmware images
+    name: Build ${{ matrix.device }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - device: zte_f7005mv3
+            slug: f7005mv3
+          - device: star_sg350h
+            slug: sg350h
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -47,13 +55,14 @@ jobs:
           ./scripts/feeds update -a || ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Configure F7005MV3 and SG350H
+      - name: Configure ${{ matrix.device }}
+        env:
+          DEVICE: ${{ matrix.device }}
         run: |
-          cat > .config <<'EOF'
+          cat > .config <<EOF
           CONFIG_TARGET_zte=y
           CONFIG_TARGET_zte_zx279133=y
-          CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005mv3=y
-          CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
           CONFIG_PACKAGE_kmod-zte-npu=y
           CONFIG_PACKAGE_kmod-zte-fnoffload=y
           CONFIG_PACKAGE_kmod-npu-tun=y
@@ -67,8 +76,12 @@ jobs:
           grep -E '^CONFIG_TARGET_ROOTFS_INITRAMFS' .config || true
           echo '=== NPU & Prism options ==='
           grep -E '^CONFIG_PACKAGE_(kmod-zte-npu|kmod-zte-fnoffload|kmod-npu-tun|zte-core|luci-app-prism)=' .config
-          grep -q '^CONFIG_PACKAGE_luci-app-prism=y$' .config || { echo 'ERROR: luci-app-prism was not selected'; exit 1; }
-          grep -q '^CONFIG_PACKAGE_kmod-zte-npu=y$' .config || { echo 'ERROR: kmod-zte-npu was not selected'; exit 1; }
+          COUNT=$(grep -c '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y$' .config)
+          test "$COUNT" -eq 1 || { echo "ERROR: expected exactly 1 device profile, got $COUNT"; exit 1; }
+          grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y$" .config || { echo "ERROR: device ${DEVICE} not selected"; exit 1; }
+          grep -q '^CONFIG_PACKAGE_luci-app-prism=y$' .config || { echo 'ERROR: luci-app-prism not selected'; exit 1; }
+          grep -q '^CONFIG_PACKAGE_kmod-zte-npu=y$' .config || { echo 'ERROR: kmod-zte-npu not selected'; exit 1; }
+          echo "OK: device=${DEVICE}, prism and NPU packages confirmed"
 
       - name: Download source packages
         run: |
@@ -82,16 +95,38 @@ jobs:
           make -j$JOBS
 
       - name: Collect firmware images
+        env:
+          SLUG: ${{ matrix.slug }}
         run: |
           set -e
           mkdir -p firmware
           echo '=== Target output directory ==='
           ls -lh bin/targets/zte/zx279133/
           find bin/targets/zte/zx279133 -maxdepth 1 -type f \
-            \( -name '*.bin' -o -name '*.itb' \) -exec cp -v {} firmware/ \;
+            \( -name '*.bin' -o -name '*.itb' \) -name "*${SLUG}*" -exec cp -v {} firmware/ \;
           echo '=== Collected images ==='
           ls -lh firmware/
-          test -n "$(ls -A firmware)" || { echo 'ERROR: no firmware images produced'; exit 1; }
+          test -n "$(ls -A firmware)" || { echo "ERROR: no firmware images for ${SLUG}"; exit 1; }
+          test "$(ls -1 firmware | wc -l)" -ge 2 || { echo "ERROR: expected sysupgrade.bin and initramfs.itb for ${SLUG}"; exit 1; }
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.slug }}
+          path: firmware/*
+          retention-days: 30
+          if-no-files-found: error
+
+  release:
+    name: Publish firmware release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
 
       - name: Publish to GitHub Release
         env:
@@ -99,11 +134,14 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
         run: |
           TAG=zwrt-firmware-auto
+          echo '=== Collected artifacts ==='
+          ls -lh artifacts/
+          test "$(ls -1 artifacts | wc -l)" -ge 4 || { echo 'ERROR: expected 4 firmware images (2 devices x 2 files)'; exit 1; }
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --target "$COMMIT_SHA" \
-              --title 'ZWRT firmware: F7005MV3 + SG350H' \
-              --notes "Auto-built from commit $COMMIT_SHA. Images: ZTE ZXHN F7005MV3 and STAR SG350H."
+              --title 'ZWRT firmware: F7005MV3 + SG350H (Prism + NPU)' \
+              --notes "Auto-built from commit $COMMIT_SHA. Includes luci-app-prism and pinned ZTE NPU packages. Devices: ZTE ZXHN F7005MV3 and STAR SG350H."
           fi
-          gh release upload "$TAG" firmware/* --clobber
+          gh release upload "$TAG" artifacts/* --clobber
           echo '=== Release assets ==='
           gh release view "$TAG"
