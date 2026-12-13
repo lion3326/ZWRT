@@ -56,7 +56,7 @@ jobs:
           ./scripts/feeds update -a || ./scripts/feeds update -a
           ./scripts/feeds install -a
           echo '=== Feeds revisions ==='
-          for d in feeds/packages feeds/luci feeds/routing feeds/telephony; do
+          for d in feeds/packages feeds/luci feeds/routing feeds/telephony feeds/qmodem; do
             if [ -d "$d/.git" ]; then echo "$d: $(git -C "$d" rev-parse --short HEAD)"; fi
           done
 
@@ -75,6 +75,11 @@ jobs:
           CONFIG_PACKAGE_luci-app-prism=y
           CONFIG_PACKAGE_luci-app-passwall=n
           CONFIG_PACKAGE_luci-app-passwall2=n
+          CONFIG_PACKAGE_qmodem=y
+          CONFIG_PACKAGE_luci-app-qmodem-next=y
+          CONFIG_PACKAGE_luci-app-qmodem-monitor=y
+          CONFIG_PACKAGE_luci-app-qmodem-uplink=y
+          CONFIG_PACKAGE_luci-app-qmodem-ttlfw4=y
           EOF
           make defconfig
           echo '=== Selected devices ==='
@@ -83,6 +88,8 @@ jobs:
           grep -E '^CONFIG_TARGET_ROOTFS_INITRAMFS' .config || true
           echo '=== NPU & Prism options ==='
           grep -E '^CONFIG_PACKAGE_(kmod-zte-npu|kmod-zte-fnoffload|kmod-npu-tun|zte-core|luci-app-prism)=' .config
+          echo '=== QModem options ==='
+          grep -E '^CONFIG_PACKAGE_(qmodem|luci-app-qmodem-next|luci-app-qmodem-monitor|luci-app-qmodem-uplink|luci-app-qmodem-ttlfw4|qmodem-smsd|sms-forwarder-next)=' .config
           echo '=== passwall options (must be n) ==='
           grep -E '^CONFIG_PACKAGE_luci-app-passwall2?=' .config || true
           COUNT=$(grep -c '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y$' .config)
@@ -90,8 +97,10 @@ jobs:
           grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y$" .config || { echo "ERROR: device ${DEVICE} not selected"; exit 1; }
           grep -q '^CONFIG_PACKAGE_luci-app-prism=y$' .config || { echo 'ERROR: luci-app-prism not selected'; exit 1; }
           grep -q '^CONFIG_PACKAGE_kmod-zte-npu=y$' .config || { echo 'ERROR: kmod-zte-npu not selected'; exit 1; }
+          grep -q '^CONFIG_PACKAGE_qmodem=y$' .config || { echo 'ERROR: qmodem not selected'; exit 1; }
+          grep -q '^CONFIG_PACKAGE_luci-app-qmodem-next=y$' .config || { echo 'ERROR: luci-app-qmodem-next not selected'; exit 1; }
           if grep -qE '^CONFIG_PACKAGE_luci-app-passwall2?=y$' .config; then echo 'ERROR: passwall must be disabled'; exit 1; fi
-          echo "OK: device=${DEVICE}, prism and NPU confirmed, passwall disabled"
+          echo "OK: device=${DEVICE}, prism, NPU, QModem confirmed, passwall disabled"
 
       - name: Download source packages
         run: |
@@ -149,8 +158,8 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
         run: |
           TAG=zwrt-firmware-auto
-          NOTES="Auto-built from commit $COMMIT_SHA. Includes luci-app-prism and pinned ZTE NPU packages; luci-app-passwall explicitly disabled. Devices: ZTE ZXHN F7005MV3 and STAR SG350H."
-          TITLE='ZWRT firmware: F7005MV3 + SG350H (Prism + NPU, no passwall)'
+          NOTES="Auto-built from commit $COMMIT_SHA. Includes luci-app-prism, pinned ZTE NPU packages and QModem suite (core + next UI + monitor + uplink + ttlfw4); luci-app-passwall explicitly disabled. Devices: ZTE ZXHN F7005MV3 and STAR SG350H."
+          TITLE='ZWRT firmware: F7005MV3 + SG350H (Prism + NPU + QModem, no passwall)'
           echo '=== Collected artifacts ==='
           ls -lh artifacts/
           test "$(ls -1 artifacts | wc -l)" -ge 4 || { echo 'ERROR: expected 4 firmware images (2 devices x 2 files)'; exit 1; }
