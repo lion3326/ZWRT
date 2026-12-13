@@ -369,3 +369,10 @@ int npu_qos_main(int argc, char **argv)
 	}
 	return 0;
 }
+
+#ifndef ZTE_CORE_UNIT_TEST
+int main(int argc, char **argv)
+{
+	return npu_qos_main(argc, argv);
+}
+#endif

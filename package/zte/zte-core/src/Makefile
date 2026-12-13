@@ -1,82 +1,36 @@
 # SPDX-License-Identifier: GPL-2.0-only
 CC ?= gcc
 LD_CC ?= $(CC)
+AR ?= ar
 CFLAGS ?= -O2
-ENABLE_PON ?= 0
-ENABLE_FWSLOT ?= 0
 
-override CFLAGS += -std=c11 -D_GNU_SOURCE -Wall -Wextra \
-	-ffunction-sections -fdata-sections \
-	-DZTE_CORE_MULTICALL=1 \
-	-DZTE_CORE_ENABLE_PON=$(ENABLE_PON) \
-	-DZTE_CORE_ENABLE_FWSLOT=$(ENABLE_FWSLOT)
+override CFLAGS += -std=c11 -D_GNU_SOURCE -g -fno-omit-frame-pointer \
+	-Wall -Wextra -ffunction-sections -fdata-sections
 override LDFLAGS += -Wl,--gc-sections
 
-CORE_OBJS := \
-	zte_core_main.o \
+LIB_OBJS := \
 	zte_core_common.o \
-	npu_qos.o \
-	client_limits.o \
-	wan_ports.o \
-	oaf_db.o \
-	sqm_hist.o \
-	sqm_ctl.o \
-	sqm-npu-autorate.o
+	wan_ports.o
 
-LIBS :=
+all: libztecore.a zte-core zte-client-limits zx279133-wan-ports
 
-ifeq ($(ENABLE_PON),1)
-CORE_OBJS += \
-	pon_calibrate.o \
-	pon_uci_cfg.o \
-	pon_omci_mib.o \
-	pon_omci_flow.o \
-	pon_epon_oam.o \
-	pon_main.o \
-	pon_ponctl.o
-LIBS += -lm
-endif
+libztecore.a: $(LIB_OBJS)
+	rm -f $@
+	$(AR) rcs $@ $(LIB_OBJS)
 
-ifeq ($(ENABLE_FWSLOT),1)
-CORE_OBJS += zte-fwslot.o
-endif
+zte-core: zte_core_main.o
+	$(LD_CC) $(LDFLAGS) -o $@ $^
 
-all: zte-core
+zte-client-limits: client_limits_main.o client_limits.o libztecore.a
+	$(LD_CC) $(LDFLAGS) -o $@ client_limits_main.o client_limits.o libztecore.a
 
-zte-core: $(CORE_OBJS)
-	$(LD_CC) $(LDFLAGS) -o $@ $(CORE_OBJS) $(LIBS)
+zx279133-wan-ports: wan_ports_main.o libztecore.a
+	$(LD_CC) $(LDFLAGS) -o $@ wan_ports_main.o libztecore.a
 
 %.o: %.c zte_core.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
 
-sqm-npu-autorate.o: sqm_ext/sqm-npu-autorate.c
-	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
-
-pon_uci_cfg.o: pon_ext/uci_cfg.c pon_ext/zte_pond.h
-	$(CC) $(CFLAGS) $(CPPFLAGS) -Ipon_ext -c -o $@ $<
-
-pon_omci_mib.o: pon_ext/omci_mib.c pon_ext/zte_pond.h
-	$(CC) $(CFLAGS) $(CPPFLAGS) -Ipon_ext -c -o $@ $<
-
-pon_omci_flow.o: pon_ext/omci_flow.c pon_ext/zte_pond.h
-	$(CC) $(CFLAGS) $(CPPFLAGS) -Ipon_ext -c -o $@ $<
-
-pon_epon_oam.o: pon_ext/epon_oam.c pon_ext/zte_pond.h
-	$(CC) $(CFLAGS) $(CPPFLAGS) -Ipon_ext -c -o $@ $<
-
-pon_main.o: pon_ext/main.c pon_ext/zte_pond.h
-	$(CC) $(CFLAGS) $(CPPFLAGS) -Ipon_ext -c -o $@ $<
-
-pon_ponctl.o: pon_ext/ponctl.c pon_ext/zte_pond.h
-	$(CC) $(CFLAGS) $(CPPFLAGS) -Ipon_ext -c -o $@ $<
-
-pon_calibrate.o: pon_calibrate.c zte_core.h pon_ext/zte_pond.h
-	$(CC) $(CFLAGS) $(CPPFLAGS) -Ipon_ext -c -o $@ $<
-
-zte-fwslot.o: fwslot_ext/zte-fwslot.c
-	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
-
 clean:
-	rm -f *.o zte-core
+	rm -f *.o libztecore.a zte-core zte-client-limits zx279133-wan-ports
 
 .PHONY: all clean

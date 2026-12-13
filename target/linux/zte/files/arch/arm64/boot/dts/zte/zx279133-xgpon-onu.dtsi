@@ -139,7 +139,7 @@
 	status = "okay";
 
 	pon_port: pon {
-		compatible = "zte,zx279133-pon", "zte,zx279133-sg351-pon";
+		compatible = "zte,zx279133-pon";
 		interrupts = <GIC_SPI 6 IRQ_TYPE_LEVEL_HIGH>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&pon_ben_pins>;
@@ -147,7 +147,7 @@
 	};
 
 	direct_ge_ports: ge-ports {
-		compatible = "zte,zx279133-direct-ge-ports", "zte,zx279133-sg351-ge-ports";
+		compatible = "zte,zx279133-direct-ge-ports";
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "okay";

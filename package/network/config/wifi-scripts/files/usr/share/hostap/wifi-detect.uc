@@ -5,8 +5,29 @@ import { is_equal } from "/usr/share/hostap/common.uc";
 let nl = require("nl80211");
 
 let board_file = "/etc/board.json";
-let prev_board_data = json(readfile(board_file));
-let board_data = json(readfile(board_file));
+function load_board_data(path) {
+	let raw = readfile(path);
+	if (!raw)
+		return null;
+	try {
+		let parsed = json(raw);
+		return (type(parsed) == "object") ? parsed : null;
+	} catch (e) {
+		return null;
+	}
+}
+
+let prev_board_data = load_board_data(board_file);
+if (!prev_board_data) {
+	system(["logger", "-t", "wifi-detect", "-p", "daemon.warn",
+		"/etc/board.json missing or corrupt, regenerating via board_detect"]);
+	unlink(board_file);
+	system(["/bin/board_detect", board_file]);
+	prev_board_data = load_board_data(board_file);
+	if (!prev_board_data)
+		exit(1);
+}
+let board_data = load_board_data(board_file);
 
 function phy_idx(name) {
 	return +rtrim(readfile(`/sys/class/ieee80211/${name}/index`));
@@ -254,7 +275,16 @@ if (!is_equal(prev_board_data, board_data)) {
 	let f = open(new_file, "wx");
 	if (!f)
 		exit(1);
-	f.write(sprintf("%.J\n", board_data));
+	let payload = sprintf("%.J\n", board_data);
+	let written = f.write(payload);
+	f.flush();
 	f.close();
+	if (written != length(payload)) {
+		unlink(new_file);
+		exit(1);
+	}
+	if (system(["fsync", new_file]) != 0)
+		system(["sync"]);
 	rename(new_file, board_file);
+	system(["fsync", "/etc"]);
 }

@@ -1,10 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "zte_pond.h"
 
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -1093,6 +1097,7 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 {
 	static const uint8_t magic[8] = { 'T', 'A', 'G', 'H', '0', '2', '0', '1' };
 	ssize_t pos = -1;
+	char raw_2178[80] = { 0 };
 	char raw_2180[36] = { 0 };
 	char raw_2181[36] = { 0 };
 	char raw_2182[36] = { 0 };
@@ -1174,7 +1179,9 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 					sizeof(out->vssn), false);
 			break;
 		case 2178:
-			/* GPONPWD (GPON PLOAM password; distinct from 2181 PONPASSWD). */
+			/* GPONPWD (GPON PLOAM password; fallback when 2179 REG_ID is empty). */
+			tagh_copy_ascii(val, vlen, raw_2178,
+					sizeof(raw_2178), false);
 			break;
 		case 2179:
 			tagh_copy_ascii(val, vlen, out->regid,
@@ -1215,6 +1222,9 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 		 (int)(sizeof(out->loid) - 1), raw_2180);
 	snprintf(out->loid_passwd, sizeof(out->loid_passwd), "%.*s",
 		 (int)(sizeof(out->loid_passwd) - 1), raw_2181);
+	if (!out->regid[0] && raw_2178[0])
+		snprintf(out->regid, sizeof(out->regid), "%.*s",
+			 (int)(sizeof(out->regid) - 1), raw_2178);
 	if (!out->vssn[0] && strlen(raw_2182) == 8U)
 		snprintf(out->vssn, sizeof(out->vssn), "%.*s",
 			 (int)(sizeof(out->vssn) - 1), raw_2182);
@@ -1227,6 +1237,7 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 		snprintf(out->model, sizeof(out->model), "%.*s",
 			 (int)(sizeof(out->model) - 1), raw_2183);
 
+	zte_secure_zero(raw_2178, sizeof(raw_2178));
 	zte_secure_zero(raw_2180, sizeof(raw_2180));
 	zte_secure_zero(raw_2181, sizeof(raw_2181));
 	zte_secure_zero(raw_2182, sizeof(raw_2182));
@@ -1706,36 +1717,188 @@ bool zte_is_calib_lock_active(void)
 	return kill((pid_t)pid, 0) == 0 || errno == EPERM;
 }
 
-int zte_find_pon_i2c_bus(void)
+static bool dt_read_be32_u32(const char *path, uint32_t *out)
 {
-	DIR *dir = opendir("/sys/bus/i2c/devices");
-	struct dirent *de;
-	int fallback = -1;
+	uint8_t raw[4];
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	ssize_t nr;
 
+	if (fd < 0)
+		return false;
+	nr = read(fd, raw, sizeof(raw));
+	close(fd);
+	if (nr != (ssize_t)sizeof(raw))
+		return false;
+	*out = ((uint32_t)raw[0] << 24) | ((uint32_t)raw[1] << 16) |
+	       ((uint32_t)raw[2] << 8) | (uint32_t)raw[3];
+	return *out != 0U;
+}
+
+int zte_find_gpon_i2c_bus(void)
+{
+	static const char * const dt_paths[] = {
+		"/sys/firmware/devicetree/base/soc/ethernet@19000000/pon/zte,gpon-i2c",
+		"/sys/firmware/devicetree/base/soc/nppt@19000000/pon/zte,gpon-i2c",
+		"/proc/device-tree/soc/ethernet@19000000/pon/zte,gpon-i2c",
+		"/proc/device-tree/soc/nppt@19000000/pon/zte,gpon-i2c",
+	};
+	uint32_t want_ph = 0;
+	DIR *dir;
+	struct dirent *de;
+	size_t i;
+
+	for (i = 0; i < sizeof(dt_paths) / sizeof(dt_paths[0]); i++) {
+		if (dt_read_be32_u32(dt_paths[i], &want_ph))
+			break;
+	}
+	if (!want_ph)
+		return -1;
+
+	dir = opendir("/sys/bus/i2c/devices");
 	if (!dir)
 		return -1;
 	while ((de = readdir(dir)) != NULL) {
-		char npath[320], name[64];
-		int idx;
+		char ph_path[352];
+		uint32_t cur_ph = 0;
+		char *end = NULL;
+		long idx;
 
-		if (strncmp(de->d_name, "i2c-", 4) != 0)
+		if (strncmp(de->d_name, "i2c-", 4) != 0 ||
+		    !isdigit((unsigned char)de->d_name[4]))
 			continue;
-		idx = atoi(de->d_name + 4);
-		if ((size_t)snprintf(npath, sizeof(npath),
+		idx = strtol(de->d_name + 4, &end, 10);
+		if (!end || *end != '\0' || idx < 0 || idx > INT_MAX)
+			continue;
+		if ((size_t)snprintf(ph_path, sizeof(ph_path),
+				     "/sys/bus/i2c/devices/%s/of_node/phandle",
+				     de->d_name) >= sizeof(ph_path))
+			continue;
+		if (dt_read_be32_u32(ph_path, &cur_ph) && cur_ph == want_ph) {
+			closedir(dir);
+			return (int)idx;
+		}
+	}
+	closedir(dir);
+	return -1;
+}
+
+int zte_find_pon_i2c_bus(void)
+{
+	int gpon_bus = zte_find_gpon_i2c_bus();
+	DIR *dir = opendir("/sys/bus/i2c/devices");
+	struct dirent *de;
+	char alias_rel[128] = "", alias_full[256] = "";
+	char alias_real[PATH_MAX] = "";
+	bool have_alias = false;
+	int best_idx = -1, best_score = 0, fallback = -1;
+
+	if (!dir)
+		return -1;
+
+	if (uci_read_first_line("/sys/firmware/devicetree/base/aliases/i2c0",
+				alias_rel, sizeof(alias_rel)) &&
+	    alias_rel[0] == '/') {
+		if ((size_t)snprintf(alias_full, sizeof(alias_full),
+				     "/sys/firmware/devicetree/base%s",
+				     alias_rel) < sizeof(alias_full) &&
+		    realpath(alias_full, alias_real) != NULL)
+			have_alias = true;
+	}
+
+	while ((de = readdir(dir)) != NULL) {
+		char npath[320], ofpath[352], name[64];
+		char of_real[PATH_MAX];
+		char *end = NULL;
+		long lidx;
+		int idx, score = 0;
+
+		if (strncmp(de->d_name, "i2c-", 4) != 0 ||
+		    !isdigit((unsigned char)de->d_name[4]))
+			continue;
+		lidx = strtol(de->d_name + 4, &end, 10);
+		if (!end || *end != '\0' || lidx < 0 || lidx > INT_MAX)
+			continue;
+		idx = (int)lidx;
+		if (idx == gpon_bus)
+			continue;
+
+		if (have_alias &&
+		    (size_t)snprintf(ofpath, sizeof(ofpath),
+				     "/sys/bus/i2c/devices/%s/of_node",
+				     de->d_name) < sizeof(ofpath) &&
+		    realpath(ofpath, of_real) != NULL &&
+		    strcmp(of_real, alias_real) == 0)
+			score = 4;
+
+		if (score == 0 &&
+		    (size_t)snprintf(npath, sizeof(npath),
 				     "/sys/bus/i2c/devices/%s/name",
-				     de->d_name) >= sizeof(npath))
-			continue;
-		if (uci_read_first_line(npath, name, sizeof(name))) {
-			if (strstr(name, "pon") || strstr(name, "gpio")) {
-				closedir(dir);
-				return idx;
-			}
+				     de->d_name) < sizeof(npath) &&
+		    uci_read_first_line(npath, name, sizeof(name))) {
+			if (strcmp(name, "i2c-pon") == 0 ||
+			    strstr(name, "14f03000") != NULL)
+				score = 3;
+			else if (strstr(name, "pon") != NULL &&
+				 strstr(name, "gpon") == NULL)
+				score = 2;
+			else if (strstr(name, "gpio") != NULL)
+				score = 1;
+		}
+
+		if (score > best_score ||
+		    (score > 0 && score == best_score &&
+		     (best_idx < 0 || idx < best_idx))) {
+			best_score = score;
+			best_idx = idx;
 		}
 		if (idx == 0)
 			fallback = 0;
 	}
 	closedir(dir);
-	return fallback;
+	return best_idx >= 0 ? best_idx : fallback;
+}
+
+int zte_detect_active_pon_mode(const char *pon_cfg_path)
+{
+	struct zte_uci_cfg ucfg;
+	int mode;
+
+#ifdef __linux__
+	{
+		struct zte_pon_info info;
+		int fd = open(ZTE_PON_DEV_PATH, O_RDONLY | O_CLOEXEC);
+
+		if (fd >= 0) {
+			memset(&info, 0, sizeof(info));
+			if (ioctl(fd, ZTE_PON_IOC_GET_INFO, &info) == 0 &&
+			    info.initialized) {
+				close(fd);
+				return (int)info.pon_mode;
+			}
+			close(fd);
+		}
+	}
+#endif
+	(void)zte_load_uci_cfg(pon_cfg_path && *pon_cfg_path ?
+			       pon_cfg_path : "/etc/config/pon",
+			       "/etc/config/zte-pon", NULL, &ucfg);
+	mode = (int)ucfg.pon_mode;
+	zte_secure_zero(&ucfg, sizeof(ucfg));
+	return mode;
+}
+
+int zte_find_active_pon_i2c_bus(int mode_hint)
+{
+	int gpon_bus = zte_find_gpon_i2c_bus();
+
+	if (gpon_bus >= 0) {
+		int mode = mode_hint >= 0 ? mode_hint :
+			   zte_detect_active_pon_mode(NULL);
+
+		if (mode == ZTE_PON_MODE_GPON)
+			return gpon_bus;
+	}
+	return zte_find_pon_i2c_bus();
 }
 
 bool zte_read_bosa_ddm_raw(int bus_override, uint8_t a2_60[10], int *bus_out)
@@ -1757,7 +1920,7 @@ bool zte_read_bosa_ddm_raw(int bus_override, uint8_t a2_60[10], int *bus_out)
 			bus = bus_override;
 	}
 	if (bus < 0)
-		bus = zte_find_pon_i2c_bus();
+		bus = zte_find_active_pon_i2c_bus(-1);
 	if (bus < 0)
 		return false;
 	if (bus_out)
@@ -1779,21 +1942,48 @@ bool zte_read_bosa_ddm_raw(int bus_override, uint8_t a2_60[10], int *bus_out)
 		if (fd < 0)
 			return false;
 
-		msgs[0].addr = 0x51U;
-		msgs[0].flags = 0;
-		msgs[0].len = 1;
-		msgs[0].buf = &reg;
+		if (bus == zte_find_gpon_i2c_bus()) {
+			/*
+			 * OEM bspdriver.ko bob_gpioi2c_readbytes @ 0x9f18 reads
+			 * GN25L95 1 byte per I2C transaction (reg + i).
+			 */
+			for (i = 0; i < 10; i++) {
+				uint8_t r = (uint8_t)(0x60U + i);
 
-		msgs[1].addr = 0x51U;
-		msgs[1].flags = I2C_M_RD;
-		msgs[1].len = 10U;
-		msgs[1].buf = a2_60;
+				msgs[0].addr = 0x51U;
+				msgs[0].flags = 0;
+				msgs[0].len = 1;
+				msgs[0].buf = &r;
 
-		rdwr.msgs = msgs;
-		rdwr.nmsgs = 2;
-		if (ioctl(fd, I2C_RDWR, &rdwr) < 0) {
-			close(fd);
-			return false;
+				msgs[1].addr = 0x51U;
+				msgs[1].flags = I2C_M_RD;
+				msgs[1].len = 1U;
+				msgs[1].buf = &a2_60[i];
+
+				rdwr.msgs = msgs;
+				rdwr.nmsgs = 2;
+				if (ioctl(fd, I2C_RDWR, &rdwr) < 0) {
+					close(fd);
+					return false;
+				}
+			}
+		} else {
+			msgs[0].addr = 0x51U;
+			msgs[0].flags = 0;
+			msgs[0].len = 1;
+			msgs[0].buf = &reg;
+
+			msgs[1].addr = 0x51U;
+			msgs[1].flags = I2C_M_RD;
+			msgs[1].len = 10U;
+			msgs[1].buf = a2_60;
+
+			rdwr.msgs = msgs;
+			rdwr.nmsgs = 2;
+			if (ioctl(fd, I2C_RDWR, &rdwr) < 0) {
+				close(fd);
+				return false;
+			}
 		}
 		close(fd);
 

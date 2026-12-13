@@ -1019,10 +1019,29 @@ if (type(src.route) == 'object' && type(src.route.rules) == 'array') {
 	}
 }
 
-function has_direct_ruleset_rule(rules_arr, rs_name, d_tag) {
+function has_direct_ruleset_rule(rules_arr, rs_name, d_tag, d_tags) {
 	for (let item in rules_arr) {
-		if (type(item) == 'object' && item.outbound == d_tag && length(keys(item)) == 2 &&
-		    type(item.rule_set) == 'array' && length(item.rule_set) == 1 && item.rule_set[0] == rs_name)
+		if (type(item) != 'object' || item.type == 'logical' || item.invert === true)
+			continue;
+		if (item.action && item.action != 'route')
+			continue;
+		let is_dir = (item.outbound == d_tag) ||
+		             (type(d_tags) == 'object' && type(item.outbound) == 'string' && exists(d_tags, item.outbound));
+		if (!is_dir)
+			continue;
+		let only_rs = true;
+		for (let k, v in item) {
+			if (k == 'rule_set' || k == 'outbound' || k == 'action')
+				continue;
+			if (k == 'invert' && v === false)
+				continue;
+			only_rs = false;
+			break;
+		}
+		if (!only_rs)
+			continue;
+		if ((type(item.rule_set) == 'array' && (rs_name in item.rule_set)) ||
+		    (type(item.rule_set) == 'string' && item.rule_set == rs_name))
 			return true;
 	}
 	return false;
@@ -1033,13 +1052,13 @@ if (bypass_cn && cfg_mode != 'global' && acl_wan_mode != 'whitelist') {
 		domain_suffix: [ 'cn', 'china' ],
 		outbound: direct_tag
 	});
-	if (('geosite-cn' in ruleset_tags) && !has_direct_ruleset_rule(route_rules, 'geosite-cn', direct_tag)) {
+	if (('geosite-cn' in ruleset_tags) && !has_direct_ruleset_rule(route_rules, 'geosite-cn', direct_tag, direct_tags)) {
 		push(route_rules, {
 			rule_set: [ 'geosite-cn' ],
 			outbound: direct_tag
 		});
 	}
-	if (('geoip-cn' in ruleset_tags) && !has_direct_ruleset_rule(route_rules, 'geoip-cn', direct_tag)) {
+	if (('geoip-cn' in ruleset_tags) && !has_direct_ruleset_rule(route_rules, 'geoip-cn', direct_tag, direct_tags)) {
 		push(route_rules, {
 			rule_set: [ 'geoip-cn' ],
 			outbound: direct_tag
@@ -1231,14 +1250,41 @@ push(dns_rules, {
 	server: remote_dns_tag
 });
 
+function dns_mirror_key(dm) {
+	let canon = {};
+	for (let k in [ 'domain', 'domain_suffix', 'domain_keyword', 'domain_regex', 'rule_set' ]) {
+		if (!exists(dm, k) || type(dm[k]) != 'array')
+			continue;
+		let vals = [];
+		for (let v in dm[k]) {
+			if (type(v) == 'string')
+				add_unique_str(vals, v);
+		}
+		sort(vals);
+		canon[k] = vals;
+	}
+	return sprintf('%J', canon);
+}
+
 if (cfg_mode != 'direct') {
+	let seen_dns_mirrors = {};
 	for (let rr in route_rules) {
 		let dm = extract_dns_mirror_match(rr);
 		if (!dm)
 			continue;
 
-		if (rr.action == 'reject' ||
-		    (type(rr.outbound) == 'string' && (rr.outbound in removed_block_tags))) {
+		let is_rej = (rr.action == 'reject' ||
+		              (type(rr.outbound) == 'string' && (rr.outbound in removed_block_tags)));
+		let is_route = (!rr.action || rr.action == 'route') && type(rr.outbound) == 'string';
+		if (!is_rej && !is_route)
+			continue;
+
+		let dm_key = dns_mirror_key(dm);
+		if (exists(seen_dns_mirrors, dm_key))
+			continue;
+		seen_dns_mirrors[dm_key] = true;
+
+		if (is_rej) {
 			let dr_rej = shallow_clone_obj(dm);
 			dr_rej.action = 'reject';
 			if (rr.method == 'drop')
@@ -1247,7 +1293,7 @@ if (cfg_mode != 'direct') {
 			continue;
 		}
 
-		if ((!rr.action || rr.action == 'route') && type(rr.outbound) == 'string') {
+		if (is_route) {
 			if (exists(direct_tags, rr.outbound)) {
 				let dr_dir = shallow_clone_obj(dm);
 				dr_dir.server = direct_dns_tag;

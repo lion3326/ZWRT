@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-iptv-msd
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 
 PKG_MAINTAINER:=OpenWrt ZTE Port <dev@openwrt.org>
 PKG_LICENSE:=GPL-2.0-only
@@ -34,8 +34,8 @@ endef
 
 define Build/Compile
 	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) -std=c11 -O2 -Wall -Wextra \
-		-D_GNU_SOURCE -I$(PKG_BUILD_DIR) \
-		$(TARGET_LDFLAGS) \
+		-ffunction-sections -fdata-sections -D_GNU_SOURCE -I$(PKG_BUILD_DIR) \
+		$(TARGET_LDFLAGS) -Wl,--gc-sections \
 		-o $(PKG_BUILD_DIR)/zte-iptv-msd $(PKG_BUILD_DIR)/zte_iptv_msd.c
 endef
 

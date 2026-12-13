@@ -4,7 +4,6 @@
 
 #include "zte_core.h"
 
-#if defined(ZTE_CORE_ENABLE_PON) && ZTE_CORE_ENABLE_PON
 
 #include <ctype.h>
 #include <dirent.h>
@@ -134,6 +133,8 @@ static void ensure_pon_netdev_up(void)
 {
 #ifdef __linux__
 	if (zc_root_prefix()[0])
+		return;
+	if (zte_find_gpon_i2c_bus() >= 0)
 		return;
 	if (access("/sys/firmware/devicetree/base/soc/ethernet@19000000/pon/zte,defer-tx-until-configured", F_OK) == 0 ||
 	    access("/proc/device-tree/soc/ethernet@19000000/pon/zte,defer-tx-until-configured", F_OK) == 0)
@@ -422,7 +423,45 @@ static bool str_contains_ci(const char *hay, const char *needle)
 	return false;
 }
 
+enum bin_chip_filter {
+	BIN_CHIP_ANY = 0,
+	BIN_CHIP_ONLY_GN25L95 = 1,
+	BIN_CHIP_EXCLUDE_GN25L95 = 2,
+};
+
+static bool bin_file_matches_chip_filter(const char *path,
+					 enum bin_chip_filter filt)
+{
+	uint8_t pn[7] = { 0 };
+	const char *base;
+	bool is_25 = false, have_pn = false;
+	int fd;
+
+	if (filt == BIN_CHIP_ANY)
+		return true;
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		if (pread(fd, pn, sizeof(pn), 0x28) == (ssize_t)sizeof(pn)) {
+			if (memcmp(pn, "GN25L95", 7U) == 0) {
+				is_25 = true;
+				have_pn = true;
+			} else if (memcmp(pn, "GN28L9", 6U) == 0) {
+				is_25 = false;
+				have_pn = true;
+			}
+		}
+		close(fd);
+	}
+	if (!have_pn) {
+		base = strrchr(path, '/');
+		base = base ? (base + 1) : path;
+		is_25 = str_contains_ci(base, "gn25l95");
+	}
+	return filt == BIN_CHIP_ONLY_GN25L95 ? is_25 : !is_25;
+}
+
 static bool find_bin_calib_file(const char *dir, bool want_epon, bool exact_only,
+				enum bin_chip_filter filt,
 				char *out_path, size_t out_sz)
 {
 	static const char * const epon_cands[] = {
@@ -436,6 +475,7 @@ static bool find_bin_calib_file(const char *dir, bool want_epon, bool exact_only
 		"bob_GN25L95_gpon.bin", "BOB_GN28L96_GPON.bin",
 		"bobdefault_gpon.bin",
 		"bob/bob_GN28L96_gpon.bin", "bob/bob_GN28L95_gpon.bin",
+		"bob/bob_GN25L95_gpon.bin",
 	};
 	static const char * const generic_cands[] = {
 		"bob.bin", "GN28L96.bin", "gn28l96.bin",
@@ -453,20 +493,23 @@ static bool find_bin_calib_file(const char *dir, bool want_epon, bool exact_only
 	for (size_t i = 0; i < nfirst; i++) {
 		size_t fsz = 0;
 		if (file_exists_nonempty(dir, first[i], out_path, out_sz, &fsz) &&
-		    (fsz == 1028U || fsz == 1024U))
+		    (fsz == 1028U || fsz == 1024U) &&
+		    bin_file_matches_chip_filter(out_path, filt))
 			return true;
 	}
 	if (!exact_only) {
 		for (size_t i = 0; i < nsecond; i++) {
 			size_t fsz = 0;
 			if (file_exists_nonempty(dir, second[i], out_path, out_sz, &fsz) &&
-			    (fsz == 1028U || fsz == 1024U))
+			    (fsz == 1028U || fsz == 1024U) &&
+			    bin_file_matches_chip_filter(out_path, filt))
 				return true;
 		}
 		for (size_t i = 0; i < sizeof(generic_cands) / sizeof(generic_cands[0]); i++) {
 			size_t fsz = 0;
 			if (file_exists_nonempty(dir, generic_cands[i], out_path, out_sz, &fsz) &&
-			    (fsz == 1028U || fsz == 1024U))
+			    (fsz == 1028U || fsz == 1024U) &&
+			    bin_file_matches_chip_filter(out_path, filt))
 				return true;
 		}
 	}
@@ -495,7 +538,8 @@ static bool find_bin_calib_file(const char *dir, bool want_epon, bool exact_only
 			if (fn < 0 || (size_t)fn >= sizeof(fp) || (size_t)fn >= out_sz)
 				continue;
 			if (stat(fp, &sb) == 0 && S_ISREG(sb.st_mode) &&
-			    (sb.st_size == 1028 || sb.st_size == 1024)) {
+			    (sb.st_size == 1028 || sb.st_size == 1024) &&
+			    bin_file_matches_chip_filter(fp, filt)) {
 				if (str_contains_ci(de->d_name, pref_tag)) {
 					memcpy(out_path, fp, (size_t)fn + 1U);
 					closedir(d);
@@ -1083,18 +1127,61 @@ static void release_calib_lock(const char *lock_dir)
 	(void)rmdir(lock_dir);
 }
 
-static bool detect_want_epon_mode(void)
+static uint8_t detect_requested_pon_mode(void)
 {
 	struct zc_uci_doc doc;
-	bool want_epon = false;
+	uint8_t pon_mode = ZTE_PON_MODE_XGPON;
 
 	if (zc_uci_load("/etc/config/pon", &doc) == 0) {
 		const struct zc_uci_sec *sec = zc_uci_find_named(&doc, "pon", "main");
 		const char *mode = zc_uci_get(sec, "mode", "xgpon");
-		want_epon = zte_mode_is_epon(zte_mode_from_str(mode));
+		pon_mode = zte_mode_from_str(mode);
 		zc_uci_free(&doc);
+		return pon_mode;
 	}
-	return want_epon;
+#ifdef __linux__
+	if (!zc_root_prefix()[0]) {
+		struct zte_pon_info info;
+		int fd = open(ZTE_PON_DEV_PATH, O_RDONLY | O_CLOEXEC);
+
+		if (fd >= 0) {
+			memset(&info, 0, sizeof(info));
+			if (ioctl(fd, ZTE_PON_IOC_GET_INFO, &info) == 0 &&
+			    info.initialized) {
+				close(fd);
+				return info.pon_mode;
+			}
+			close(fd);
+		}
+	}
+#endif
+	return pon_mode;
+}
+
+/*
+ * Dual-BoB inactive transceiver TX squelch per OEM S99modules +
+ * bspdriver.ko:_hw_power_optx_set @ 0x56f0:
+ * Only assert SFF-8472 A2h 0x51:0x6e BIT(6) (Soft_TX_DIS) and park 0x7f=0x00.
+ * NEVER write optpower deep-sleep 0x0c into GN25L95 0x02:0xbf or GN28L95
+ * 0x02:0xb6: powering down CML output drivers collapses common-mode bias on
+ * the shared AC1T -> ZX279133 PON_SERDES RX differential pair (alos_data=1).
+ */
+static void squelch_sibling_bob_tx(int bus)
+{
+	uint8_t cur6e = 0;
+	int fd;
+
+	if (bus < 0)
+		return;
+	fd = bosa_i2c_open(bus);
+	if (fd < 0)
+		return;
+	if (bosa_read(fd, bus, 0x51U, 0x6eU, &cur6e, 1U) == 0 &&
+	    !(cur6e & 0x40U))
+		(void)bosa_write_delay(fd, bus, 0x51U, 0x6eU,
+				       (uint8_t)(cur6e | 0x40U), 3000U, NULL);
+	(void)bosa_select_page(fd, bus, 0x00U, 5000U);
+	bosa_i2c_close(fd);
 }
 
 enum calib_target_kind {
@@ -1292,11 +1379,12 @@ static bool find_gn_ascii_in_mounts(const struct calib_mount *mounts, size_t nmn
 }
 
 static bool find_bin_in_mounts(const struct calib_mount *mounts, size_t nmnts,
-			       bool want_epon, struct calib_target *out)
+			       bool want_epon, enum bin_chip_filter filt,
+			       struct calib_target *out)
 {
 	/* Pass 1: exact mode-matched *.bin across all mounts */
 	for (size_t m = 0; m < nmnts; m++) {
-		if (find_bin_calib_file(mounts[m].dir, want_epon, true,
+		if (find_bin_calib_file(mounts[m].dir, want_epon, true, filt,
 					out->src_path, sizeof(out->src_path))) {
 			out->kind = CALIB_TARGET_BIN;
 			out->mnt_idx = (int)m;
@@ -1306,12 +1394,30 @@ static bool find_bin_in_mounts(const struct calib_mount *mounts, size_t nmnts,
 	}
 	/* Pass 2: cross-mode or generic *.bin fallback */
 	for (size_t m = 0; m < nmnts; m++) {
-		if (find_bin_calib_file(mounts[m].dir, want_epon, false,
+		if (find_bin_calib_file(mounts[m].dir, want_epon, false, filt,
 					out->src_path, sizeof(out->src_path))) {
 			out->kind = CALIB_TARGET_BIN;
 			out->mnt_idx = (int)m;
 			out->used_fallback = true;
 			return true;
+		}
+	}
+	if (filt == BIN_CHIP_ONLY_GN25L95 && nmnts > 0 && !zc_root_prefix()[0]) {
+		static const char * const etc_fallbacks[] = {
+			"bob_GN25L95_gpon.bin",
+			"BOB_GN25L95_GPON_ZX279133_104.bin",
+		};
+		for (size_t i = 0; i < sizeof(etc_fallbacks) / sizeof(etc_fallbacks[0]); i++) {
+			size_t fsz = 0;
+			if (file_exists_nonempty("/etc", etc_fallbacks[i],
+						 out->src_path, sizeof(out->src_path), &fsz) &&
+			    (fsz == 1028U || fsz == 1024U) &&
+			    bin_file_matches_chip_filter(out->src_path, filt)) {
+				out->kind = CALIB_TARGET_BIN;
+				out->mnt_idx = 0;
+				out->used_fallback = true;
+				return true;
+			}
 		}
 	}
 	return false;
@@ -1464,23 +1570,32 @@ static void mount_all_calib_sources(struct calib_mount mounts[MAX_CALIB_MOUNTS],
 int zte_pon_calibrate_main(int argc, char **argv)
 {
 	bool force = false;
+	bool bin_mode = false;
+	const char *bin_blob = NULL;
 	const char *step_arg = "all";
 	int bus_arg = -1;
 
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--force") || !strcmp(argv[i], "-f"))
 			force = true;
+		else if (!strcmp(argv[i], "--bin"))
+			bin_mode = true;
 		else if (!strcmp(argv[i], "--step") && i + 1 < argc)
 			step_arg = argv[++i];
 		else if (!strcmp(argv[i], "--bus") && i + 1 < argc)
 			bus_arg = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-			printf("Usage: zte-pon-calibrate [--force] [--bus N] [--step all|1..8] [bus]\n");
+			printf("Usage: zte-pon-calibrate [--force] [--bin <blob>] [--bus N] [--step all|1..8] [bus]\n");
 			return 0;
+		} else if (bin_mode && !bin_blob && argv[i][0] != '-') {
+			bin_blob = argv[i];
 		} else if (isdigit((unsigned char)argv[i][0]) && bus_arg < 0) {
 			bus_arg = atoi(argv[i]);
 		}
 	}
+
+	if (bin_mode)
+		return zte_ponctl_calibrate_bin_run(bin_blob, bus_arg, force, NULL);
 
 	/* Acquire directory lock compatible with zte_is_calib_lock_active() */
 	char lock_dir[384] = "";
@@ -1488,7 +1603,22 @@ int zte_pon_calibrate_main(int argc, char **argv)
 
 	ensure_pon_netdev_up();
 
-	int bus = (bus_arg >= 0) ? bus_arg : zte_find_pon_i2c_bus();
+	uint8_t pon_mode = detect_requested_pon_mode();
+	bool want_epon = zte_mode_is_epon(pon_mode);
+	int gpon_bus = (!zc_root_prefix()[0] && !g_mock_i2c_write) ?
+		       zte_find_gpon_i2c_bus() : -1;
+	int pri_bus = (!zc_root_prefix()[0] && !g_mock_i2c_write) ?
+		      zte_find_pon_i2c_bus() : 0;
+	bool dual_bob_auto = (bus_arg < 0 && gpon_bus >= 0);
+	bool want_aux_gpon = (dual_bob_auto && pon_mode == ZTE_PON_MODE_GPON);
+	enum bin_chip_filter bin_filt = !dual_bob_auto ? BIN_CHIP_ANY :
+		(want_aux_gpon ? BIN_CHIP_ONLY_GN25L95 : BIN_CHIP_EXCLUDE_GN25L95);
+
+	if (pri_bus < 0)
+		pri_bus = 0;
+
+	int bus = (bus_arg >= 0) ? bus_arg :
+		  (want_aux_gpon ? gpon_bus : pri_bus);
 	if (bus < 0)
 		bus = 0;
 
@@ -1499,8 +1629,9 @@ int zte_pon_calibrate_main(int argc, char **argv)
 	int exit_rc = 0;
 	uint8_t apd_head[4] = { 0 }, a2_60[10] = { 0 };
 	uint32_t wrote = 0;
-	bool want_epon = detect_want_epon_mode();
-	const char *req_mode = want_epon ? "epon" : "gpon";
+	const char *req_mode = (gpon_bus >= 0) ?
+		(want_epon ? "epon" : (pon_mode == ZTE_PON_MODE_GPON ? "gpon" : "xgpon")) :
+		(want_epon ? "epon" : "gpon");
 
 	if (nmnts == 0) {
 		int live_chip_sel = -1, live_mcu_mode = -1;
@@ -1530,22 +1661,58 @@ int zte_pon_calibrate_main(int argc, char **argv)
 		goto out_cleanup;
 	}
 
+	/*
+	 * OEM S99modules dual-BoB parity (e.g. G7615AV5 AC1T GN28L95 + GN25L95):
+	 * OEM init unconditionally loads both GN25L95.ko (bus 1) and GN28L95.ko
+	 * (bus 0) into volatile RAM on every boot regardless of ponmode so the
+	 * shared AC1T APD_LUT Vapd boost converter and sibling CML RX squelch
+	 * are never left in raw power-on state on cold boot.
+	 */
+	if (dual_bob_auto && !g_mock_i2c_write) {
+		struct calib_target sib_tgt;
+		struct zte_pon_bin_calib_res sib_bres;
+
+		memset(&sib_tgt, 0, sizeof(sib_tgt));
+		sib_tgt.mnt_idx = -1;
+		if (want_aux_gpon && pri_bus != gpon_bus) {
+			if (find_bin_in_mounts(mounts, nmnts, false,
+					       BIN_CHIP_EXCLUDE_GN25L95,
+					       &sib_tgt) &&
+			    sib_tgt.kind == CALIB_TARGET_BIN)
+				(void)zte_ponctl_calibrate_bin_run(
+					sib_tgt.src_path, pri_bus, force,
+					&sib_bres);
+		} else if (!want_aux_gpon && gpon_bus != bus) {
+			if (find_bin_in_mounts(mounts, nmnts, false,
+					       BIN_CHIP_ONLY_GN25L95,
+					       &sib_tgt) &&
+			    sib_tgt.kind == CALIB_TARGET_BIN)
+				(void)zte_ponctl_calibrate_bin_run(
+					sib_tgt.src_path, gpon_bus, force,
+					&sib_bres);
+			squelch_sibling_bob_tx(gpon_bus);
+		}
+	}
+
 	/* 1. Scan OEM BOB_CHIP_SELECT and *_MCU_MODE across mounted partitions */
 	struct calib_cfg_map cfg = { -1, -1, -1, -1, -1, -1, -1, "" };
-	scan_oem_bob_config(mounts, nmnts, &cfg);
+	if (!want_aux_gpon)
+		scan_oem_bob_config(mounts, nmnts, &cfg);
 
 	/* 2. EEPROM self-load mode (`*_MCU_MODE == 0` -> skip host LUT writes) */
 	const char *eeprom_chip = NULL;
-	if (cfg.chip_sel == 4 && cfg.gn96_mcu == 0)
-		eeprom_chip = "GN28L96";
-	else if (cfg.chip_sel == 3 && cfg.gn97_mcu == 0)
-		eeprom_chip = "GN28L97";
-	else if (cfg.chip_sel == 2 && cfg.ux61_mcu == 0)
-		eeprom_chip = "UX3361";
-	else if (cfg.chip_sel == 0 && cfg.ux60_mcu == 0)
-		eeprom_chip = "UX3360";
-	else if (cfg.chip_sel == 1 && cfg.gn95_mcu == 0)
-		eeprom_chip = "GN28L95";
+	if (!want_aux_gpon) {
+		if (cfg.chip_sel == 4 && cfg.gn96_mcu == 0)
+			eeprom_chip = "GN28L96";
+		else if (cfg.chip_sel == 3 && cfg.gn97_mcu == 0)
+			eeprom_chip = "GN28L97";
+		else if (cfg.chip_sel == 2 && cfg.ux61_mcu == 0)
+			eeprom_chip = "UX3361";
+		else if (cfg.chip_sel == 0 && cfg.ux60_mcu == 0)
+			eeprom_chip = "UX3360";
+		else if (cfg.chip_sel == 1 && cfg.gn95_mcu == 0)
+			eeprom_chip = "GN28L95";
+	}
 
 	if (eeprom_chip) {
 		int efd = bosa_i2c_open(bus);
@@ -1579,25 +1746,30 @@ int zte_pon_calibrate_main(int argc, char **argv)
 	memset(&tgt, 0, sizeof(tgt));
 	tgt.mnt_idx = -1;
 
-	if (eff_chip_sel == 2)
-		(void)find_ux_ini_in_mounts(mounts, nmnts, true, &tgt);
-	else if (eff_chip_sel == 0)
-		(void)find_ux_ini_in_mounts(mounts, nmnts, false, &tgt);
-	else if (eff_chip_sel == 4)
-		(void)find_gn_ascii_in_mounts(mounts, nmnts, 4, &tgt);
-	else if (eff_chip_sel == 3)
-		(void)find_gn_ascii_in_mounts(mounts, nmnts, 3, &tgt);
-	else if (eff_chip_sel == 1)
-		(void)find_gn_ascii_in_mounts(mounts, nmnts, 1, &tgt);
+	if (want_aux_gpon) {
+		if (!g_mock_i2c_write)
+			(void)find_bin_in_mounts(mounts, nmnts, false, bin_filt, &tgt);
+	} else {
+		if (eff_chip_sel == 2)
+			(void)find_ux_ini_in_mounts(mounts, nmnts, true, &tgt);
+		else if (eff_chip_sel == 0)
+			(void)find_ux_ini_in_mounts(mounts, nmnts, false, &tgt);
+		else if (eff_chip_sel == 4)
+			(void)find_gn_ascii_in_mounts(mounts, nmnts, 4, &tgt);
+		else if (eff_chip_sel == 3)
+			(void)find_gn_ascii_in_mounts(mounts, nmnts, 3, &tgt);
+		else if (eff_chip_sel == 1)
+			(void)find_gn_ascii_in_mounts(mounts, nmnts, 1, &tgt);
 
-	if (tgt.kind == CALIB_TARGET_NONE) {
-		if (!find_ux_ini_in_mounts(mounts, nmnts, true, &tgt) &&
-		    !find_ux_ini_in_mounts(mounts, nmnts, false, &tgt) &&
-		    !find_gn_ascii_in_mounts(mounts, nmnts, 4, &tgt) &&
-		    !find_gn_ascii_in_mounts(mounts, nmnts, 3, &tgt) &&
-		    !find_gn_ascii_in_mounts(mounts, nmnts, 1, &tgt)) {
-			if (!g_mock_i2c_write)
-				(void)find_bin_in_mounts(mounts, nmnts, want_epon, &tgt);
+		if (tgt.kind == CALIB_TARGET_NONE) {
+			if (!find_ux_ini_in_mounts(mounts, nmnts, true, &tgt) &&
+			    !find_ux_ini_in_mounts(mounts, nmnts, false, &tgt) &&
+			    !find_gn_ascii_in_mounts(mounts, nmnts, 4, &tgt) &&
+			    !find_gn_ascii_in_mounts(mounts, nmnts, 3, &tgt) &&
+			    !find_gn_ascii_in_mounts(mounts, nmnts, 1, &tgt)) {
+				if (!g_mock_i2c_write)
+					(void)find_bin_in_mounts(mounts, nmnts, want_epon, bin_filt, &tgt);
+			}
 		}
 	}
 
@@ -1737,4 +1909,10 @@ out_cleanup:
 	return exit_rc;
 }
 
-#endif /* ZTE_CORE_ENABLE_PON */
+
+#ifndef ZTE_CORE_MULTICALL
+int main(int argc, char **argv)
+{
+	return zte_pon_calibrate_main(argc, argv);
+}
+#endif

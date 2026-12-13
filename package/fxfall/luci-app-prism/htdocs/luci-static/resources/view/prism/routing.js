@@ -299,6 +299,11 @@ return view.extend({
 			_('将局域网终端发往 53 端口的解析请求重定向至核心内置 DNS 监听器。'));
 		o.default = '1';
 
+		o = s.taboption('dns', form.Flag, 'local_dns_hijack', _('接管路由器本机 DNS 请求'),
+			_('在 output 链将路由器本机发往 127.0.0.1 / ::1 53 端口的 UDP/TCP 解析请求重定向至核心内置 DNS 监听器，避免本机服务（订阅更新、DDNS、终端查询等）绕过核心遭受 DNS 污染。已按 routing_mark 豁免核心自身上游查询；若关闭配置覆写且自定义配置未设 routing_mark/default_mark，请勿将 127.0.0.1:53 设为上游 DNS；需保留真实 IP 的本机域名（如 DDNS / WireGuard / 直连订阅）可加入下方 Fake-IP Filter。'));
+		o.default = '0';
+		o.depends('dns_hijack', '1');
+
 		o = s.taboption('dns', form.Value, 'dns_port', _('内置 DNS 监听端口'));
 		o.datatype = 'port';
 		o.default = '1053';

@@ -401,7 +401,8 @@ has_dual_bob_optics() {
 	local dt_dir=""
 	dt_dir="$(find_pon_dt_dir || true)"
 	[ -n "$dt_dir" ] || return 1
-	[ -e "$dt_dir/zte,gpon-i2c" ] || [ -e "$dt_dir/gpon-txp-gpios" ]
+	[ -e "$dt_dir/zte,gpon-i2c" ] || [ -e "$dt_dir/gpon-txp-gpios" ] || \
+		[ -e "$dt_dir/gpon-mux-gpios" ]
 }
 
 has_symmetric_10g_optics() {
@@ -532,16 +533,29 @@ cmd_status_json() {
 	esac
 }
 
+driver_pon_mode_ready() {
+	local want_id="$1" raw="" drv_id="" drv_init=""
+
+	[ -x /usr/sbin/zte-ponctl ] || return 1
+	raw="$(/usr/sbin/zte-ponctl status --json 2>/dev/null || true)"
+	[ -n "$raw" ] || return 1
+	drv_id="$(printf '%s\n' "$raw" | sed -n 's/.*"driver":{[^}]*"mode_id":\([0-9]*\).*/\1/p' | head -n 1)"
+	drv_init="$(printf '%s\n' "$raw" | sed -n 's/.*"driver":{[^}]*"initialized":"\([01]\)".*/\1/p' | head -n 1)"
+	[ "$drv_init" = "1" ] && [ "$drv_id" = "$want_id" ]
+}
+
 sync_npu_pon_initial_mode() {
 	local mod_file="/etc/modules.d/32-zte-npu-pon"
-	local mode_id want_line cur_line
+	local mode_id want_line cur_line force_safe="${2:-0}"
 
 	[ -f "$mod_file" ] || return 0
 	mode_id="$(pon_mode_to_id "${1:-xgpon}")"
-	if [ "$mode_id" = "7" ]; then
+	if [ "$force_safe" = "1" ] || has_dual_bob_optics || [ "$mode_id" = "7" ]; then
 		want_line="npu-pon"
-	else
+	elif driver_pon_mode_ready "$mode_id"; then
 		want_line="npu-pon initial_mode=$mode_id"
+	else
+		return 0
 	fi
 	cur_line="$(head -n 1 "$mod_file" 2>/dev/null || true)"
 	if [ "$cur_line" != "$want_line" ]; then
@@ -549,6 +563,82 @@ sync_npu_pon_initial_mode() {
 			mv -f "${mod_file}.tmp" "$mod_file" ) 2>/dev/null || \
 			rm -f "${mod_file}.tmp" 2>/dev/null || true
 	fi
+}
+
+PON_UP_SUBDEVS=""
+
+snapshot_pon_subdevs_up() {
+	local pon_dev="${1:-}" p="" sub="" flags=""
+
+	[ -n "$pon_dev" ] || return 0
+	set +f
+	for p in "/sys/class/net/${pon_dev}."*; do
+		[ -e "$p" ] || continue
+		sub="${p##*/}"
+		flags="$(cat "$p/flags" 2>/dev/null || true)"
+		case "$flags" in
+			*[13579bdfBDF])
+				PON_UP_SUBDEVS="$(add_unique_word "$PON_UP_SUBDEVS" "$sub")"
+				;;
+		esac
+	done
+	set -f
+}
+
+collect_configured_pon_subdevs() {
+	local pon_dev="${1:-}" sec="" dis="" auto="" tok="" out=""
+
+	[ -n "$pon_dev" ] && [ -f /etc/config/network ] || return 0
+	for sec in $(uci -q show network 2>/dev/null | sed -n 's/^\(network\.[^.=]*\)=interface$/\1/p'); do
+		dis="$(uci -q get "$sec.disabled" 2>/dev/null || true)"
+		auto="$(uci -q get "$sec.auto" 2>/dev/null || true)"
+		if [ "$dis" = "1" ] || [ "$auto" = "0" ]; then
+			continue
+		fi
+		for tok in $(uci -q get "$sec.device" 2>/dev/null || true) $(uci -q get "$sec.ifname" 2>/dev/null || true); do
+			case "$tok" in
+				"${pon_dev}."*)
+					out="$(add_unique_word "$out" "$tok")"
+					;;
+			esac
+		done
+	done
+	printf '%s\n' "$out"
+}
+
+bring_pon_dev_and_subdevs_up() {
+	local pon_dev="${1:-}" restore_list="" sub="" p="" mflags=""
+
+	if [ -z "$pon_dev" ] || [ ! -d "/sys/class/net/$pon_dev" ]; then
+		PON_UP_SUBDEVS=""
+		return 0
+	fi
+	ip link set dev "$pon_dev" up 2>/dev/null || true
+
+	for sub in $PON_UP_SUBDEVS $(collect_configured_pon_subdevs "$pon_dev"); do
+		[ -n "$sub" ] && restore_list="$(add_unique_word "$restore_list" "$sub")"
+	done
+	set +f
+	for p in "/sys/class/net/${pon_dev}."*; do
+		[ -e "$p" ] || continue
+		sub="${p##*/}"
+		if [ -d "$p/brport" ] || [ -e "$p/master" ]; then
+			mflags="$(cat "$p/master/flags" 2>/dev/null || true)"
+			case "$mflags" in
+				""|*[13579bdfBDF])
+					restore_list="$(add_unique_word "$restore_list" "$sub")"
+					;;
+			esac
+		fi
+	done
+	set -f
+
+	PON_UP_SUBDEVS=""
+	for sub in $restore_list; do
+		if [ -d "/sys/class/net/$sub" ]; then
+			ip link set dev "$sub" up 2>/dev/null || true
+		fi
+	done
 }
 
 driver_current_pon_mode() {
@@ -610,12 +700,37 @@ apply_pon() {
 			fi
 		fi
 	fi
-	sync_npu_pon_initial_mode "$want_mode"
 	drv_mode="$(driver_current_pon_mode || true)"
 	if [ "$force_reinit" = "1" ] || { [ -n "$drv_mode" ] && [ "$drv_mode" != "$want_mode" ]; }; then
 		mode_switch=1
+		# Reset early boot module config to safe default BEFORE attempting a
+		# mode switch so an interrupted/failed switch can never brick kmodloader.
+		sync_npu_pon_initial_mode "xgpon" 1
+		sync 2>/dev/null || true
 		[ -x /etc/init.d/zte-pond ] && /etc/init.d/zte-pond stop 2>/dev/null || true
-		[ -n "$pon_dev" ] && ip link set dev "$pon_dev" down 2>/dev/null || true
+		if [ -n "$pon_dev" ]; then
+			snapshot_pon_subdevs_up "$pon_dev"
+			ip link set dev "$pon_dev" down 2>/dev/null || true
+		fi
+		if has_dual_bob_optics && [ -c /dev/zte-pon ]; then
+			/usr/sbin/zte-ponctl stop >/dev/null 2>&1 || true
+		fi
+	fi
+
+	if has_dual_bob_optics && [ "$auto_cal" = "1" ] && [ -x /usr/sbin/zte-pon-calibrate ]; then
+		if [ ! -s "$CALIB_STATE" ] || [ "$force_reinit" = "1" ] || [ "$mode_switch" = "1" ]; then
+			/usr/sbin/zte-pon-calibrate >/dev/null 2>&1 || true
+		elif grep -q '^calib_format=bin$' "$CALIB_STATE" 2>/dev/null; then
+			local want_cal_mode="xgpon" cal_req=""
+			case "$want_mode" in
+				epon|10gepon_asym|10gepon_sym) want_cal_mode="epon" ;;
+				gpon) want_cal_mode="gpon" ;;
+			esac
+			cal_req="$(sed -n 's/^calib_requested_mode=//p' "$CALIB_STATE" 2>/dev/null | head -n 1)"
+			if [ "$cal_req" != "$want_cal_mode" ]; then
+				/usr/sbin/zte-pon-calibrate >/dev/null 2>&1 || true
+			fi
+		fi
 	fi
 
 	if [ "$force_reinit" = "1" ]; then
@@ -624,22 +739,14 @@ apply_pon() {
 		/usr/sbin/zte-ponctl apply
 	fi
 
-	if [ "$auto_cal" = "1" ] && [ -x /usr/sbin/zte-pon-calibrate ]; then
+	if ! has_dual_bob_optics && [ "$auto_cal" = "1" ] && [ -x /usr/sbin/zte-pon-calibrate ]; then
 		if [ ! -s "$CALIB_STATE" ]; then
 			/usr/sbin/zte-pon-calibrate >/dev/null 2>&1 || true
 		elif grep -q '^calib_format=bin$' "$CALIB_STATE" 2>/dev/null; then
 			local want_cal_mode="gpon" cal_req=""
-			if has_gpon_i2c_bus; then
-				case "$want_mode" in
-					epon|10gepon_asym|10gepon_sym) want_cal_mode="epon" ;;
-					gpon) want_cal_mode="gpon" ;;
-					*) want_cal_mode="xgpon" ;;
-				esac
-			else
-				case "$want_mode" in
-					epon|10gepon_asym|10gepon_sym) want_cal_mode="epon" ;;
-				esac
-			fi
+			case "$want_mode" in
+				epon|10gepon_asym|10gepon_sym) want_cal_mode="epon" ;;
+			esac
 			cal_req="$(sed -n 's/^calib_requested_mode=//p' "$CALIB_STATE" 2>/dev/null | head -n 1)"
 			if [ "$cal_req" != "$want_cal_mode" ]; then
 				/usr/sbin/zte-pon-calibrate >/dev/null 2>&1 || true
@@ -647,7 +754,8 @@ apply_pon() {
 		fi
 	fi
 
-	[ -n "$pon_dev" ] && ip link set dev "$pon_dev" up 2>/dev/null || true
+	[ -n "$pon_dev" ] && bring_pon_dev_and_subdevs_up "$pon_dev"
+	sync_npu_pon_initial_mode "$want_mode" 0
 
 	if [ -n "$pon_dev" ] && [ -r "/sys/class/net/$pon_dev/address" ]; then
 		new_mac="$(cat "/sys/class/net/$pon_dev/address" 2>/dev/null || true)"
@@ -3070,13 +3178,16 @@ case "$cmd" in
 		/usr/sbin/zte-ponctl apply
 		/usr/sbin/zte-ponctl reregister
 		pon_dev="$(find_pon_netdev 2>/dev/null || true)"
-		[ -n "$pon_dev" ] && ip link set dev "$pon_dev" up 2>/dev/null || true
+		[ -n "$pon_dev" ] && bring_pon_dev_and_subdevs_up "$pon_dev"
 		printf '{"ok":true}\n'
 		;;
 	calibrate)
 		acquire_mgr_lock
 		wait_for_driver || fail "/dev/zte-pon is not ready"
 		/usr/sbin/zte-ponctl recalibrate >/dev/null
+		if has_dual_bob_optics; then
+			/usr/sbin/zte-ponctl apply >/dev/null 2>&1 || true
+		fi
 		printf '{"ok":true}\n'
 		;;
 	sync-factory)

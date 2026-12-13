@@ -207,6 +207,9 @@ bool zte_parse_sn_8b(const char *s, uint8_t sn8[8]);
 bool zte_parse_mac_str(const char *s, uint8_t mac[6]);
 bool zte_is_calib_lock_active(void);
 int zte_find_pon_i2c_bus(void);
+int zte_find_gpon_i2c_bus(void);
+int zte_detect_active_pon_mode(const char *pon_cfg_path);
+int zte_find_active_pon_i2c_bus(int mode_hint);
 bool zte_read_bosa_ddm_raw(int bus_override, uint8_t a2_60[10], int *bus_out);
 
 /* Mode / tuning helpers */

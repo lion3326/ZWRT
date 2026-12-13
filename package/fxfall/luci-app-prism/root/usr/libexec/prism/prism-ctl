@@ -352,6 +352,7 @@ load_uci_cfg() {
 	config_get CFG_MIXED_PORT config mixed_port "7890"
 	config_get CFG_DNS_PORT config dns_port "1053"
 	config_get CFG_DNS_HIJACK config dns_hijack "1"
+	config_get CFG_LOCAL_DNS_HIJACK config local_dns_hijack "0"
 	config_get CFG_CTRL_PORT config ctrl_port "9090"
 	config_get CFG_CTRL_SECRET config ctrl_secret ""
 	config_get CFG_ROUTING_MARK config routing_mark "1639"
@@ -680,6 +681,11 @@ collect_acl_rule_cb() {
 								ACL_NPU_IP_CNT=$((ACL_NPU_IP_CNT + 1))
 								;;
 						esac
+					else
+						case ",$ACL_NPU_IPS," in
+							*,"$ACL_NORM_NFT",*) ;;
+							*) ACL_NPU_IP_OVERFLOW=1 ;;
+						esac
 					fi
 				fi
 				ACL_LAN_CNT=$((ACL_LAN_CNT + 1))
@@ -714,6 +720,10 @@ collect_acl_state() {
 	ACL_WAN_V6_YAML=""
 	ACL_NPU_IPS=""
 	ACL_NPU_IP_CNT=0
+	ACL_NPU_IP_OVERFLOW=0
+	ACL_NPU_MACS=""
+	ACL_NPU_MAC_CNT=0
+	ACL_NPU_MAC_OVERFLOW=0
 	ACL_LAN_CNT=0
 	ACL_WAN_CNT=0
 	ACL_EFF_LAN_MODE="disabled"
@@ -727,6 +737,17 @@ collect_acl_state() {
 			[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f])
 				mac_lc="$(printf '%s' "$m" | tr 'A-F' 'a-f')"
 				ACL_LAN_MAC="$(append_acl_unique_csv "$ACL_LAN_MAC" "$mac_lc")"
+				case ",$ACL_NPU_MACS," in
+					*,"$mac_lc",*) ;;
+					*)
+						if [ "$ACL_NPU_MAC_CNT" -lt 16 ]; then
+							ACL_NPU_MACS="${ACL_NPU_MACS:+$ACL_NPU_MACS,}$mac_lc"
+							ACL_NPU_MAC_CNT=$((ACL_NPU_MAC_CNT + 1))
+						else
+							ACL_NPU_MAC_OVERFLOW=1
+						fi
+						;;
+				esac
 				ACL_LAN_CNT=$((ACL_LAN_CNT + 1))
 				;;
 		esac
@@ -738,10 +759,17 @@ collect_acl_state() {
 				ACL_LAN_V6="$(append_acl_unique_csv "$ACL_LAN_V6" "$ACL_NORM_NFT")"
 			else
 				ACL_LAN_V4="$(append_acl_unique_csv "$ACL_LAN_V4" "$ACL_NORM_NFT")"
-				if [ "$ACL_NPU_IP_CNT" -lt 16 ]; then
-					ACL_NPU_IPS="${ACL_NPU_IPS:+$ACL_NPU_IPS,}$ACL_NORM_NFT"
-					ACL_NPU_IP_CNT=$((ACL_NPU_IP_CNT + 1))
-				fi
+				case ",$ACL_NPU_IPS," in
+					*,"$ACL_NORM_NFT",*) ;;
+					*)
+						if [ "$ACL_NPU_IP_CNT" -lt 16 ]; then
+							ACL_NPU_IPS="${ACL_NPU_IPS:+$ACL_NPU_IPS,}$ACL_NORM_NFT"
+							ACL_NPU_IP_CNT=$((ACL_NPU_IP_CNT + 1))
+						else
+							ACL_NPU_IP_OVERFLOW=1
+						fi
+						;;
+				esac
 			fi
 			ACL_LAN_CNT=$((ACL_LAN_CNT + 1))
 		fi
@@ -2198,6 +2226,19 @@ emit_prism_nft_file() {
 			printf '\t\tudp dport 53 redirect to :%s\n' "$CFG_DNS_PORT"
 			printf '\t\ttcp dport 53 redirect to :%s\n' "$CFG_DNS_PORT"
 			printf '\t}\n'
+			if [ "$CFG_LOCAL_DNS_HIJACK" = "1" ] && [ -n "$CFG_DNS_PORT" ] && [ "$CFG_DNS_PORT" != "53" ]; then
+				printf '\tchain output_dns {\n\t\ttype nat hook output priority dstnat; policy accept;\n'
+				if [ -n "$CFG_ROUTING_MARK" ] && [ "$CFG_ROUTING_MARK" != "0" ]; then
+					printf '\t\tmeta mark %s return\n' "$CFG_ROUTING_MARK"
+				fi
+				printf '\t\tip daddr 127.0.0.1 udp dport 53 redirect to :%s\n' "$CFG_DNS_PORT"
+				printf '\t\tip daddr 127.0.0.1 tcp dport 53 redirect to :%s\n' "$CFG_DNS_PORT"
+				if [ "$CFG_IPV6" = "1" ]; then
+					printf '\t\tip6 daddr ::1 udp dport 53 redirect to :%s\n' "$CFG_DNS_PORT"
+					printf '\t\tip6 daddr ::1 tcp dport 53 redirect to :%s\n' "$CFG_DNS_PORT"
+				fi
+				printf '\t}\n'
+			fi
 		fi
 
 		printf '\tchain forward {\n\t\ttype filter hook forward priority filter - 5; policy accept;\n'
@@ -2224,14 +2265,27 @@ build_and_apply_firewall() {
 	ensure_fw4_include_entry
 	collect_acl_state
 	local nft_file="$RUNTIME_DIR/prism.nft"
-	local lan_devs primary_lan tcp_ports="" udp_ports="" npu_ports="" npu_ips=""
+	local lan_devs primary_lan tcp_ports="" udp_ports="" npu_ports="" npu_ips="" npu_macs=""
+	local npu_acl_mode="blacklist" npu_acl_unsupported=0 npu_acl_reason=""
 	local proxy_tcp_dports="" proxy_udp_dports="" dport_filter_active=0
 	local npu_port_cnt=0
 	lan_devs="$(resolve_lan_devs)"
 	primary_lan="$(printf '%s\n' "$lan_devs" | awk '{print $1}')"
 
-	if [ "$ACL_EFF_LAN_MODE" = "blacklist" ] && [ -n "$ACL_NPU_IPS" ]; then
+	if [ "$ACL_EFF_LAN_MODE" = "blacklist" ] || [ "$ACL_EFF_LAN_MODE" = "whitelist" ]; then
+		npu_acl_mode="$ACL_EFF_LAN_MODE"
 		npu_ips="$ACL_NPU_IPS"
+		npu_macs="$ACL_NPU_MACS"
+		if [ "${ACL_NPU_IP_OVERFLOW:-0}" = "1" ]; then
+			npu_acl_unsupported=1
+			npu_acl_reason="ip_overflow>16"
+		elif [ "${ACL_NPU_MAC_OVERFLOW:-0}" = "1" ]; then
+			npu_acl_unsupported=1
+			npu_acl_reason="mac_overflow>16"
+		elif [ -n "$ACL_LAN_V6" ]; then
+			npu_acl_unsupported=1
+			npu_acl_reason="ipv6_lan_acl"
+		fi
 	fi
 
 	if [ "$CFG_BYPASS_QUIC" = "1" ]; then
@@ -2418,27 +2472,49 @@ build_and_apply_firewall() {
 			''|*[!A-Za-z0-9._-]*) ;;
 			*) [ "${#primary_lan}" -lt 16 ] && lan_arg=" lan=$primary_lan" ;;
 		esac
-		npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=%s' \
-			"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "${CFG_FAKE6:-fc00::/18}" \
-			"${eff_npu_ports:-none}" "${npu_ips:-none}")"
-		if [ "${#npu_cmd}" -gt 500 ]; then
-			npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=none' \
-				"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "${CFG_FAKE6:-fc00::/18}" \
-				"${eff_npu_ports:-none}")"
-		fi
-		if [ "${#npu_cmd}" -gt 500 ]; then
-			local fb_ports="none"
-			[ "$eff_mode" = "hybrid" ] && fb_ports="tcp:1-65535"
-			npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=none' \
-				"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "${CFG_FAKE6:-fc00::/18}" "$fb_ports")"
-		fi
-		if npu_tun_write "$npu_cmd"; then
-			log_msg "NPU direct-TUN offload armed on $CFG_TUN_DEV (mode=$eff_mode)"
+		if [ "$npu_acl_unsupported" = "1" ]; then
+			npu_tun_write "enable=0 bypass_ports=none bypass_ips=none acl_mode=blacklist acl_macs=none" || \
+				npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
+			log_msg "warn: NPU direct-TUN offload disabled for LAN ACL ($ACL_EFF_LAN_MODE, reason=$npu_acl_reason); falling back to nftables"
 		else
-			log_msg "warn: failed to arm NPU direct-TUN offload on $CFG_TUN_DEV"
+			npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=%s acl_mode=%s acl_macs=%s' \
+				"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "${CFG_FAKE6:-fc00::/18}" \
+				"${eff_npu_ports:-none}" "${npu_ips:-none}" "$npu_acl_mode" "${npu_macs:-none}")"
+			if [ "${#npu_cmd}" -gt 980 ]; then
+				if [ "$ACL_EFF_LAN_MODE" != "disabled" ]; then
+					npu_tun_write "enable=0 bypass_ports=none bypass_ips=none acl_mode=blacklist acl_macs=none" || \
+						npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
+					log_msg "warn: NPU direct-TUN offload disabled because ACL command exceeds 980 bytes; falling back to nftables"
+					npu_cmd=""
+				else
+					local fb_ports="none"
+					[ "$eff_mode" = "hybrid" ] && fb_ports="tcp:1-65535"
+					npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=none acl_mode=blacklist acl_macs=none' \
+						"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "${CFG_FAKE6:-fc00::/18}" "$fb_ports")"
+				fi
+			fi
+			if [ -n "$npu_cmd" ]; then
+				if npu_tun_write "$npu_cmd"; then
+					log_msg "NPU direct-TUN offload armed on $CFG_TUN_DEV (mode=$eff_mode acl=$npu_acl_mode)"
+				elif [ "$ACL_EFF_LAN_MODE" = "disabled" ] || { [ "$ACL_EFF_LAN_MODE" = "blacklist" ] && [ -z "$npu_macs" ]; }; then
+					local legacy_cmd
+					legacy_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=%s' \
+						"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "${CFG_FAKE6:-fc00::/18}" \
+						"${eff_npu_ports:-none}" "${npu_ips:-none}")"
+					if [ "${#legacy_cmd}" -le 500 ] && npu_tun_write "$legacy_cmd"; then
+						log_msg "NPU direct-TUN offload armed on $CFG_TUN_DEV (mode=$eff_mode legacy-sysfs)"
+					else
+						log_msg "warn: failed to arm NPU direct-TUN offload on $CFG_TUN_DEV"
+					fi
+				else
+					npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
+					log_msg "warn: kernel npu_tun rejected acl_mode/acl_macs; disabling NPU direct-TUN offload to preserve LAN ACL ($ACL_EFF_LAN_MODE)"
+				fi
+			fi
 		fi
 	else
-		npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
+		npu_tun_write "enable=0 bypass_ports=none bypass_ips=none acl_mode=blacklist acl_macs=none" || \
+			npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
 	fi
 
 	clear_last_error
@@ -4230,10 +4306,10 @@ cmd_download_ui() {
 cmd_diag() {
 	load_uci_cfg
 	printf '=== Prism Runtime Diagnostics ===\n'
-	printf 'UCI enabled=%s core_type=%s mode=%s tun=%s stack=%s (eff=%s) ctrl_port=%s override=%s\n' \
+	printf 'UCI enabled=%s core_type=%s mode=%s tun=%s stack=%s (eff=%s) ctrl_port=%s override=%s dns_hijack=%s local_dns_hijack=%s\n' \
 		"$CFG_ENABLED" "$CFG_CORE_TYPE" "$CFG_MODE" "$CFG_TUN_DEV" "$CFG_TUN_STACK" \
 		"$(cat "$RUNTIME_DIR/effective_stack" 2>/dev/null || printf '%s' "$CFG_TUN_STACK")" \
-		"$CFG_CTRL_PORT" "$CFG_OVERRIDE"
+		"$CFG_CTRL_PORT" "$CFG_OVERRIDE" "$CFG_DNS_HIJACK" "$CFG_LOCAL_DNS_HIJACK"
 	printf 'Active profile: %s\n' "$CFG_PROFILE"
 	printf 'Core bin: %s\n' "$(resolve_core_bin || echo 'NOT FOUND')"
 	printf 'Core PID: %s\n' "$(prism_core_pids | tr '\n' ' ' || echo 'NONE')"
@@ -4254,7 +4330,7 @@ cmd_diag() {
 	ip rule list 2>&1 | grep -E "lookup $RT_TABLE|pref $RT_PREF" || echo '(none)'
 	printf '\n--- nftables table inet prism ---\n'
 	if nft_table_exists prism; then
-		nft -t list table inet prism 2>&1 | head -n 56
+		nft -t list table inet prism 2>&1 | head -n 64
 		printf 'dynamic_direct_v4 elements: %s\n' "$(nft list set inet prism dynamic_direct_v4 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | wc -l | tr -d ' ')"
 		printf 'dynamic_direct_v6 elements: %s\n' "$(nft list set inet prism dynamic_direct_v6 2>/dev/null | grep -oE 'timeout [0-9]+' | wc -l | tr -d ' ')"
 	else

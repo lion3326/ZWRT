@@ -2,7 +2,7 @@
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
-#include "zte_core.h"
+#include "sqm_ctl_internal.h"
 
 #include <ctype.h>
 #include <errno.h>

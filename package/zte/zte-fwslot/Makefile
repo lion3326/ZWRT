@@ -2,8 +2,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-fwslot
-PKG_RELEASE:=5
-PKG_FILE_DEPENDS:=$(CURDIR)/files
+PKG_RELEASE:=6
+PKG_FILE_DEPENDS:=$(CURDIR)/files $(CURDIR)/src
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -12,13 +12,13 @@ define Package/zte-fwslot
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=ZTE SR1010 firmware slot flasher & board helpers
-  DEPENDS:=@TARGET_zte +zte-core
+  DEPENDS:=@TARGET_zte
 endef
 
 define Package/zte-fwslot/description
-  Flash vendor-format upgrade packages to SR1010 firmware slots (dual-slot
-  inactive flash or single-slot kernel flash), select which slot the vendor
-  bootloader starts, and drive the SR1010 body status LED.
+  Standalone native C11 tool (/usr/sbin/zte-fwslot) to flash vendor-format
+  upgrade packages to SR1010 firmware slots, select active boot slot, and
+  drive the SR1010 body status LED.
 endef
 
 define Package/zte-fwslot/conffiles
@@ -39,14 +39,22 @@ define Package/zte-sr1010-shared-overlay/description
 endef
 
 define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+	$(CP) ./src/* $(PKG_BUILD_DIR)/
 endef
 
 define Build/Compile
+	$(MAKE) -C $(PKG_BUILD_DIR) \
+		CC="$(TARGET_CC)" \
+		LD_CC="$(TARGET_CC)" \
+		CFLAGS="$(TARGET_CFLAGS)" \
+		CPPFLAGS="$(TARGET_CPPFLAGS)" \
+		LDFLAGS="$(TARGET_LDFLAGS)"
 endef
 
 define Package/zte-fwslot/install
 	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d $(1)/etc/uci-defaults $(1)/usr/sbin
-	$(LN) zte-core $(1)/usr/sbin/zte-fwslot
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zte-fwslot $(1)/usr/sbin/zte-fwslot
 	$(INSTALL_CONF) ./files/sr1010-netled.config $(1)/etc/config/sr1010-netled
 	$(INSTALL_BIN) ./files/sr1010-netled.init $(1)/etc/init.d/sr1010-netled
 	$(INSTALL_BIN) ./files/99-sr1010-netled $(1)/etc/uci-defaults/99-sr1010-netled

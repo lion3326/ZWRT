@@ -1735,7 +1735,7 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT NPU core headers and ABI contracts
 +#endif
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-offload-debug.h
-@@ -0,0 +1,586 @@
+@@ -0,0 +1,600 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Included after the translator helpers; owns no independent flow state. */
 +#ifdef CONFIG_DEBUG_FS
@@ -2136,7 +2136,9 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT NPU core headers and ABI contracts
 +
 +	if (!capable(CAP_NET_ADMIN))
 +		return -EPERM;
-+	if (!count || count >= sizeof(text))
++	if (!count)
++		return 0;
++	if (count >= sizeof(text))
 +		return -E2BIG;
 +	if (copy_from_user(text, buf, count))
 +		return -EFAULT;
@@ -2144,6 +2146,18 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT NPU core headers and ABI contracts
 +		return -EINVAL;
 +	text[count] = '\0';
 +	mutex_lock(&s->lock);
++	/*
++	 * TTY line-buffered echo/printf often emits writev(["cmd", "\n"])
++	 * across two .write() calls on the same open fd. Ignore a trailing
++	 * whitespace-only chunk when s->output already holds a prior result.
++	 */
++	if (!*skip_spaces(text)) {
++		if (!s->used) {
++			ret = -EINVAL;
++			goto error;
++		}
++		goto done;
++	}
 +	s->used = 0;
 +	ret = zx279133_diag_parse(text, &r);
 +	if (ret)

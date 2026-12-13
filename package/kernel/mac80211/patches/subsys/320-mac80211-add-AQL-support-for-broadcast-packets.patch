@@ -136,7 +136,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  		spin_unlock_irqrestore(&local->ack_status_lock, flags);
  
  		if (id >= 0) {
-@@ -4032,20 +4032,20 @@ begin:
+@@ -4032,20 +4032,21 @@ begin:
  encap_out:
  	info->control.vif = vif;
  
@@ -160,14 +160,15 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 +			return skb;
 +
 +		airtime = ieee80211_info_set_tx_time_est(info, airtime);
-+		info->tx_time_mc = !tx.sta;
++		info->tx_time_mc = !txq->sta;
++		skb_set_queue_mapping(skb, txq->ac);
 +		ieee80211_sta_update_pending_airtime(local, tx.sta, txq->ac,
 +						     airtime, false,
 +						     info->tx_time_mc);
  	}
  
  	return skb;
-@@ -4097,6 +4097,7 @@ struct ieee80211_txq *ieee80211_next_txq
+@@ -4097,6 +4098,7 @@ struct ieee80211_txq *ieee80211_next_txq
  	struct ieee80211_txq *ret = NULL;
  	struct txq_info *txqi = NULL, *head = NULL;
  	bool found_eligible_txq = false;
@@ -175,7 +176,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  
  	spin_lock_bh(&local->active_txq_lock[ac]);
  
-@@ -4120,26 +4121,26 @@ struct ieee80211_txq *ieee80211_next_txq
+@@ -4120,26 +4122,26 @@ struct ieee80211_txq *ieee80211_next_txq
  	if (!head)
  		head = txqi;
  
@@ -214,7 +215,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  	if (txqi->schedule_round == local->schedule_round[ac])
  		goto out;
  
-@@ -4206,7 +4207,8 @@ bool ieee80211_txq_airtime_check(struct
+@@ -4206,7 +4208,8 @@ bool ieee80211_txq_airtime_check(struct
  		return true;
  
  	if (!txq->sta)
@@ -224,7 +225,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  
  	if (unlikely(txq->tid == IEEE80211_NUM_TIDS))
  		return true;
-@@ -4255,15 +4257,15 @@ bool ieee80211_txq_may_transmit(struct i
+@@ -4255,15 +4258,15 @@ bool ieee80211_txq_may_transmit(struct i
  
  	spin_lock_bh(&local->active_txq_lock[ac]);
  

@@ -3,6 +3,7 @@ name: ZWRT Patch & Board Gate
 on:
   push:
     branches:
+      - next
       - master
     paths:
       - 'target/linux/zte/**'
@@ -16,6 +17,7 @@ on:
       - '.github/workflows/zwrt-ci-gate.yml'
   pull_request:
     branches:
+      - next
       - master
   workflow_dispatch:
 

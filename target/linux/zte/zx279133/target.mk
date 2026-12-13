@@ -17,6 +17,9 @@ DEFAULT_PACKAGES += \
 	kmod-zte-npu \
 	kmod-npu-tun \
 	kmod-zte-fnoffload \
+	zte-core \
+	zte-client-limits \
+	zte-wan-ports \
 	kmod-nf-flow \
 	kmod-nft-offload \
 	kmod-nft-compat \

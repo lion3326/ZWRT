@@ -6,7 +6,7 @@ so hardware offload hosts can resynchronize bridge unicast entries safely.
 
 --- a/include/linux/if_bridge.h
 +++ b/include/linux/if_bridge.h
-@@ -202,14 +202,31 @@
+@@ -202,14 +202,55 @@
  #endif
  
  #if IS_ENABLED(CONFIG_BRIDGE)
@@ -28,7 +28,32 @@ so hardware offload hosts can resynchronize bridge unicast entries safely.
  u8 br_port_get_stp_state(const struct net_device *dev);
 +u8 br_port_get_stp_state_rcu(const struct net_device *dev);
  clock_t br_get_ageing_time(const struct net_device *br_dev);
- #else
+-#else
++
++#define BR_MDB_SNAPSHOT_MAX_PORTS	16
++
++struct br_mdb_snapshot_entry {
++	struct br_ip addr;
++	bool host_joined;
++	bool has_src_filter;
++	bool port_overflow;
++	u8 port_count;
++	int port_ifindexes[BR_MDB_SNAPSHOT_MAX_PORTS];
++};
++
++#if IS_ENABLED(CONFIG_BRIDGE_IGMP_SNOOPING)
++int br_mdb_snapshot(const struct net_device *br_dev,
++		    struct br_mdb_snapshot_entry *entries,
++		    unsigned int max_entries);
++#else
++static inline int br_mdb_snapshot(const struct net_device *br_dev,
++				  struct br_mdb_snapshot_entry *entries,
++				  unsigned int max_entries)
++{
++	return 0;
++}
++#endif
++#else
 +struct notifier_block;
 +static inline int br_fdb_replay(const struct net_device *br_dev,
 +				struct notifier_block *nb)
@@ -38,7 +63,7 @@ so hardware offload hosts can resynchronize bridge unicast entries safely.
  static inline struct net_device *
  br_fdb_find_port(const struct net_device *br_dev,
  		 const unsigned char *addr,
-@@ -233,6 +250,11 @@
+@@ -233,10 +274,33 @@
  	return BR_STATE_DISABLED;
  }
  
@@ -50,6 +75,31 @@ so hardware offload hosts can resynchronize bridge unicast entries safely.
  static inline clock_t br_get_ageing_time(const struct net_device *br_dev)
  {
  	return 0;
+ }
+-#endif
+-
+-#endif
++
++#define BR_MDB_SNAPSHOT_MAX_PORTS	16
++
++struct br_mdb_snapshot_entry {
++	struct br_ip addr;
++	bool host_joined;
++	bool has_src_filter;
++	bool port_overflow;
++	u8 port_count;
++	int port_ifindexes[BR_MDB_SNAPSHOT_MAX_PORTS];
++};
++
++static inline int br_mdb_snapshot(const struct net_device *br_dev,
++				  struct br_mdb_snapshot_entry *entries,
++				  unsigned int max_entries)
++{
++	return 0;
++}
++#endif
++
++#endif
 --- a/net/bridge/br_stp.c
 +++ b/net/bridge/br_stp.c
 @@ -83,6 +83,14 @@
@@ -83,3 +133,58 @@ so hardware offload hosts can resynchronize bridge unicast entries safely.
  
  static int br_switchdev_vlan_attr_replay(struct net_device *br_dev,
  					 const void *ctx,
+--- a/net/bridge/br_mdb.c
++++ b/net/bridge/br_mdb.c
+@@ -1732,3 +1732,52 @@
+ 	spin_unlock_bh(&br->multicast_lock);
+ 	return err;
+ }
++
++int br_mdb_snapshot(const struct net_device *br_dev,
++		    struct br_mdb_snapshot_entry *entries,
++		    unsigned int max_entries)
++{
++	const struct net_bridge *br;
++	struct net_bridge_mdb_entry *mp;
++	unsigned int count = 0;
++
++	if (!br_dev || !netif_is_bridge_master(br_dev))
++		return -EINVAL;
++	if (!entries || !max_entries)
++		return 0;
++
++	br = netdev_priv(br_dev);
++	rcu_read_lock();
++	hlist_for_each_entry_rcu(mp, &br->mdb_list, mdb_node) {
++		struct net_bridge_port_group *p;
++		struct net_bridge_port_group __rcu **pp;
++		struct br_mdb_snapshot_entry *out;
++
++		if (count >= max_entries)
++			break;
++
++		out = &entries[count];
++		memset(out, 0, sizeof(*out));
++		out->addr = mp->addr;
++		out->host_joined = mp->host_joined;
++
++		for (pp = &mp->ports; (p = rcu_dereference(*pp)) != NULL;
++		     pp = &p->next) {
++			if (!p->key.port || !p->key.port->dev)
++				continue;
++			if (p->filter_mode == MCAST_INCLUDE ||
++			    !hlist_empty(&p->src_list))
++				out->has_src_filter = true;
++			if (out->port_count < BR_MDB_SNAPSHOT_MAX_PORTS)
++				out->port_ifindexes[out->port_count++] =
++					p->key.port->dev->ifindex;
++			else
++				out->port_overflow = true;
++		}
++		count++;
++	}
++	rcu_read_unlock();
++
++	return (int)count;
++}
++EXPORT_SYMBOL_GPL(br_mdb_snapshot);

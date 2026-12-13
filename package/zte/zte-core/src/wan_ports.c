@@ -250,7 +250,7 @@ static bool dt_uses_smac0(void)
 				if (ne->d_name[0] == '.')
 					continue;
 				if (!read_driver_basename(ne->d_name, drv, sizeof(drv)) ||
-				    strcmp(drv, "zx279133-sg351-ge") != 0)
+				    (strcmp(drv, "zx279133-ge") != 0 && strcmp(drv, "zx279133-sg351-ge") != 0))
 					continue;
 				snprintf(ofp, sizeof(ofp),
 					 "/sys/class/net/%s/device/of_node", ne->d_name);
@@ -377,11 +377,37 @@ bool zc_is_usb_wan_ifname(const char *ifname)
 	return is_usb_wan_netdev(ifname, drv);
 }
 
+static bool is_companion_internal_netdev(const char *ifname)
+{
+	char rel[384], label[32] = "eth0";
+	FILE *fp;
+
+	if (!ifname || !*ifname)
+		return false;
+	if (strcmp(ifname, "mini-olt") == 0 || strcmp(ifname, "fttr0") == 0)
+		return true;
+	if (!path_exists_rel("/proc/device-tree/soc/ethernet@19000000/zte,companion-lan"))
+		return false;
+	fp = fopen(zc_rel_path("/proc/device-tree/soc/ethernet@19000000/label",
+			       rel, sizeof(rel)), "rb");
+	if (fp) {
+		size_t n = fread(label, 1, sizeof(label) - 1U, fp);
+
+		fclose(fp);
+		if (n > 0)
+			label[n] = '\0';
+		else
+			snprintf(label, sizeof(label), "eth0");
+	}
+	return strcmp(ifname, label) == 0;
+}
+
 static bool is_eligible_wan_port(const char *ifname, bool is_dsa)
 {
 	char net_p[256], br_p[256], brport_p[256], dsa_p[256], drv[64];
 
-	if (!ifname || !*ifname || strcmp(ifname, "lo") == 0)
+	if (!ifname || !*ifname || strcmp(ifname, "lo") == 0 ||
+	    is_companion_internal_netdev(ifname))
 		return false;
 	snprintf(net_p, sizeof(net_p), "/sys/class/net/%s", ifname);
 	if (!path_exists_rel(net_p))
@@ -401,6 +427,7 @@ static bool is_eligible_wan_port(const char *ifname, bool is_dsa)
 
 	if (strcmp(drv, "zx279133-pon") == 0 ||
 	    strcmp(drv, "zx279133-eth") == 0 ||
+	    strcmp(drv, "zx279133-ge") == 0 ||
 	    strcmp(drv, "zx279133-sg351-ge") == 0)
 		return true;
 

@@ -162,7 +162,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +#endif /* __ZX279051_FULLMASK_H */
 --- /dev/null
 +++ b/drivers/net/phy/zx279051.c
-@@ -0,0 +1,857 @@
+@@ -0,0 +1,896 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -467,7 +467,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +#define ZX279051_APB_PROFILE_COMMIT	1025
 +#define ZX279051_APB_STABLE_STATUS	204
 +#define ZX279051_APB_STABLE		BIT(2)
-+#define ZX279051_APB_XPCS_POWER		0x400c
++#define ZX279051_APB_XPCS_POWER		0x400c0000U
 +#define ZX279051_APB_XPCS_POWER_ON	0x0440
 +#define ZX279051_APB_XPCS_POWER_OFF	0x0c40
 +#define ZX279051_STABLE_RETRIES		20
@@ -744,6 +744,34 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +	return ret;
 +}
 +
++static void zx279051_host_teardown(struct phy_device *phydev)
++{
++	struct zx279051_priv *priv = phydev->priv;
++
++	if (priv->host_interface == PHY_INTERFACE_MODE_NA)
++		return;
++
++	/*
++	 * Mirror OEM plat_132.ko:phy_zxic_051_phy_uni_check() by gating the
++	 * Uni-side SerDes off on link drop so reconnect always performs a
++	 * clean bring-up and re-synchronises the MAC / companion switch.
++	 */
++	zx279051_apb_write(phydev, ZX279051_APB_PROFILE_GATE,
++			   ZX279051_APB_PROFILE_START);
++	priv->host_interface = PHY_INTERFACE_MODE_NA;
++	priv->host_speed_code = ~0U;
++	priv->nbaset_retry_done = false;
++}
++
++static int zx279051_suspend(struct phy_device *phydev)
++{
++	struct zx279051_priv *priv = phydev->priv;
++
++	zx279051_host_teardown(phydev);
++	priv->nbaset_retry_done = false;
++	return genphy_suspend(phydev);
++}
++
 +/*
 + * Vendor phy_zxic_051_set_linkmode() selects the highest line speed in
 + * PMA/PMD control 1, selects duplex in BMCR, then restarts AN through MMD7.
@@ -941,15 +969,33 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +	phydev->asym_pause = 0;
 +	linkmode_zero(phydev->lp_advertising);
 +
-+	if (!phydev->link)
++	if (!phydev->link) {
++		zx279051_host_teardown(phydev);
 +		return 0;
++	}
 +
 +	speed_code = FIELD_GET(ZX279051_GE_SPEED, status);
 +	if (speed_code > 6)
 +		return -EINVAL;
 +
++	/*
++	 * The first fallback may omit the partner's 2.5G ability bit. Restart
++	 * copper autoneg before bringing up the host-side SerDes and keep
++	 * phydev->link = 0 while retrying so the MAC / companion switch does
++	 * not race against an active AN teardown or cache a stale SGMII link.
++	 */
++	if (phydev->autoneg == AUTONEG_ENABLE && speed_code != 6 &&
++	    !priv->nbaset_retry_done &&
++	    linkmode_test_bit(ETHTOOL_LINK_MODE_2500baseT_Full_BIT,
++			      phydev->advertising)) {
++		priv->nbaset_retry_done = true;
++		phydev->link = 0;
++		phydev->autoneg_complete = 0;
++		return zx279051_set_linkmode(phydev);
++	}
++
 +	interface = speed_code == 6 ? PHY_INTERFACE_MODE_2500BASEX :
-+					    PHY_INTERFACE_MODE_SGMII;
++				      PHY_INTERFACE_MODE_SGMII;
 +	if (priv->host_interface != interface ||
 +	    priv->host_speed_code != speed_code) {
 +		ret = zx279051_host_bringup(phydev);
@@ -983,13 +1029,6 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +		ret = zx279051_read_lpa(phydev);
 +		if (ret)
 +			return ret;
-+		/* The first fallback may omit the partner's 2.5G ability bit. */
-+		if (speed_code != 6 && !priv->nbaset_retry_done &&
-+		    linkmode_test_bit(ETHTOOL_LINK_MODE_2500baseT_Full_BIT,
-+				      phydev->advertising)) {
-+			priv->nbaset_retry_done = true;
-+			return zx279051_set_linkmode(phydev);
-+		}
 +		phy_resolve_aneg_pause(phydev);
 +	}
 +
@@ -1006,7 +1045,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +		.get_features	= zx279051_get_features,
 +		.config_aneg	= zx279051_config_aneg,
 +		.read_status	= zx279051_read_status,
-+		.suspend	= genphy_suspend,
++		.suspend	= zx279051_suspend,
 +		.resume		= genphy_resume,
 +	},
 +};

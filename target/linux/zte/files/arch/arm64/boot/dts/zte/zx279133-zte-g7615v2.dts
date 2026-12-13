@@ -23,11 +23,17 @@
  *                0x01700000..0x02700000  kernel         16 MiB (bare FIT at OEM kernel1 start)
  *                0x02700000..0x0ff00000  ubi           216 MiB (linux,ubi: rootfs + rootfs_data)
  *                0x0ff00000..0x10000000  bbt_reserved    1 MiB (RO, excluded by OEM plugin_data)
- *  - Ethernet: 1x 2.5GbE Realtek RTL8226B / RTL8221B (C45 @ MDIO0 PHY 1 -> XMAC0/XPCS0,
- *              rlt8226b.ko .data+0x0 hDevice = 0x1_00000000, plat_132.ko
- *              xmac_phy_id = 0x01010101 -> lan1; if an alternate BOM batch ships
- *              ZTE ZX279051 [kmodule/zx279051.ko, MMD 7.2 = 0x84b9], switch
- *              ethernet-phy@1 compatible to "ethernet-phy-id0000.84b9")
+ *  - Ethernet: 1x 2.5GbE Realtek RTL8226B / RTL8221B (C45 @ MDIO0 PHY 1,
+ *              PHY_RST = GPIO16 / gpio1.0 on p1-1, active-low), attached to
+ *              XMAC3/SerDes3 (2500BASE-X) on the ZX279201 companion switch
+ *              (reached over SSP0 in spi-cpha mode 1 with split 4B writes and
+ *              12 us inter-frame gap, matching OEM peripheral.ko + plat_132.ko
+ *              xmac_rlt_phy_init @ 0x234c4 / product_201_xmac_init @ 0x23684).
+ *              SoC XMAC0/XPCS0/uni_serdes links to ZX279201 over 10GBASE-R
+ *              with hardware 0x0703 tagging (UNI 57, PPU zfp-x2g5 offload).
+ *              If an alternate BOM ships ZTE ZX279051 (zx279051.ko, MMD 7.2 =
+ *              0x84b9), switch ethernet-phy@1 compatible to
+ *              "ethernet-phy-id0000.84b9".
  *              3x 1GbE internal GE PHYs 0xb..0xd (@ MDIO0 -> SMAC1..3 -> lan2..lan4)
  *  - Upstream PON: Multi-protocol (XG-PON / GPON / XGS-PON / 1G-EPON / 10G-EPON) &
  *              multi-BOSA adaptive optical interface on inherited &pon_i2c
@@ -43,16 +49,17 @@
  *  - Wi-Fi:    MediaTek MT7916 Wi-Fi 6 DBDC (4 KiB 0x7916 caldata in "wlan"
  *              extracted read-only by zte-wlan-caldata for mt76; dual PCIe0/1
  *              HIFs & 32 MiB WOE offload window @ 0x93000000 enabled).
- *  - Unadapted subsystems:
- *              * FTTR downstream optical port (OEM netdev "mini-olt" via external
- *                FPGA + UX3326 / TSO40421 / TSO40201 on I2C1 and internal switch
- *                PORT2MINIOLT) and VoIP POTS (tdm.ko / voip_codec.ko / dsp_dev.ko):
- *                no open-source drivers in ZWRT; omitted without placeholder bindings.
- *              * Front-panel LEDs: all 11 GPIO LEDs probed on real hardware
- *                (power=gpio1.13, wps=gpio0.5, usb=gpio0.13, wlan=gpio1.6,
- *                phone=gpio1.10, los=gpio1.11, pon=gpio1.12, lan1..4=gpio4.2..5,
- *                all active-low). Note p2-0 = gpio1.13 is the power LED, so
- *                &mdio1 (p2-0/p2-1) MUST stay disabled on G7615V2.
+ *  - Additional hardware notes:
+ *              * FTTR downstream optical port (ZX279201 mini-OLT + UX3326 BoB
+ *                with bob_ux3326.bin on I2C1 p0-8/p0-9 & reset ZX279201 GPIO 6)
+ *                and VoIP POTS (tdm.ko / voip_codec.ko / dsp_dev.ko).
+ *              * Front-panel LEDs: all 11 active-low GPIO LEDs probed on real
+ *                hardware (power=gpio1.13, wps=gpio0.5, usb=gpio0.13,
+ *                wlan=gpio1.6, phone=gpio1.10, los=gpio1.11, pon=gpio1.12,
+ *                lan1..4=gpio4.2..5; note some BOM batches swap the power/wlan
+ *                silkscreen between gpio1.13 and gpio1.6). Because p2-0 =
+ *                gpio1.13 drives a front-panel LED on all batches, &mdio1
+ *                (p2-0/p2-1) MUST stay disabled on G7615V2.
  */
 /dts-v1/;
 
@@ -199,18 +206,77 @@
 	status = "okay";
 };
 
+/*
+ * Release p1-1 (gpio1.0 = GPIO16) for RTL8226B/RTL8221B MDIO0 PHY reset;
+ * SSP0 reaches ZX279201 on CS0 over the remaining four lines (strict pinmux safe).
+ */
+&ssp0_pins {
+	pins = "p1-0", "p1-2", "p1-3", "p1-4";
+};
+
+&ssp0 {
+	status = "okay";
+
+	zx279201: ethernet-switch@0 {
+		compatible = "zte,zx279201";
+		reg = <0>;
+		spi-max-frequency = <500000>;
+		spi-cpha;
+		zte,split-write;
+		zte,frame-gap-us = <12>;
+		phy-handle = <&rtl8221b>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* XMAC0: CPU-facing 10GBASE-R conduit to SoC XMAC0 (eth0). */
+			port@0 {
+				reg = <0>;
+				phy-mode = "10gbase-r";
+				fixed-link {
+					speed = <10000>;
+					full-duplex;
+				};
+			};
+
+			/* XMAC2: downstream FTTR mini-OLT internal PON channel. */
+			port@2 {
+				reg = <2>;
+				phy-mode = "10gbase-r";
+				status = "disabled";
+			};
+
+			/* XMAC3: 2.5G RTL8226B/RTL8221B user port (lan1). */
+			zx201_lan: port@3 {
+				reg = <3>;
+				label = "lan1";
+				phy-mode = "2500base-x";
+				phy-handle = <&rtl8221b>;
+			};
+		};
+	};
+};
+
 &mdio0 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&mdio0_pins>;
+	status = "okay";
 
 	/*
-	 * Realtek RTL8226B / RTL8221B 2.5GbE PHY at MDIO0 C45 address 1
-	 * (rlt8226b.ko .data+0x0 = 0x1_00000000, plat_132.ko xmac_phy_id =
-	 * 0x01010101; if an alternate BOM ships ZTE ZX279051 [MMD 7 reg 2 =
-	 * 0x84b9], replace compatible with "ethernet-phy-id0000.84b9").
-	 * Do NOT attach gpio0.8 as a bus reset here: on G7615V2, p0-7
-	 * (gpio0.8) is inherited &pon_i2c SDA, and U-Boot already releases PHY
-	 * reset before handing off to Linux.
+	 * G7615V2 PHY_RST = GPIO16 = gpio1.0 (p1-1), active-low (pulsed by OEM
+	 * rlt8226b.ko / zx279051.ko via bsp_xgphy_reset cmd 0x31). Do NOT attach
+	 * gpio0.8 here: p0-7 (gpio0.8) is inherited &pon_i2c SDA.
+	 */
+	reset-gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
+	reset-delay-us = <50000>;
+	reset-post-delay-us = <300000>;
+
+	/*
+	 * Realtek RTL8226B / RTL8221B 2.5GbE PHY at MDIO0 C45 address 1, owned
+	 * by zx279201 XMAC3/SerDes3 in 2500BASE-X rate-adapter mode (if an
+	 * alternate BOM ships ZTE ZX279051 [MMD 7 reg 2 = 0x84b9], replace
+	 * compatible with "ethernet-phy-id0000.84b9").
 	 */
 	rtl8221b: ethernet-phy@1 {
 		compatible = "ethernet-phy-ieee802.3-c45";
@@ -220,16 +286,29 @@
 
 /*
  * Keep MDIO1 disabled on G7615V2: p2-0 (mdio1) is wired to gpio1.13
- * (front-panel power LED). Enabling mdio1 without pinmux leaves its internal
- * MDI tied low and reads 0x0000, while muxing p2-0 to mdio1 breaks power LED.
+ * (front-panel LED). Enabling mdio1 without pinmux leaves its internal
+ * MDI tied low and reads 0x0000, while muxing p2-0 to mdio1 breaks the LED.
  */
 &mdio1 {
 	status = "disabled";
 };
 
+/*
+ * 2.5G lan1 (RTL8226B/RTL8221B @ MDIO0 PHY1) hangs off ZX279201 XMAC3/SerDes3;
+ * SoC XMAC0/XPCS0/uni_serdes runs 10GBASE-R with hardware 0x0703 tagging
+ * (UNI 57, PPU zfp-x2g5) to companion XMAC0. Do NOT set zte,woe-ext-desc-32b
+ * here so MT7916 uses 16B WOE cleanly alongside UNI 57.
+ */
 &nppt {
-	label = "lan1";
-	phy-handle = <&rtl8221b>;
+	label = "eth0";
+	zte,companion-port;
+	zte,companion-lan = <&zx201_lan>;
+	phy-mode = "10gbase-r";
+
+	fixed-link {
+		speed = <10000>;
+		full-duplex;
+	};
 };
 
 &direct_ge_ports {

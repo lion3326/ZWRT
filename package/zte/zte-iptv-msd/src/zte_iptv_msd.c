@@ -34,14 +34,18 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
+#include <sys/uio.h>
 #include <syslog.h>
 #include <time.h>
 #include <unistd.h>
 
 #define MAX_CLIENTS_CAP		128
 #define MAX_HUBS		64
-#define BATCH_PKTS		32
+#define BATCH_PKTS		64
 #define MAX_UDP_PKT		1600
+#define TX_COALESCE_BYTES	(16U * 1024U)
+#define TX_COALESCE_MS		8ULL
+#define TX_CHUNK_MAX		(128U * 1024U)
 #define HTTP_REQ_MAX		2048
 #define HTTP_HDR_OUT_MAX	1024
 #define RTSP_BUF_MAX		8192
@@ -131,6 +135,9 @@ struct channel_hub {
 	uint64_t window_bytes;
 	uint32_t bitrate_kbps;
 	int client_count;
+	struct http_client *clients_head;
+	size_t pending_tx_bytes;
+	uint64_t pending_since_ms;
 };
 
 enum rtsp_state {
@@ -201,6 +208,8 @@ struct http_client {
 	size_t static_sent;
 
 	struct channel_hub *hub;
+	struct http_client *hub_prev;
+	struct http_client *hub_next;
 	uint64_t read_pos;
 
 	struct rtsp_proxy *rtsp;
@@ -242,10 +251,26 @@ struct msd_ctx {
 	uint64_t start_ms;
 	uint64_t last_rate_ms;
 	int active_clients;
+	int pending_flush_hubs;
 
 	struct channel_hub hubs[MAX_HUBS];
 	struct http_client clients[MAX_CLIENTS_CAP];
 };
+
+static uint8_t g_rx_bufs[BATCH_PKTS][MAX_UDP_PKT];
+static struct iovec g_rx_iovs[BATCH_PKTS];
+static struct mmsghdr g_rx_msgs[BATCH_PKTS];
+
+static void init_rx_batch(void)
+{
+	memset(g_rx_msgs, 0, sizeof(g_rx_msgs));
+	for (int i = 0; i < BATCH_PKTS; i++) {
+		g_rx_iovs[i].iov_base = g_rx_bufs[i];
+		g_rx_iovs[i].iov_len = MAX_UDP_PKT;
+		g_rx_msgs[i].msg_hdr.msg_iov = &g_rx_iovs[i];
+		g_rx_msgs[i].msg_hdr.msg_iovlen = 1;
+	}
+}
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -387,20 +412,94 @@ static void ring_write_bytes(uint8_t *ring, size_t ring_size, size_t ring_mask,
 
 static void flush_client_stream(struct http_client *c);
 
-static void hub_push_ts(struct channel_hub *h, const uint8_t *data, size_t len)
+static void hub_attach_client(struct channel_hub *h, struct http_client *c)
+{
+	c->hub = h;
+	c->hub_prev = NULL;
+	c->hub_next = h->clients_head;
+	if (h->clients_head)
+		h->clients_head->hub_prev = c;
+	h->clients_head = c;
+	h->client_count++;
+}
+
+static void hub_detach_client(struct channel_hub *h, struct http_client *c)
+{
+	if (!h || !c || c->hub != h)
+		return;
+	if (c->hub_prev)
+		c->hub_prev->hub_next = c->hub_next;
+	else if (h->clients_head == c)
+		h->clients_head = c->hub_next;
+	if (c->hub_next)
+		c->hub_next->hub_prev = c->hub_prev;
+	c->hub_prev = NULL;
+	c->hub_next = NULL;
+	c->hub = NULL;
+	if (h->client_count > 0)
+		h->client_count--;
+}
+
+static void hub_clear_pending_tx(struct channel_hub *h)
+{
+	if (h->pending_tx_bytes > 0) {
+		h->pending_tx_bytes = 0;
+		h->pending_since_ms = 0;
+		if (h->ctx && h->ctx->pending_flush_hubs > 0)
+			h->ctx->pending_flush_hubs--;
+	}
+}
+
+static void hub_append_ts(struct channel_hub *h, const uint8_t *data, size_t len)
 {
 	if (len == 0)
 		return;
 	ring_write_bytes(h->ring, h->ring_size, h->ring_mask, &h->write_pos, data, len);
 	h->total_bytes += len;
 	h->window_bytes += len;
+}
 
-	struct msd_ctx *ctx = h->ctx;
-	for (int i = 0; i < ctx->max_clients; i++) {
-		struct http_client *c = &ctx->clients[i];
+static void hub_flush_clients(struct channel_hub *h)
+{
+	hub_clear_pending_tx(h);
+
+	struct http_client *c = h->clients_head;
+	while (c) {
+		struct http_client *next = c->hub_next;
 		if (c->used && c->mode == CLI_HUB_STREAM && c->hub == h)
 			flush_client_stream(c);
+		c = next;
 	}
+}
+
+static int flush_pending_hubs(struct msd_ctx *ctx, bool force_all)
+{
+	if (ctx->pending_flush_hubs <= 0)
+		return 1000;
+
+	uint64_t now = mono_ms();
+	int next_wait = (int)TX_COALESCE_MS;
+	int remaining = 0;
+
+	for (int i = 0; i < MAX_HUBS; i++) {
+		struct channel_hub *h = &ctx->hubs[i];
+		if (!h->used || h->pending_tx_bytes == 0)
+			continue;
+		uint64_t elapsed = now >= h->pending_since_ms ? (now - h->pending_since_ms) : TX_COALESCE_MS;
+		if (force_all || elapsed >= TX_COALESCE_MS) {
+			hub_flush_clients(h);
+		} else {
+			int rem = (int)(TX_COALESCE_MS - elapsed);
+			if (rem < 1)
+				rem = 1;
+			if (rem < next_wait)
+				next_wait = rem;
+			remaining++;
+		}
+	}
+
+	ctx->pending_flush_hubs = remaining;
+	return remaining > 0 ? next_wait : 1000;
 }
 
 /* ==================== FCC State Machine & Multicast Socket ==================== */
@@ -718,33 +817,24 @@ static int hub_start_fcc(struct channel_hub *h)
 static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 {
 	uint64_t gen = is_fcc ? h->fcc_rtp_gen : h->mcast_gen;
-	uint8_t bufs[BATCH_PKTS][MAX_UDP_PKT];
-	struct iovec iovs[BATCH_PKTS];
-	struct mmsghdr msgs[BATCH_PKTS];
 
 	if (!h->used || !h->ring || fd < 0 || gen == 0)
 		return;
-
-	for (int i = 0; i < BATCH_PKTS; i++) {
-		iovs[i].iov_base = bufs[i];
-		iovs[i].iov_len = MAX_UDP_PKT;
-		memset(&msgs[i], 0, sizeof(msgs[i]));
-		msgs[i].msg_hdr.msg_iov = &iovs[i];
-		msgs[i].msg_hdr.msg_iovlen = 1;
-	}
 
 	for (;;) {
 		if (!h->used || !h->ring ||
 		    (is_fcc ? (h->fcc_rtp_fd != fd || h->fcc_rtp_gen != gen)
 			    : (h->mcast_fd != fd || h->mcast_gen != gen)))
 			return;
-		int n = recvmmsg(fd, msgs, BATCH_PKTS, MSG_DONTWAIT, NULL);
+		int n = recvmmsg(fd, g_rx_msgs, BATCH_PKTS, MSG_DONTWAIT, NULL);
 		if (n <= 0)
 			break;
 
+		size_t batch_bytes = 0;
 		for (int i = 0; i < n; i++) {
-			size_t plen = msgs[i].msg_len;
-			const uint8_t *pkt = bufs[i];
+			size_t plen = g_rx_msgs[i].msg_len;
+			const uint8_t *pkt = g_rx_bufs[i];
+			g_rx_msgs[i].msg_hdr.msg_flags = 0;
 			uint16_t seq = 0;
 			bool has_seq = false;
 
@@ -761,7 +851,8 @@ static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 					h->last_seq = seq;
 					h->have_seq = true;
 				}
-				hub_push_ts(h, pkt + hdr, pay_len);
+				hub_append_ts(h, pkt + hdr, pay_len);
+				batch_bytes += pay_len;
 			} else {
 				/* Multicast packet arrived */
 				if (h->fcc_st != FCC_OFF && h->fcc_st != FCC_MCAST_ACTIVE) {
@@ -777,9 +868,33 @@ static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 					h->last_seq = seq;
 					h->have_seq = true;
 				}
-				hub_push_ts(h, pkt + hdr, pay_len);
+				hub_append_ts(h, pkt + hdr, pay_len);
+				batch_bytes += pay_len;
 			}
-			/* hub_push_ts -> flush_client_stream may close last client & release h */
+		}
+
+		if (batch_bytes > 0) {
+			if (is_fcc) {
+				/* Keep FCC fast-channel-change burst at zero added latency */
+				hub_flush_clients(h);
+			} else {
+				size_t flush_lim = h->ring_size / 4U;
+				if (flush_lim > TX_COALESCE_BYTES)
+					flush_lim = TX_COALESCE_BYTES;
+				if (h->pending_tx_bytes + batch_bytes >= flush_lim) {
+					hub_flush_clients(h);
+				} else {
+					uint64_t now = mono_ms();
+					if (h->pending_tx_bytes == 0) {
+						h->pending_since_ms = now;
+						h->ctx->pending_flush_hubs++;
+					}
+					h->pending_tx_bytes += batch_bytes;
+					if ((now - h->pending_since_ms) >= TX_COALESCE_MS)
+						hub_flush_clients(h);
+				}
+			}
+			/* hub_flush_clients -> flush_client_stream may close last client & release h */
 			if (!h->used || !h->ring ||
 			    (is_fcc ? (h->fcc_rtp_fd != fd || h->fcc_rtp_gen != gen)
 				    : (h->mcast_fd != fd || h->mcast_gen != gen)))
@@ -990,6 +1105,8 @@ static void hub_release_if_unused(struct channel_hub *h)
 {
 	if (!h || !h->used || h->client_count > 0)
 		return;
+	hub_clear_pending_tx(h);
+	h->clients_head = NULL;
 	hub_close_fcc(h, h->fcc_st == FCC_UNICAST || h->fcc_st == FCC_SYNCING);
 	if (h->igmp_fd >= 0) {
 		close(h->igmp_fd);
@@ -1048,10 +1165,11 @@ static bool parse_rtsp_url(const char *raw, char *host, size_t hsz,
 		if (!parse_port_strict(colon, &port))
 			return false;
 	}
-	if (!hp[0])
+	size_t hlen = strlen(hp);
+	if (hlen == 0 || hlen >= hsz)
 		return false;
 
-	snprintf(host, hsz, "%s", hp);
+	memcpy(host, hp, hlen + 1U);
 	*port_out = port;
 	snprintf(uri, usz, "rtsp://%s:%u%s", host, (unsigned int)port, slash ? slash : "/");
 	return true;
@@ -1216,38 +1334,52 @@ static void rtsp_on_event(struct http_client *c, uint32_t events)
 		r->rx_len += (size_t)n;
 		r->rx_buf[r->rx_len] = '\0';
 
-		while (r->rx_len > 0) {
-			if (r->rx_buf[0] == '$') {
+		size_t rx_off = 0;
+		bool rtsp_dirty = false;
+		while (rx_off < r->rx_len) {
+			uint8_t *cur = r->rx_buf + rx_off;
+			size_t avail = r->rx_len - rx_off;
+			if (cur[0] == '$') {
 				/* RTP/RTCP TCP interleaved frame: '$' + ch + 2B len */
-				if (r->rx_len < 4U)
+				if (avail < 4U)
 					break;
-				uint8_t ch = r->rx_buf[1];
-				uint16_t flen = (uint16_t)(((uint16_t)r->rx_buf[2] << 8) | r->rx_buf[3]);
+				uint8_t ch = cur[1];
+				uint16_t flen = (uint16_t)(((uint16_t)cur[2] << 8) | cur[3]);
 				if (flen > RTSP_BUF_MAX - 8U) {
 					close_client(c);
 					return;
 				}
-				if (r->rx_len < 4U + (size_t)flen)
+				if (avail < 4U + (size_t)flen)
 					break;
 
 				if (ch == 0 && flen > 0) {
-					const uint8_t *pkt = r->rx_buf + 4U;
+					const uint8_t *pkt = cur + 4U;
 					uint16_t seq = 0;
 					bool has_seq = false;
 					size_t hdr = strip_rtp_payload(pkt, flen, &seq, &has_seq);
 					if (hdr < flen) {
 						ring_write_bytes(r->ring, RTSP_RING_SIZE, r->ring_mask,
 								 &r->write_pos, pkt + hdr, flen - hdr);
-						flush_client_stream(c);
-						if (!c->used || c->rtsp != r || c->rtsp_gen != gen)
-							return;
+						rtsp_dirty = true;
 					}
 				}
-				size_t consumed = 4U + (size_t)flen;
-				memmove(r->rx_buf, r->rx_buf + consumed, r->rx_len - consumed);
-				r->rx_len -= consumed;
-				r->rx_buf[r->rx_len] = '\0';
+				rx_off += 4U + (size_t)flen;
 				continue;
+			}
+
+			if (rx_off > 0) {
+				size_t rem = r->rx_len - rx_off;
+				if (rem > 0)
+					memmove(r->rx_buf, r->rx_buf + rx_off, rem);
+				r->rx_len = rem;
+				r->rx_buf[r->rx_len] = '\0';
+				rx_off = 0;
+				if (rtsp_dirty) {
+					rtsp_dirty = false;
+					flush_client_stream(c);
+					if (!c->used || c->rtsp != r || c->rtsp_gen != gen)
+						return;
+				}
 			}
 
 			if (r->st == RTSP_STREAMING && r->rx_buf[0] == 0x47U) {
@@ -1341,8 +1473,9 @@ static void rtsp_on_event(struct http_client *c, uint32_t events)
 							snprintf(base, sizeof(base), "%s", r->uri);
 							char *q = strchr(base, '?');
 							if (q) *q = '\0';
-							snprintf(r->setup_uri, sizeof(r->setup_uri), "%s/%.*s",
-								 base, (int)cl, ctrl);
+							size_t base_max = sizeof(r->setup_uri) - cl - 2U;
+							snprintf(r->setup_uri, sizeof(r->setup_uri), "%.*s/%.*s",
+								 (int)base_max, base, (int)cl, ctrl);
 						}
 					}
 				}
@@ -1368,6 +1501,19 @@ static void rtsp_on_event(struct http_client *c, uint32_t events)
 				r->st = RTSP_STREAMING;
 				r->deadline_ms = 0;
 			}
+		}
+
+		if (rx_off > 0) {
+			size_t rem = r->rx_len - rx_off;
+			if (rem > 0)
+				memmove(r->rx_buf, r->rx_buf + rx_off, rem);
+			r->rx_len = rem;
+			r->rx_buf[r->rx_len] = '\0';
+		}
+		if (rtsp_dirty) {
+			flush_client_stream(c);
+			if (!c->used || c->rtsp != r || c->rtsp_gen != gen)
+				return;
 		}
 	}
 }
@@ -1558,34 +1704,47 @@ static void flush_client_stream(struct http_client *c)
 	if (!c->used || c->fd < 0)
 		return;
 
-	/* 1. Flush HTTP response headers first */
-	while (c->hdr_sent < c->hdr_len) {
-		ssize_t n = send(c->fd, c->hdr_buf + c->hdr_sent,
-				 c->hdr_len - c->hdr_sent, MSG_NOSIGNAL | MSG_DONTWAIT);
-		if (n < 0) {
-			if (errno == EAGAIN || errno == EWOULDBLOCK) {
-				ep_update_client(c, EPOLLIN | EPOLLOUT);
-				return;
-			}
-			close_client(c);
-			return;
-		}
-		c->hdr_sent += (size_t)n;
-	}
-
 	if (c->mode == CLI_STATIC_RESP) {
-		while (c->static_body && c->static_sent < c->static_len) {
-			ssize_t n = send(c->fd, c->static_body + c->static_sent,
-					 c->static_len - c->static_sent, MSG_NOSIGNAL | MSG_DONTWAIT);
-			if (n < 0) {
-				if (errno == EAGAIN || errno == EWOULDBLOCK) {
-					ep_update_client(c, EPOLLOUT);
+		while (c->hdr_sent < c->hdr_len ||
+		       (c->static_body && c->static_sent < c->static_len)) {
+			struct iovec iov[2];
+			int iovcnt = 0;
+			size_t hdr_rem = c->hdr_len - c->hdr_sent;
+			size_t body_rem = (c->static_body && c->static_sent < c->static_len)
+					  ? (c->static_len - c->static_sent) : 0;
+			if (hdr_rem > 0) {
+				iov[iovcnt].iov_base = c->hdr_buf + c->hdr_sent;
+				iov[iovcnt].iov_len = hdr_rem;
+				iovcnt++;
+			}
+			if (body_rem > 0) {
+				iov[iovcnt].iov_base = c->static_body + c->static_sent;
+				iov[iovcnt].iov_len = body_rem;
+				iovcnt++;
+			}
+			struct msghdr msg = {
+				.msg_iov = iov,
+				.msg_iovlen = (size_t)iovcnt,
+			};
+			ssize_t n = sendmsg(c->fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+			if (n <= 0) {
+				if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+					ep_update_client(c, EPOLLIN | EPOLLOUT | EPOLLRDHUP);
 					return;
 				}
 				close_client(c);
 				return;
 			}
-			c->static_sent += (size_t)n;
+			size_t rem = (size_t)n;
+			if (hdr_rem > 0) {
+				size_t adv = rem < hdr_rem ? rem : hdr_rem;
+				c->hdr_sent += adv;
+				rem -= adv;
+			}
+			if (rem > 0 && body_rem > 0) {
+				size_t adv = rem < body_rem ? rem : body_rem;
+				c->static_sent += adv;
+			}
 		}
 		close_client(c);
 		return;
@@ -1594,12 +1753,15 @@ static void flush_client_stream(struct http_client *c)
 	uint8_t *ring = NULL;
 	size_t ring_size = 0, ring_mask = 0;
 	uint64_t write_pos = 0;
+	bool steady_mcast = false;
 
 	if (c->mode == CLI_HUB_STREAM && c->hub) {
 		ring = c->hub->ring;
 		ring_size = c->hub->ring_size;
 		ring_mask = c->hub->ring_mask;
 		write_pos = c->hub->write_pos;
+		steady_mcast = (c->hub->fcc_st == FCC_OFF ||
+				c->hub->fcc_st == FCC_MCAST_ACTIVE);
 	} else if (c->mode == CLI_RTSP_STREAM && c->rtsp) {
 		ring = c->rtsp->ring;
 		ring_size = RTSP_RING_SIZE;
@@ -1618,29 +1780,77 @@ static void flush_client_stream(struct http_client *c)
 		align_precache_ts(ring, ring_mask, &c->read_pos, write_pos);
 	}
 
-	while (c->read_pos < write_pos) {
-		size_t off = (size_t)(c->read_pos & ring_mask);
-		size_t avail = (size_t)(write_pos - c->read_pos);
-		size_t contig = ring_size - off;
-		size_t chunk = avail < contig ? avail : contig;
-		if (chunk > 65536U)
-			chunk = 65536U;
+	bool sent_any = false;
+	while (c->hdr_sent < c->hdr_len || c->read_pos < write_pos) {
+		struct iovec iov[3];
+		int iovcnt = 0;
+		size_t hdr_rem = c->hdr_len - c->hdr_sent;
+		size_t avail = c->read_pos < write_pos ? (size_t)(write_pos - c->read_pos) : 0;
+		size_t to_send = avail > TX_CHUNK_MAX ? TX_CHUNK_MAX : avail;
 
-		ssize_t n = send(c->fd, ring + off, chunk, MSG_NOSIGNAL | MSG_DONTWAIT);
-		if (n < 0) {
-			if (errno == EAGAIN || errno == EWOULDBLOCK) {
-				ep_update_client(c, EPOLLIN | EPOLLOUT);
+		if (hdr_rem > 0) {
+			iov[iovcnt].iov_base = c->hdr_buf + c->hdr_sent;
+			iov[iovcnt].iov_len = hdr_rem;
+			iovcnt++;
+		}
+		if (to_send > 0) {
+			size_t off = (size_t)(c->read_pos & ring_mask);
+			size_t first = ring_size - off;
+			if (first >= to_send) {
+				iov[iovcnt].iov_base = ring + off;
+				iov[iovcnt].iov_len = to_send;
+				iovcnt++;
+			} else {
+				iov[iovcnt].iov_base = ring + off;
+				iov[iovcnt].iov_len = first;
+				iovcnt++;
+				iov[iovcnt].iov_base = ring;
+				iov[iovcnt].iov_len = to_send - first;
+				iovcnt++;
+			}
+		}
+
+		int flags = MSG_NOSIGNAL | MSG_DONTWAIT;
+		/*
+		 * Pack full-MSS TCP segments during multi-chunk bursts and steady-state
+		 * multicast streaming; keep first-frame precache & FCC bursts un-corked
+		 * for instant channel switching.
+		 */
+		if (avail > to_send ||
+		    (steady_mcast && hdr_rem == 0 && c->bytes_sent > 0))
+			flags |= MSG_MORE;
+
+		struct msghdr msg = {
+			.msg_iov = iov,
+			.msg_iovlen = (size_t)iovcnt,
+		};
+		ssize_t n = sendmsg(c->fd, &msg, flags);
+		if (n <= 0) {
+			if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+				if (sent_any)
+					c->last_active_ms = mono_ms();
+				ep_update_client(c, EPOLLIN | EPOLLOUT | EPOLLRDHUP);
 				return;
 			}
 			close_client(c);
 			return;
 		}
-		c->read_pos += (uint64_t)n;
-		c->bytes_sent += (uint64_t)n;
-		c->last_active_ms = mono_ms();
+		sent_any = true;
+		size_t rem = (size_t)n;
+		if (hdr_rem > 0) {
+			size_t adv = rem < hdr_rem ? rem : hdr_rem;
+			c->hdr_sent += adv;
+			rem -= adv;
+		}
+		if (rem > 0) {
+			c->read_pos += (uint64_t)rem;
+			c->bytes_sent += (uint64_t)rem;
+		}
 	}
 
-	ep_update_client(c, EPOLLIN);
+	if (sent_any)
+		c->last_active_ms = mono_ms();
+	ep_update_client(c, EPOLLIN | EPOLLRDHUP);
 }
 
 static bool extract_query_param(const char *query, const char *key,
@@ -1797,8 +2007,7 @@ static void handle_http_request(struct http_client *c)
 			return;
 		}
 
-		c->hub = h;
-		h->client_count++;
+		hub_attach_client(h, c);
 		c->mode = CLI_HUB_STREAM;
 		{
 			char mstr[INET_ADDRSTRLEN];
@@ -1835,11 +2044,11 @@ static void handle_http_request(struct http_client *c)
 
 	/* Route 2: /rtsp/<host>[:<port>]/<path>[?<query>] */
 	if (strncmp(path, "/rtsp/", 6) == 0 && c->ctx->enable_rtsp) {
-		char full_target[900];
+		char full_target[HTTP_REQ_MAX];
 		if (query && *query)
-			snprintf(full_target, sizeof(full_target), "%s?%s", path + 6, query);
+			snprintf(full_target, sizeof(full_target), "%.1024s?%.900s", path + 6, query);
 		else
-			snprintf(full_target, sizeof(full_target), "%s", path + 6);
+			snprintf(full_target, sizeof(full_target), "%.1900s", path + 6);
 
 		struct rtsp_proxy *r = calloc(1, sizeof(*r));
 		if (!r) {
@@ -1866,7 +2075,7 @@ static void handle_http_request(struct http_client *c)
 
 		c->mode = CLI_RTSP_STREAM;
 		c->read_pos = 0;
-		snprintf(c->req_label, sizeof(c->req_label), "rtsp://%s:%u", r->host, (unsigned int)r->port);
+		snprintf(c->req_label, sizeof(c->req_label), "rtsp://%.75s:%u", r->host, (unsigned int)r->port);
 		c->hdr_sent = 0;
 		c->hdr_len = (size_t)snprintf(c->hdr_buf, sizeof(c->hdr_buf),
 			"HTTP/1.1 200 OK\r\n"
@@ -1933,9 +2142,7 @@ static void close_client(struct http_client *c)
 	}
 	if (c->hub) {
 		struct channel_hub *h = c->hub;
-		c->hub = NULL;
-		if (h->client_count > 0)
-			h->client_count--;
+		hub_detach_client(h, c);
 		hub_release_if_unused(h);
 	}
 	if (c->rtsp)
@@ -1975,6 +2182,10 @@ static void on_accept(struct msd_ctx *ctx)
 		(void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 		int sndbuf = 524288;
 		(void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+#ifdef TCP_NOTSENT_LOWAT
+		int lowat = 32768;
+		(void)setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat));
+#endif
 
 		struct http_client *c = &ctx->clients[slot];
 		memset(c, 0, sizeof(*c));
@@ -2333,9 +2544,11 @@ int main(int argc, char **argv)
 	       ctx.ring_bytes / 1024U, ctx.precache_bytes / 1024U,
 	       ctx.enable_fcc ? 1 : 0, ctx.enable_rtsp ? 1 : 0);
 
+	init_rx_batch();
 	struct epoll_event events[32];
+	int ep_wait_ms = 1000;
 	while (!g_stop) {
-		int n = epoll_wait(ctx.ep_fd, events, 32, 1000);
+		int n = epoll_wait(ctx.ep_fd, events, 32, ep_wait_ms);
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
@@ -2393,6 +2606,7 @@ int main(int argc, char **argv)
 				break;
 			}
 		}
+		ep_wait_ms = flush_pending_hubs(&ctx, n == 0);
 	}
 
 	for (int i = 0; i < ctx.max_clients; i++) {

@@ -181,6 +181,36 @@
 		reg = <0>;
 		spi-max-frequency = <500000>;
 		phy-handle = <&rtl8221b>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* XMAC0: CPU-facing 10GBASE-R conduit to SoC XMAC0 (eth0). */
+			port@0 {
+				reg = <0>;
+				phy-mode = "10gbase-r";
+				fixed-link {
+					speed = <10000>;
+					full-duplex;
+				};
+			};
+
+			/* XMAC2: downstream FTTR mini-OLT internal PON channel. */
+			port@2 {
+				reg = <2>;
+				phy-mode = "10gbase-r";
+				status = "disabled";
+			};
+
+			/* XMAC3: 2.5G RTL8226B/RTL8221B user port (lan1). */
+			zx201_lan: port@3 {
+				reg = <3>;
+				label = "lan1";
+				phy-mode = "2500base-x";
+				phy-handle = <&rtl8221b>;
+			};
+		};
 	};
 };
 
@@ -212,15 +242,17 @@
 
 /*
  * XMAC0 links to ZX279201 over 10GBASE-R with 4-byte 0x0703 companion tagging
- * (UNI57 -> 2.5G RTL8221B labeled lan1). Direct GE ports match reversed panel
+ * (UNI57 -> 2.5G RTL8221B exposed as lan1 via zte,companion-lan; eth0 stays
+ * the internal 10GBASE-R conduit). Direct GE ports match reversed panel
  * silkscreen: port@1=lan4, port@2=lan3, port@3=lan2.
  */
 &nppt {
-	label = "lan1";
+	label = "eth0";
 	zte,direct-multi-port;
 	zte,primary-xmac = <0>;
 	zte,primary-hw-port = <5>;
 	zte,companion-port;
+	zte,companion-lan = <&zx201_lan>;
 	zte,woe-ext-desc-32b;
 	memory-region = <&bmu_reserved>, <&se_hash_reserved>, <&idm_reserved>,
 			<&se_ddr_reserved>;
@@ -242,7 +274,7 @@
 	 * and SN-configured.
 	 */
 	pon_port: pon {
-		compatible = "zte,zx279133-pon", "zte,zx279133-sg351-pon";
+		compatible = "zte,zx279133-pon";
 		interrupts = <GIC_SPI 6 IRQ_TYPE_LEVEL_HIGH>;
 		txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
 		zte,keep-txp-gpio-mux;

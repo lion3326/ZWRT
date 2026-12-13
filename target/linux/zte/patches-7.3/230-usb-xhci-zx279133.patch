@@ -107,7 +107,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  #include <linux/pci.h>
  #include <linux/of.h>
  #include <linux/of_device.h>
-@@ -124,8 +128,376 @@
+@@ -124,8 +128,398 @@
  	.quirks = XHCI_RESET_ON_RESUME | XHCI_SUSPEND_RESUME_CLKS,
  };
  
@@ -131,6 +131,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
 +#define ZX_USB_MODE_ZX133_MASK		0x1fU
 +#define ZX_USB_MODE_ZX133_VAL		0x07U
 +#define ZX_USB_MODE_ZX132_VAL		0x03U
++#define ZX_USB_AXI_NONCOHERENT_VAL	0x00020002U
 +#define ZX_USB_AXI_COHERENT_VAL		0x20022002U
 +
 +#define ZX_USB_CCI_S2_SNOOP_EN		BIT(0)
@@ -229,7 +230,8 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
 +					   u32 port, u32 axi_off,
 +					   bool is_zx279132)
 +{
-+	u32 axi_cur = 0, cci_cur = 0;
++	bool coherent = dev_dma_coherent(dev);
++	u32 axi_cur = 0, axi_target, cci_cur = 0;
 +
 +	/* Ensure xHCI wrapper (+0x20b0 BIT(26)) is active before xhci_gen_setup */
 +	xhci_zx279133_set_wrapper_bit(hcd);
@@ -241,37 +243,55 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
 +				   ZX_USB_PHY_TRIM_ZX133_BIT);
 +
 +	/*
-+	 * Ensure USB AXI DMA coherency matches OEM pre-bootm zxboot
-+	 * (0x20022002). On ZX279133s (EL1 Secure Boot), early U-Boot usb_init
-+	 * writes 0x00020002 and relies on zxboot to upgrade it to 0x20022002
-+	 * before Linux; booting via direct 'bootm' bypasses zxboot and leaves
-+	 * dma-coherent xHCI rings degraded under high-rate USB3 I/O.
++	 * If DT requests dma-coherent on ZX279133, verify CCI-400 S2 snoop
++	 * control (0x01903000) is actually enabled. On ZX279133s Secure Boot
++	 * (EL1, e.g. F7005MV3), 0x01903000 is Secure-locked (RAZ/WI: 0x0 ->
++	 * 0x0) and running SuperSpeed Bulk-IN under dma-coherent + 0x20022002
++	 * wedges endpoints into stop-endpoint timeout ('HC died', #167).
++	 * Fall back to non-coherent DMA whenever CCI S2 cannot be verified.
 +	 */
-+	regmap_read(usb_top, axi_off, &axi_cur);
-+	if (axi_cur != ZX_USB_AXI_COHERENT_VAL) {
-+		u32 axi_verify = 0;
-+
-+		regmap_write(usb_top, axi_off, ZX_USB_AXI_COHERENT_VAL);
-+		regmap_read(usb_top, axi_off, &axi_verify);
-+		dev_info(dev, "USB%u normalized AXI coherency (0x%x -> 0x%x)\n",
-+			 port, axi_cur, axi_verify);
-+	}
-+
-+	/*
-+	 * Ensure ZX279133 CCI-400 S2 snoop control (0x01903000) is enabled
-+	 * (OEM U-Boot writes 0x40000001 on both 133 and 133s). Strictly
-+	 * skipped on ZX279132 which has a different CCI slave map.
-+	 */
-+	if (!is_zx279132 && usb_cci) {
++	if (coherent && !is_zx279132 && usb_cci) {
 +		regmap_read(usb_cci, 0, &cci_cur);
 +		if (!(cci_cur & ZX_USB_CCI_S2_SNOOP_EN)) {
 +			u32 cci_verify = 0;
 +
 +			regmap_write(usb_cci, 0, ZX_USB_CCI_S2_ENABLE);
 +			regmap_read(usb_cci, 0, &cci_verify);
-+			dev_info(dev, "USB%u enabled CCI S2 snoop (0x%x -> 0x%x)\n",
-+				 port, cci_cur, cci_verify);
++			if (cci_verify & ZX_USB_CCI_S2_SNOOP_EN) {
++				dev_info(dev, "USB%u enabled CCI S2 snoop (0x%x -> 0x%x)\n",
++					 port, cci_cur, cci_verify);
++			} else {
++				dev_clear_dma_coherent(dev);
++				dev_clear_dma_skip_sync(dev);
++				if (hcd->self.sysdev && hcd->self.sysdev != dev) {
++					dev_clear_dma_coherent(hcd->self.sysdev);
++					dev_clear_dma_skip_sync(hcd->self.sysdev);
++				}
++				coherent = false;
++				dev_info(dev, "USB%u CCI S2 snoop unavailable in EL1 (0x%x -> 0x%x), falling back to non-coherent DMA\n",
++					 port, cci_cur, cci_verify);
++			}
 +		}
++	}
++
++	/*
++	 * Match USB AXI DMA attributes (0x1500001c/0x15000020) to Linux DMA
++	 * coherency: 0x20022002 (shareable/coherent) only when hardware CCI
++	 * snoop is verified, or 0x00020002 (OEM EL1 non-coherent, sg351 @
++	 * 0x48fa4) for software-managed non-coherent DMA (MT_NORMAL_NC rings
++	 * + dc cvac/ivac), bypassing CCI-400 S2 completely.
++	 */
++	axi_target = coherent ? ZX_USB_AXI_COHERENT_VAL :
++				ZX_USB_AXI_NONCOHERENT_VAL;
++	regmap_read(usb_top, axi_off, &axi_cur);
++	if (axi_cur != axi_target) {
++		u32 axi_verify = 0;
++
++		regmap_write(usb_top, axi_off, axi_target);
++		regmap_read(usb_top, axi_off, &axi_verify);
++		dev_info(dev, "USB%u configured %s AXI DMA (0x%x -> 0x%x)\n",
++			 port, coherent ? "coherent" : "non-coherent",
++			 axi_cur, axi_verify);
 +	}
 +}
 +
@@ -457,7 +477,8 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
 +
 +static const struct xhci_plat_priv xhci_plat_zx279133 = {
 +	.extra_clk_name = "cci",
-+	.quirks = XHCI_TRB_OVERFETCH | XHCI_NO_SOFT_RETRY,
++	.quirks = XHCI_TRB_OVERFETCH | XHCI_NO_SOFT_RETRY |
++		  XHCI_SG_TRB_CACHE_SIZE_QUIRK,
 +	.plat_start = xhci_zx279133_plat_start,
 +	.pre_hcd_init = xhci_zx279133_pre_hcd_init,
 +	.post_hcd_remove = xhci_zx279133_post_hcd_remove,
@@ -466,7 +487,8 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
 +
 +static const struct xhci_plat_priv xhci_plat_zx279132 = {
 +	.extra_clk_name = "cci",
-+	.quirks = XHCI_TRB_OVERFETCH | XHCI_NO_SOFT_RETRY,
++	.quirks = XHCI_TRB_OVERFETCH | XHCI_NO_SOFT_RETRY |
++		  XHCI_SG_TRB_CACHE_SIZE_QUIRK,
 +	.plat_start = xhci_zx279133_plat_start,
 +	.pre_hcd_init = xhci_zx279132_pre_hcd_init,
 +	.post_hcd_remove = xhci_zx279133_post_hcd_remove,
@@ -484,7 +506,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  		.compatible = "generic-xhci",
  	}, {
  		.compatible = "xhci-platform",
-@@ -153,6 +525,20 @@
+@@ -153,6 +547,20 @@
  MODULE_DEVICE_TABLE(of, usb_xhci_of_match);
  #endif
  
@@ -505,7 +527,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const struct xhci_plat_priv *priv_match)
  {
  	const struct hc_driver	*driver;
-@@ -162,7 +548,7 @@
+@@ -162,7 +570,7 @@
  	struct usb_hcd		*hcd, *usb3_hcd;
  	int			ret;
  	int			irq;
@@ -514,7 +536,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  	const struct of_device_id *of_match;
  
  	if (usb_disabled())
-@@ -203,6 +589,9 @@
+@@ -203,6 +611,9 @@
  	hcd->rsrc_len = resource_size(res);
  
  	xhci = hcd_to_xhci(hcd);
@@ -524,7 +546,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  
  	xhci->allow_single_roothub = 1;
  
-@@ -222,6 +611,17 @@
+@@ -222,6 +633,17 @@
  		goto put_hcd;
  	}
  
@@ -542,7 +564,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  	xhci->reset = devm_reset_control_array_get_optional_shared(&pdev->dev);
  	if (IS_ERR(xhci->reset)) {
  		ret = PTR_ERR(xhci->reset);
-@@ -232,18 +632,22 @@
+@@ -232,18 +654,22 @@
  	if (ret)
  		goto put_hcd;
  
@@ -570,7 +592,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  	}
  
  	device_set_wakeup_capable(&pdev->dev, true);
-@@ -374,10 +778,15 @@
+@@ -374,10 +800,15 @@
  	usb_phy_shutdown(hcd->usb_phy);
  
  disable_clk:
@@ -586,7 +608,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  
  err_reset:
  	reset_control_assert(xhci->reset);
-@@ -436,6 +845,7 @@
+@@ -436,6 +867,7 @@
  {
  	struct usb_hcd	*hcd = platform_get_drvdata(dev);
  	struct xhci_hcd	*xhci = hcd_to_xhci(hcd);
@@ -594,7 +616,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  	struct clk *clk = xhci->clk;
  	struct clk *reg_clk = xhci->reg_clk;
  	struct usb_hcd *shared_hcd = xhci->shared_hcd;
-@@ -457,7 +867,10 @@
+@@ -457,7 +889,10 @@
  
  	clk_disable_unprepare(clk);
  	clk_disable_unprepare(reg_clk);
@@ -605,7 +627,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  	usb_put_hcd(hcd);
  
  	pm_runtime_disable(&dev->dev);
-@@ -489,6 +902,7 @@
+@@ -489,6 +924,7 @@
  	if (!device_may_wakeup(dev) && (xhci->quirks & XHCI_SUSPEND_RESUME_CLKS)) {
  		clk_disable_unprepare(xhci->clk);
  		clk_disable_unprepare(xhci->reg_clk);
@@ -613,7 +635,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  	}
  
  	return 0;
-@@ -521,13 +935,20 @@
+@@ -521,13 +957,20 @@
  	int ret;
  
  	if (!device_may_wakeup(dev) && (xhci->quirks & XHCI_SUSPEND_RESUME_CLKS)) {
@@ -635,7 +657,7 @@ Subject: [PATCH] usb: xhci: support the ZX279133 controller
  			return ret;
  		}
  	}
-@@ -554,6 +975,7 @@
+@@ -554,6 +997,7 @@
  	if (!device_may_wakeup(dev) && (xhci->quirks & XHCI_SUSPEND_RESUME_CLKS)) {
  		clk_disable_unprepare(xhci->clk);
  		clk_disable_unprepare(xhci->reg_clk);
