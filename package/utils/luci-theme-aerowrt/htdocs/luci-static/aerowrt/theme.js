@@ -69,7 +69,7 @@
 		}
 
 		document.addEventListener("keydown", function (e) {
-			if (e.key === "Escape" && isOpen() && isNarrow()) { setOpen(false); }
+			if (e.key === "Escape" && !document.body.classList.contains("modal-overlay-active") && isOpen() && isNarrow()) { setOpen(false); }
 		});
 
 		// Close the drawer automatically when navigating to a new page on mobile.

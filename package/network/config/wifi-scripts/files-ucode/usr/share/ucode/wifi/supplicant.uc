@@ -36,6 +36,9 @@ function set_fixed_freq(data, config) {
 
 	if (wildcard(data.htmode, 'VHT*'))
 		set_default(config, 'vht', 1);
+
+	if (config.mode in [ 'sta', 'adhoc', 'mesh' ])
+		set_default(config, 'noscan', true);
 }
 
 export function ratestr(rate) {
@@ -313,6 +316,9 @@ export function generate(config_list, data, interface) {
 
 	if (interface.config.wds)
 		config.bridge = interface.bridge;
+
+	if (data.config.radio_txpower != null)
+		config.txpower = data.config.radio_txpower;
 
 	push(config_list, config);
 

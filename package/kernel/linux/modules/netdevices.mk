@@ -6,6 +6,7 @@
 #
 
 NETWORK_DEVICES_MENU:=Network Devices
+K618:=$(call kernel_patchver_ge,6.18)
 
 define KernelPackage/sis190
   SUBMENU:=$(NETWORK_DEVICES_MENU)
@@ -149,6 +150,65 @@ define KernelPackage/libeth/description
 endef
 
 $(eval $(call KernelPackage,libeth))
+
+
+define KernelPackage/libie-adminq
+  SUBMENU:=$(NETWORK_DEVICES_MENU)
+  TITLE:=Intel Ethernet AdminQ library
+  KCONFIG:=CONFIG_LIBIE_ADMINQ
+  HIDDEN:=1
+  FILES:=$(if $(K618),$(LINUX_DIR)/drivers/net/ethernet/intel/libie/libie_adminq.ko)
+endef
+
+$(eval $(call KernelPackage,libie-adminq))
+
+
+define KernelPackage/libie-fwlog
+  SUBMENU:=$(NETWORK_DEVICES_MENU)
+  TITLE:=Intel Ethernet FW logging library
+  DEPENDS:=+kmod-libie-adminq
+  KCONFIG:=CONFIG_LIBIE_FWLOG
+  HIDDEN:=1
+  FILES:=$(if $(K618),$(LINUX_DIR)/drivers/net/ethernet/intel/libie/libie_fwlog.ko)
+endef
+
+$(eval $(call KernelPackage,libie-fwlog))
+
+
+define KernelPackage/libeth-xdp
+  SUBMENU:=$(NETWORK_DEVICES_MENU)
+  TITLE:=Common Intel Ethernet XDP library
+  DEPENDS:=+kmod-libeth
+  KCONFIG:=CONFIG_LIBETH_XDP
+  HIDDEN:=1
+  FILES:=$(if $(K618),$(LINUX_DIR)/drivers/net/ethernet/intel/libeth/libeth_xdp.ko)
+endef
+
+$(eval $(call KernelPackage,libeth-xdp))
+
+
+define KernelPackage/phy-airoha-lib
+  SUBMENU:=$(NETWORK_DEVICES_MENU)
+  TITLE:=Airoha Ethernet PHY common library
+  DEPENDS:=+kmod-libphy
+  KCONFIG:=CONFIG_AIR_NET_PHYLIB
+  HIDDEN:=1
+  FILES:=$(if $(K618),$(LINUX_DIR)/drivers/net/phy/air_phy_lib.ko)
+endef
+
+$(eval $(call KernelPackage,phy-airoha-lib))
+
+
+define KernelPackage/stmmac-libpci
+  SUBMENU:=$(NETWORK_DEVICES_MENU)
+  TITLE:=STMicroelectronics STMMAC PCI library
+  DEPENDS:=@PCI_SUPPORT +kmod-stmmac-core
+  KCONFIG:=CONFIG_STMMAC_LIBPCI
+  HIDDEN:=1
+  FILES:=$(if $(K618),$(LINUX_DIR)/drivers/net/ethernet/stmicro/stmmac/stmmac_libpci.ko)
+endef
+
+$(eval $(call KernelPackage,stmmac-libpci))
 
 
 define KernelPackage/libphy
@@ -491,11 +551,24 @@ endef
 $(eval $(call KernelPackage,phy-marvell-10g))
 
 
+define KernelPackage/phy-package
+   SUBMENU:=$(NETWORK_DEVICES_MENU)
+   TITLE:=Ethernet PHY package helper
+   HIDDEN:=1
+   KCONFIG:=CONFIG_PHY_PACKAGE
+   DEPENDS:=+kmod-libphy
+   FILES:=$(if $(K618),$(LINUX_DIR)/drivers/net/phy/phy_package.ko)
+   AUTOLOAD:=$(if $(K618),$(call AutoLoad,17,phy_package,1))
+endef
+
+$(eval $(call KernelPackage,phy-package))
+
+
 define KernelPackage/phy-micrel
    SUBMENU:=$(NETWORK_DEVICES_MENU)
    TITLE:=Micrel PHYs
    KCONFIG:=CONFIG_MICREL_PHY
-   DEPENDS:=+kmod-libphy +kmod-ptp
+   DEPENDS:=+kmod-libphy +kmod-ptp $(if $(K618),+kmod-phy-package)
    FILES:=$(LINUX_DIR)/drivers/net/phy/micrel.ko
    AUTOLOAD:=$(call AutoLoad,18,micrel,1)
 endef
@@ -512,7 +585,7 @@ define KernelPackage/phy-realtek
    TITLE:=Realtek Ethernet PHY driver
    KCONFIG:=CONFIG_REALTEK_PHY \
     CONFIG_REALTEK_PHY_HWMON=y
-   DEPENDS:=+kmod-libphy +kmod-hwmon-core
+   DEPENDS:=+kmod-libphy +kmod-hwmon-core +(LINUX_6_18||LINUX_7_3):kmod-phy-package
    FILES:=$(LINUX_DIR)/drivers/net/phy/realtek/realtek.ko
    AUTOLOAD:=$(call AutoLoad,18,realtek,1)
 endef
@@ -529,8 +602,8 @@ define KernelPackage/phy-rtl8261n
    TITLE:=Realtek RTL8261N NBASE-T PHY driver
    KCONFIG:=CONFIG_RTL8261N_PHY
    DEPENDS:=+kmod-libphy
-   FILES:=$(LINUX_DIR)/drivers/net/phy/rtl8261n/rtl8261n.ko
-   AUTOLOAD:=$(call AutoLoad,18,rtl8261n,1)
+   FILES:=$(if $(K618),,$(LINUX_DIR)/drivers/net/phy/rtl8261n/rtl8261n.ko)
+   AUTOLOAD:=$(if $(K618),,$(call AutoLoad,18,rtl8261n,1))
 endef
 
 define KernelPackage/phy-rtl8261n/description
@@ -592,7 +665,7 @@ $(eval $(call KernelPackage,phy-aeonsemi-as21xxx))
 define KernelPackage/phy-airoha-en8811h
   SUBMENU:=$(NETWORK_DEVICES_MENU)
   TITLE:=Airoha EN8811H 2.5G Ethernet PHY
-  DEPENDS:=+airoha-en8811h-firmware +kmod-libphy
+  DEPENDS:=+airoha-en8811h-firmware +kmod-libphy +(LINUX_6_18||LINUX_7_3):kmod-phy-airoha-lib
   KCONFIG:=CONFIG_AIR_EN8811H_PHY
   FILES:= \
    $(LINUX_DIR)/drivers/net/phy/air_en8811h.ko
@@ -641,7 +714,7 @@ $(eval $(call KernelPackage,phy-motorcomm))
 define KernelPackage/dwmac-motorcomm
   SUBMENU:=$(NETWORK_DEVICES_MENU)
   TITLE:=Motorcomm PCI DWMAC support
-  DEPENDS:=@PCI_SUPPORT +kmod-phy-motorcomm +kmod-stmmac-core
+  DEPENDS:=@PCI_SUPPORT +kmod-phy-motorcomm +kmod-stmmac-core +(LINUX_6_18||LINUX_7_3):kmod-stmmac-libpci
   KCONFIG:=CONFIG_DWMAC_MOTORCOMM
   FILES:=$(LINUX_DIR)/drivers/net/ethernet/stmicro/stmmac/dwmac-motorcomm.ko
   AUTOLOAD:=$(call AutoProbe,dwmac-motorcomm,1)
@@ -1293,7 +1366,7 @@ define KernelPackage/e1000
     CONFIG_E1000_DISABLE_PACKET_SPLIT=n \
     CONFIG_E1000_NAPI=y
   FILES:=$(LINUX_DIR)/drivers/net/ethernet/intel/e1000/e1000.ko
-  AUTOLOAD:=$(call AutoLoad,35,e1000)
+  AUTOLOAD:=$(call AutoLoad,35,e1000,1)
 endef
 
 define KernelPackage/e1000/description
@@ -1361,11 +1434,12 @@ $(eval $(call KernelPackage,igbvf))
 define KernelPackage/ixgbe
   SUBMENU:=$(NETWORK_DEVICES_MENU)
   TITLE:=Intel(R) 82598/82599 PCI-Express 10 Gigabit Ethernet support
-  DEPENDS:=@PCI_SUPPORT +kmod-mdio +kmod-ptp +kmod-hwmon-core +kmod-libphy +kmod-mdio-devres
+  DEPENDS:=@PCI_SUPPORT +kmod-mdio +kmod-ptp +kmod-hwmon-core +kmod-libphy +kmod-mdio-devres +(KERNEL_DEBUG_FS&&(LINUX_6_18||LINUX_7_3)):kmod-libie-fwlog
   KCONFIG:=CONFIG_IXGBE \
     CONFIG_IXGBE_HWMON=y \
     CONFIG_IXGBE_DCA=n \
-    CONFIG_IXGBE_DCB=y
+    CONFIG_IXGBE_DCB=y \
+    CONFIG_IXGBE_IPSEC=n
   FILES:=$(LINUX_DIR)/drivers/net/ethernet/intel/ixgbe/ixgbe.ko
   AUTOLOAD:=$(call AutoLoad,35,ixgbe)
 endef
@@ -1398,7 +1472,7 @@ $(eval $(call KernelPackage,ixgbevf))
 define KernelPackage/i40e
   SUBMENU:=$(NETWORK_DEVICES_MENU)
   TITLE:=Intel(R) Ethernet Controller XL710 Family support
-  DEPENDS:=@PCI_SUPPORT +kmod-ptp +kmod-libie
+  DEPENDS:=@PCI_SUPPORT +kmod-ptp +kmod-libie +(LINUX_6_18||LINUX_7_3):kmod-libie-adminq
   KCONFIG:=CONFIG_I40E \
     CONFIG_I40E_DCB=y
   FILES:=$(LINUX_DIR)/drivers/net/ethernet/intel/i40e/i40e.ko
@@ -1415,7 +1489,7 @@ $(eval $(call KernelPackage,i40e))
 define KernelPackage/ice
   SUBMENU:=$(NETWORK_DEVICES_MENU)
   TITLE:=Intel(R) Ethernet Controller E810 Series support
-  DEPENDS:=@PCI_SUPPORT +kmod-ptp +kmod-hwmon-core +kmod-libie
+  DEPENDS:=@PCI_SUPPORT +kmod-ptp +kmod-hwmon-core +kmod-libie +(LINUX_6_18||LINUX_7_3):kmod-libie-adminq +(KERNEL_DEBUG_FS&&(LINUX_6_18||LINUX_7_3)):kmod-libie-fwlog +(LINUX_6_18||LINUX_7_3):kmod-libeth-xdp
   KCONFIG:=CONFIG_ICE \
     CONFIG_ICE_HWMON=y \
     CONFIG_ICE_HWTS=y \
@@ -1434,7 +1508,7 @@ $(eval $(call KernelPackage,ice))
 define KernelPackage/iavf
   SUBMENU:=$(NETWORK_DEVICES_MENU)
   TITLE:=Intel(R) Ethernet Adaptive Virtual Function support
-  DEPENDS:=@PCI_SUPPORT +kmod-libie
+  DEPENDS:=@PCI_SUPPORT +kmod-libie +(LINUX_6_18||LINUX_7_3):kmod-libie-adminq
   KCONFIG:= \
        CONFIG_I40EVF \
        CONFIG_IAVF
@@ -1496,7 +1570,7 @@ define KernelPackage/pcnet32
   DEPENDS:=@(PCI_SUPPORT||TARGET_malta) +kmod-mii
   KCONFIG:=CONFIG_PCNET32
   FILES:=$(LINUX_DIR)/drivers/net/ethernet/amd/pcnet32.ko
-  AUTOLOAD:=$(call AutoProbe,pcnet32)
+  AUTOLOAD:=$(call AutoProbe,pcnet32,1)
 endef
 
 define KernelPackage/pcnet32/description
@@ -1747,7 +1821,7 @@ define KernelPackage/vmxnet3
   DEPENDS:=@PCI_SUPPORT
   KCONFIG:=CONFIG_VMXNET3
   FILES:=$(LINUX_DIR)/drivers/net/vmxnet3/vmxnet3.ko
-  AUTOLOAD:=$(call AutoLoad,35,vmxnet3)
+  AUTOLOAD:=$(call AutoLoad,35,vmxnet3,1)
 endef
 
 define KernelPackage/vmxnet3/description

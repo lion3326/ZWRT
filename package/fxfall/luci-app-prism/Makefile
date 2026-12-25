@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-prism
 PKG_VERSION:=2.0.0
-PKG_RELEASE:=12
+PKG_RELEASE:=24
 PKG_LICENSE:=MIT
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
@@ -22,7 +22,7 @@ define Package/luci-app-prism/description
   LuCI 25.12 native dual-core (Mihomo + sing-box) policy routing and hardware-offload
   bridge controller with profile management, ucode JSON/YAML synthesis, customizable
   slim geodata & regional CIDR direct sets, LAN/WAN IPv4/IPv6 blacklist & whitelist
-  access control, reserved-RAM state persistence, and NPU direct-TUN & SEC telemetry.
+  access control, and NPU direct-TUN & SEC telemetry.
 endef
 
 define Package/luci-app-prism/conffiles
@@ -37,7 +37,7 @@ define Build/Prepare
 endef
 
 define Build/Compile
-	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) $(TARGET_LDFLAGS) -Wall -Wextra -O2 \
+	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) $(TARGET_LDFLAGS) -std=c11 -Wall -Wextra -Werror -O2 \
 		-o $(PKG_BUILD_DIR)/prism-mem $(PKG_BUILD_DIR)/prism-mem.c
 endef
 
@@ -45,8 +45,11 @@ define Package/luci-app-prism/install
 	$(INSTALL_DIR) $(1)/usr/libexec/prism
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/prism-mem $(1)/usr/libexec/prism/prism-mem
 	$(INSTALL_BIN) ./root/usr/libexec/prism/prism-ctl $(1)/usr/libexec/prism/prism-ctl
+	$(INSTALL_BIN) ./root/usr/libexec/prism/prism-run $(1)/usr/libexec/prism/prism-run
 	$(INSTALL_BIN) ./root/usr/libexec/prism/prism-json.uc $(1)/usr/libexec/prism/prism-json.uc
 	$(INSTALL_BIN) ./root/usr/libexec/prism/fw4-include.sh $(1)/usr/libexec/prism/fw4-include.sh
+	printf '%s\n' "$(PKG_VERSION)-r$(PKG_RELEASE)" > $(1)/usr/libexec/prism/version
+	chmod 0644 $(1)/usr/libexec/prism/version
 
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./root/etc/config/prism $(1)/etc/config/prism

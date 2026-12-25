@@ -1,10 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "zte_pond.h"
 
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -1093,6 +1097,7 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 {
 	static const uint8_t magic[8] = { 'T', 'A', 'G', 'H', '0', '2', '0', '1' };
 	ssize_t pos = -1;
+	char raw_2178[80] = { 0 };
 	char raw_2180[36] = { 0 };
 	char raw_2181[36] = { 0 };
 	char raw_2182[36] = { 0 };
@@ -1172,9 +1177,19 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 		case 2177:
 			tagh_copy_ascii(val, vlen, out->vssn,
 					sizeof(out->vssn), false);
+			/* Some factory tags omit the trailing zero nibble. */
+			if (vlen == 7 && strlen(out->vssn) == 7 &&
+			    strspn(out->vssn, "0123456789abcdefABCDEF") == 7 &&
+			    !access("/proc/device-tree/soc/bdinfo@0/"
+				    "zte,vssn-pad-trailing-zero", F_OK)) {
+				out->vssn[7] = '0';
+				out->vssn[8] = '\0';
+			}
 			break;
 		case 2178:
-			/* GPONPWD (GPON PLOAM password; distinct from 2181 PONPASSWD). */
+			/* GPONPWD (GPON PLOAM password; fallback when 2179 REG_ID is empty). */
+			tagh_copy_ascii(val, vlen, raw_2178,
+					sizeof(raw_2178), false);
 			break;
 		case 2179:
 			tagh_copy_ascii(val, vlen, out->regid,
@@ -1215,6 +1230,9 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 		 (int)(sizeof(out->loid) - 1), raw_2180);
 	snprintf(out->loid_passwd, sizeof(out->loid_passwd), "%.*s",
 		 (int)(sizeof(out->loid_passwd) - 1), raw_2181);
+	if (!out->regid[0] && raw_2178[0])
+		snprintf(out->regid, sizeof(out->regid), "%.*s",
+			 (int)(sizeof(out->regid) - 1), raw_2178);
 	if (!out->vssn[0] && strlen(raw_2182) == 8U)
 		snprintf(out->vssn, sizeof(out->vssn), "%.*s",
 			 (int)(sizeof(out->vssn) - 1), raw_2182);
@@ -1227,6 +1245,7 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 		snprintf(out->model, sizeof(out->model), "%.*s",
 			 (int)(sizeof(out->model) - 1), raw_2183);
 
+	zte_secure_zero(raw_2178, sizeof(raw_2178));
 	zte_secure_zero(raw_2180, sizeof(raw_2180));
 	zte_secure_zero(raw_2181, sizeof(raw_2181));
 	zte_secure_zero(raw_2182, sizeof(raw_2182));
@@ -1403,27 +1422,57 @@ static void save_factory_cache(const char *path, const struct zte_factory_info *
 
 static int parse_paramtag_file(const char *path, struct zte_factory_info *out)
 {
-	size_t max_read = 256 * 1024;
+	const size_t max_read = 4U * 1024U * 1024U;
+	size_t cap = 64U * 1024U, total = 0U;
 	uint8_t *buf;
-	ssize_t n;
 	int fd, ret;
 
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return -errno;
-	buf = malloc(max_read);
+	buf = malloc(cap);
 	if (!buf) {
 		close(fd);
 		return -ENOMEM;
 	}
-	n = read(fd, buf, max_read);
+	for (;;) {
+		if (total == cap) {
+			uint8_t *nb;
+
+			if (cap >= max_read)
+				break;
+			cap *= 2U;
+			if (cap > max_read)
+				cap = max_read;
+			nb = realloc(buf, cap);
+			if (!nb) {
+				zte_secure_zero(buf, total);
+				free(buf);
+				close(fd);
+				return -ENOMEM;
+			}
+			buf = nb;
+		}
+		ssize_t n = read(fd, buf + total, cap - total);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			zte_secure_zero(buf, total);
+			free(buf);
+			close(fd);
+			return -EIO;
+		}
+		if (n == 0)
+			break;
+		total += (size_t)n;
+	}
 	close(fd);
-	if (n <= 0) {
+	if (total == 0U) {
 		free(buf);
 		return -EIO;
 	}
-	ret = zte_parse_paramtag_buf(buf, (size_t)n, out);
-	zte_secure_zero(buf, (size_t)n);
+	ret = zte_parse_paramtag_buf(buf, total, out);
+	zte_secure_zero(buf, total);
 	free(buf);
 	return ret;
 }
@@ -1460,7 +1509,8 @@ int zte_load_factory_info(struct zte_factory_info *out, bool force_refresh)
 
 	{
 		static const char * const part_names[] = {
-			"parameter tags", "parameter_tags", "tagparam", "wlan"
+			"parameter tags", "parameter_tags", "tagparam", "wlan",
+			"wlan_ext"
 		};
 		char first_idx[32] = "";
 		bool any_part = false;
@@ -1625,6 +1675,25 @@ bool zte_parse_sn_8b(const char *s, uint8_t sn8[8])
 	return false;
 }
 
+void zte_format_sn_8b(const uint8_t sn8[8], char *out, size_t out_sz)
+{
+	if (!out || !out_sz)
+		return;
+	if (!sn8) {
+		out[0] = '\0';
+		return;
+	}
+	if (isalnum(sn8[0]) && isalnum(sn8[1]) &&
+	    isalnum(sn8[2]) && isalnum(sn8[3]))
+		snprintf(out, out_sz, "%c%c%c%c%02X%02X%02X%02X",
+			 sn8[0], sn8[1], sn8[2], sn8[3],
+			 sn8[4], sn8[5], sn8[6], sn8[7]);
+	else
+		snprintf(out, out_sz, "%02X%02X%02X%02X%02X%02X%02X%02X",
+			 sn8[0], sn8[1], sn8[2], sn8[3],
+			 sn8[4], sn8[5], sn8[6], sn8[7]);
+}
+
 bool zte_parse_mac_str(const char *s, uint8_t mac[6])
 {
 	char clean[32];
@@ -1706,36 +1775,290 @@ bool zte_is_calib_lock_active(void)
 	return kill((pid_t)pid, 0) == 0 || errno == EPERM;
 }
 
-int zte_find_pon_i2c_bus(void)
+static bool dt_read_be32_u32(const char *path, uint32_t *out)
 {
-	DIR *dir = opendir("/sys/bus/i2c/devices");
-	struct dirent *de;
-	int fallback = -1;
+	uint8_t raw[4];
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	ssize_t nr;
 
+	if (fd < 0)
+		return false;
+	nr = read(fd, raw, sizeof(raw));
+	close(fd);
+	if (nr != (ssize_t)sizeof(raw))
+		return false;
+	*out = ((uint32_t)raw[0] << 24) | ((uint32_t)raw[1] << 16) |
+	       ((uint32_t)raw[2] << 8) | (uint32_t)raw[3];
+	return *out != 0U;
+}
+
+int zte_find_gpon_i2c_bus(void)
+{
+	static const char * const dt_paths[] = {
+		"/sys/firmware/devicetree/base/soc/ethernet@19000000/pon/zte,gpon-i2c",
+		"/sys/firmware/devicetree/base/soc/nppt@19000000/pon/zte,gpon-i2c",
+		"/proc/device-tree/soc/ethernet@19000000/pon/zte,gpon-i2c",
+		"/proc/device-tree/soc/nppt@19000000/pon/zte,gpon-i2c",
+	};
+	uint32_t want_ph = 0;
+	DIR *dir;
+	struct dirent *de;
+	size_t i;
+
+	for (i = 0; i < sizeof(dt_paths) / sizeof(dt_paths[0]); i++) {
+		if (dt_read_be32_u32(dt_paths[i], &want_ph))
+			break;
+	}
+	if (!want_ph)
+		return -1;
+
+	dir = opendir("/sys/bus/i2c/devices");
 	if (!dir)
 		return -1;
 	while ((de = readdir(dir)) != NULL) {
-		char npath[320], name[64];
-		int idx;
+		char ph_path[352];
+		uint32_t cur_ph = 0;
+		char *end = NULL;
+		long idx;
 
-		if (strncmp(de->d_name, "i2c-", 4) != 0)
+		if (strncmp(de->d_name, "i2c-", 4) != 0 ||
+		    !isdigit((unsigned char)de->d_name[4]))
 			continue;
-		idx = atoi(de->d_name + 4);
-		if ((size_t)snprintf(npath, sizeof(npath),
+		idx = strtol(de->d_name + 4, &end, 10);
+		if (!end || *end != '\0' || idx < 0 || idx > INT_MAX)
+			continue;
+		if ((size_t)snprintf(ph_path, sizeof(ph_path),
+				     "/sys/bus/i2c/devices/%s/of_node/phandle",
+				     de->d_name) >= sizeof(ph_path))
+			continue;
+		if (dt_read_be32_u32(ph_path, &cur_ph) && cur_ph == want_ph) {
+			closedir(dir);
+			return (int)idx;
+		}
+	}
+	closedir(dir);
+	return -1;
+}
+
+int zte_find_pon_i2c_bus(void)
+{
+	int gpon_bus = zte_find_gpon_i2c_bus();
+	DIR *dir = opendir("/sys/bus/i2c/devices");
+	struct dirent *de;
+	char alias_rel[128] = "", alias_full[256] = "";
+	char alias_real[PATH_MAX] = "";
+	bool have_alias = false;
+	int best_idx = -1, best_score = 0, fallback = -1;
+
+	if (!dir)
+		return -1;
+
+	if (uci_read_first_line("/sys/firmware/devicetree/base/aliases/i2c0",
+				alias_rel, sizeof(alias_rel)) &&
+	    alias_rel[0] == '/') {
+		if ((size_t)snprintf(alias_full, sizeof(alias_full),
+				     "/sys/firmware/devicetree/base%s",
+				     alias_rel) < sizeof(alias_full) &&
+		    realpath(alias_full, alias_real) != NULL)
+			have_alias = true;
+	}
+
+	while ((de = readdir(dir)) != NULL) {
+		char npath[320], ofpath[352], name[64];
+		char of_real[PATH_MAX];
+		char *end = NULL;
+		long lidx;
+		int idx, score = 0;
+
+		if (strncmp(de->d_name, "i2c-", 4) != 0 ||
+		    !isdigit((unsigned char)de->d_name[4]))
+			continue;
+		lidx = strtol(de->d_name + 4, &end, 10);
+		if (!end || *end != '\0' || lidx < 0 || lidx > INT_MAX)
+			continue;
+		idx = (int)lidx;
+		if (idx == gpon_bus)
+			continue;
+
+		if (have_alias &&
+		    (size_t)snprintf(ofpath, sizeof(ofpath),
+				     "/sys/bus/i2c/devices/%s/of_node",
+				     de->d_name) < sizeof(ofpath) &&
+		    realpath(ofpath, of_real) != NULL &&
+		    strcmp(of_real, alias_real) == 0)
+			score = 4;
+
+		if (score == 0 &&
+		    (size_t)snprintf(npath, sizeof(npath),
 				     "/sys/bus/i2c/devices/%s/name",
-				     de->d_name) >= sizeof(npath))
-			continue;
-		if (uci_read_first_line(npath, name, sizeof(name))) {
-			if (strstr(name, "pon") || strstr(name, "gpio")) {
-				closedir(dir);
-				return idx;
-			}
+				     de->d_name) < sizeof(npath) &&
+		    uci_read_first_line(npath, name, sizeof(name))) {
+			if (strcmp(name, "i2c-pon") == 0 ||
+			    strstr(name, "14f03000") != NULL)
+				score = 3;
+			else if (strstr(name, "pon") != NULL &&
+				 strstr(name, "gpon") == NULL)
+				score = 2;
+			else if (strstr(name, "gpio") != NULL)
+				score = 1;
+		}
+
+		if (score > best_score ||
+		    (score > 0 && score == best_score &&
+		     (best_idx < 0 || idx < best_idx))) {
+			best_score = score;
+			best_idx = idx;
 		}
 		if (idx == 0)
 			fallback = 0;
 	}
 	closedir(dir);
-	return fallback;
+	return best_idx >= 0 ? best_idx : fallback;
+}
+
+int zte_detect_active_pon_mode(const char *pon_cfg_path)
+{
+	struct zte_uci_cfg ucfg;
+	int mode;
+
+#ifdef __linux__
+	{
+		struct zte_pon_info info;
+		int fd = open(ZTE_PON_DEV_PATH, O_RDONLY | O_CLOEXEC);
+
+		if (fd >= 0) {
+			memset(&info, 0, sizeof(info));
+			if (ioctl(fd, ZTE_PON_IOC_GET_INFO, &info) == 0 &&
+			    info.initialized) {
+				close(fd);
+				return (int)info.pon_mode;
+			}
+			close(fd);
+		}
+	}
+#endif
+	(void)zte_load_uci_cfg(pon_cfg_path && *pon_cfg_path ?
+			       pon_cfg_path : "/etc/config/pon",
+			       "/etc/config/zte-pon", NULL, &ucfg);
+	mode = (int)ucfg.pon_mode;
+	zte_secure_zero(&ucfg, sizeof(ucfg));
+	return mode;
+}
+
+bool zte_has_dual_bob_optics(void)
+{
+	static const char * const dt_paths[] = {
+		"/sys/firmware/devicetree/base/soc/ethernet@19000000/pon/zte,gpon-i2c",
+		"/sys/firmware/devicetree/base/soc/ethernet@19000000/pon/gpon-txp-gpios",
+		"/sys/firmware/devicetree/base/soc/ethernet@19000000/pon/gpon-mux-gpios",
+		"/sys/firmware/devicetree/base/soc/nppt@19000000/pon/zte,gpon-i2c",
+		"/sys/firmware/devicetree/base/soc/nppt@19000000/pon/gpon-txp-gpios",
+		"/sys/firmware/devicetree/base/soc/nppt@19000000/pon/gpon-mux-gpios",
+		"/proc/device-tree/soc/ethernet@19000000/pon/zte,gpon-i2c",
+		"/proc/device-tree/soc/ethernet@19000000/pon/gpon-txp-gpios",
+		"/proc/device-tree/soc/ethernet@19000000/pon/gpon-mux-gpios",
+		"/proc/device-tree/soc/nppt@19000000/pon/zte,gpon-i2c",
+		"/proc/device-tree/soc/nppt@19000000/pon/gpon-txp-gpios",
+		"/proc/device-tree/soc/nppt@19000000/pon/gpon-mux-gpios",
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(dt_paths) / sizeof(dt_paths[0]); i++) {
+		if (access(dt_paths[i], F_OK) == 0)
+			return true;
+	}
+	return false;
+}
+
+uint8_t zte_default_pon_mode(void)
+{
+	return zte_has_dual_bob_optics() ?
+	       ZTE_PON_MODE_GPON : ZTE_PON_MODE_XGPON;
+}
+
+bool zte_has_aux_bob_epon(void)
+{
+	static const char * const dt_paths[] = {
+		"/sys/firmware/devicetree/base/soc/ethernet@19000000/pon/zte,aux-bob-epon",
+		"/sys/firmware/devicetree/base/soc/nppt@19000000/pon/zte,aux-bob-epon",
+		"/proc/device-tree/soc/ethernet@19000000/pon/zte,aux-bob-epon",
+		"/proc/device-tree/soc/nppt@19000000/pon/zte,aux-bob-epon",
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(dt_paths) / sizeof(dt_paths[0]); i++) {
+		if (access(dt_paths[i], F_OK) == 0)
+			return true;
+	}
+	return false;
+}
+
+bool zte_mode_uses_aux_bob(int mode)
+{
+	if (mode == ZTE_PON_MODE_GPON)
+		return true;
+	return mode == ZTE_PON_MODE_EPON && zte_has_aux_bob_epon();
+}
+
+int zte_find_active_pon_i2c_bus(int mode_hint)
+{
+	int gpon_bus = zte_find_gpon_i2c_bus();
+
+	if (gpon_bus >= 0) {
+		int mode = mode_hint >= 0 ? mode_hint :
+			   zte_detect_active_pon_mode(NULL);
+
+		if (zte_mode_uses_aux_bob(mode))
+			return gpon_bus;
+	}
+	return zte_find_pon_i2c_bus();
+}
+
+bool zte_bosa_calib_status_ok(const char *status)
+{
+	return status &&
+	       (!strcmp(status, "applied") ||
+		!strcmp(status, "already_calibrated"));
+}
+
+bool zte_bosa_is_calibrated(int bus)
+{
+	FILE *fp;
+	char line[256];
+	char status[32] = "";
+	int calib_bus = -1;
+
+	fp = fopen(ZTE_PON_CALIB_STATE, "r");
+	if (!fp)
+		return false;
+
+	while (fgets(line, sizeof(line), fp)) {
+		char *eq = strchr(line, '=');
+		size_t vlen;
+
+		if (!eq)
+			continue;
+		*eq++ = '\0';
+		vlen = strlen(eq);
+		while (vlen > 0 && (eq[vlen - 1] == '\n' || eq[vlen - 1] == '\r'))
+			eq[--vlen] = '\0';
+		if (!strcmp(line, "calib_status") && *eq) {
+			snprintf(status, sizeof(status), "%s", eq);
+		} else if (!strcmp(line, "calib_bus") && *eq) {
+			char *end;
+			long value = strtol(eq, &end, 10);
+
+			if (end != eq && !*end && value >= 0 && value < INT_MAX)
+				calib_bus = (int)value;
+		}
+	}
+	fclose(fp);
+
+	if (!zte_bosa_calib_status_ok(status))
+		return false;
+	if (bus >= 0 && calib_bus >= 0 && calib_bus != bus)
+		return false;
+	return true;
 }
 
 bool zte_read_bosa_ddm_raw(int bus_override, uint8_t a2_60[10], int *bus_out)
@@ -1757,12 +2080,14 @@ bool zte_read_bosa_ddm_raw(int bus_override, uint8_t a2_60[10], int *bus_out)
 			bus = bus_override;
 	}
 	if (bus < 0)
-		bus = zte_find_pon_i2c_bus();
+		bus = zte_find_active_pon_i2c_bus(-1);
 	if (bus < 0)
 		return false;
 	if (bus_out)
 		*bus_out = bus;
 	if (zte_is_calib_lock_active())
+		return false;
+	if (!zte_bosa_is_calibrated(bus))
 		return false;
 
 #ifdef __linux__
@@ -1779,21 +2104,48 @@ bool zte_read_bosa_ddm_raw(int bus_override, uint8_t a2_60[10], int *bus_out)
 		if (fd < 0)
 			return false;
 
-		msgs[0].addr = 0x51U;
-		msgs[0].flags = 0;
-		msgs[0].len = 1;
-		msgs[0].buf = &reg;
+		if (bus == zte_find_gpon_i2c_bus()) {
+			/*
+			 * OEM bspdriver.ko bob_gpioi2c_readbytes @ 0x9f18 reads
+			 * GN25L95 1 byte per I2C transaction (reg + i).
+			 */
+			for (i = 0; i < 10; i++) {
+				uint8_t r = (uint8_t)(0x60U + i);
 
-		msgs[1].addr = 0x51U;
-		msgs[1].flags = I2C_M_RD;
-		msgs[1].len = 10U;
-		msgs[1].buf = a2_60;
+				msgs[0].addr = 0x51U;
+				msgs[0].flags = 0;
+				msgs[0].len = 1;
+				msgs[0].buf = &r;
 
-		rdwr.msgs = msgs;
-		rdwr.nmsgs = 2;
-		if (ioctl(fd, I2C_RDWR, &rdwr) < 0) {
-			close(fd);
-			return false;
+				msgs[1].addr = 0x51U;
+				msgs[1].flags = I2C_M_RD;
+				msgs[1].len = 1U;
+				msgs[1].buf = &a2_60[i];
+
+				rdwr.msgs = msgs;
+				rdwr.nmsgs = 2;
+				if (ioctl(fd, I2C_RDWR, &rdwr) < 0) {
+					close(fd);
+					return false;
+				}
+			}
+		} else {
+			msgs[0].addr = 0x51U;
+			msgs[0].flags = 0;
+			msgs[0].len = 1;
+			msgs[0].buf = &reg;
+
+			msgs[1].addr = 0x51U;
+			msgs[1].flags = I2C_M_RD;
+			msgs[1].len = 10U;
+			msgs[1].buf = a2_60;
+
+			rdwr.msgs = msgs;
+			rdwr.nmsgs = 2;
+			if (ioctl(fd, I2C_RDWR, &rdwr) < 0) {
+				close(fd);
+				return false;
+			}
 		}
 		close(fd);
 
@@ -1885,7 +2237,30 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 				 const char *val, bool only_if_empty)
 {
 	if (!strcmp(key, "enabled")) {
-		cfg->enabled = strcmp(val, "0") != 0;
+		if (!only_if_empty || !cfg->enabled_set) {
+			/*
+			 * Same rule as pon_master_enabled() in zte-pond.init and
+			 * zte-pon-mgr: only an explicit 0/false/no/off/disabled
+			 * turns the master switch off; empty means default (on).
+			 */
+			cfg->enabled = (strcmp(val, "0") != 0 &&
+					strcasecmp(val, "false") != 0 &&
+					strcasecmp(val, "no") != 0 &&
+					strcasecmp(val, "off") != 0 &&
+					strcasecmp(val, "disabled") != 0);
+			snprintf(cfg->enabled_raw, sizeof(cfg->enabled_raw),
+				 "%s", val);
+			cfg->enabled_set = true;
+		}
+	} else if ((!strcmp(key, "led") || !strcmp(key, "led_los") ||
+		    !strcmp(key, "los_led")) && *val) {
+		/* on (default): normal PON/LOS LED; auto: only when in use; off: disabled */
+		if (!strcmp(val, "off") || !strcmp(val, "0"))
+			cfg->led_los = 2U;
+		else if (!strcmp(val, "auto"))
+			cfg->led_los = 1U;
+		else
+			cfg->led_los = 0U;
 	} else if (!strcmp(key, "mode") && *val && (!only_if_empty || !cfg->mode_str[0])) {
 		snprintf(cfg->mode_str, sizeof(cfg->mode_str), "%s", val);
 		cfg->pon_mode = zte_mode_from_str(val);
@@ -2013,6 +2388,47 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 
 		if (gp >= 1UL && gp <= 8UL)
 			cfg->ge_ports = (uint8_t)gp;
+	} else if (!strcmp(key, "olt_time") && *val && !only_if_empty) {
+		if (!strcasecmp(val, "utc")) {
+			cfg->olt_time = true;
+			cfg->olt_time_utc = true;
+		} else {
+			cfg->olt_time = strcmp(val, "0") != 0;
+		}
+	} else if (!strcmp(key, "olt_time_utc") && *val && !only_if_empty) {
+		cfg->olt_time_utc = strcmp(val, "0") != 0;
+	} else if (!strcmp(key, "fttr_slave") && *val && !only_if_empty) {
+		cfg->fttr_slave = !strcmp(val, "1") || !strcasecmp(val, "on") ||
+				  !strcasecmp(val, "true") || !strcasecmp(val, "yes");
+	} else if (!strcmp(key, "fttr_loid") && *val && !only_if_empty) {
+		snprintf(cfg->fttr_loid, sizeof(cfg->fttr_loid), "%.24s", val);
+	} else if ((!strcmp(key, "fttr_loid_password") || !strcmp(key, "fttr_loid_passwd")) &&
+		   *val && !only_if_empty) {
+		snprintf(cfg->fttr_loid_passwd, sizeof(cfg->fttr_loid_passwd), "%.12s", val);
+	} else if (!strcmp(key, "mcast_gem") && *val && !only_if_empty) {
+		if (!strcasecmp(val, "on") || !strcmp(val, "1") ||
+		    !strcasecmp(val, "true") || !strcasecmp(val, "yes"))
+			cfg->mcast_gem = ZTE_MCAST_GEM_ON;
+		else if (!strcasecmp(val, "off") || !strcmp(val, "0") ||
+			 !strcasecmp(val, "false") || !strcasecmp(val, "no"))
+			cfg->mcast_gem = ZTE_MCAST_GEM_OFF;
+		else if (!strcasecmp(val, "auto"))
+			cfg->mcast_gem = ZTE_MCAST_GEM_AUTO;
+		else
+			fprintf(stderr,
+				"[uci] invalid pon.main.mcast_gem='%s' (expected auto|on|off); keeping current mode\n",
+				val);
+	} else if (!strcmp(key, "mgmt_vlan") && *val && !only_if_empty) {
+		if (!strcasecmp(val, "auto"))
+			cfg->mgmt_vlan = ZTE_MGMT_VLAN_AUTO;
+		else if (!strcasecmp(val, "off") || !strcmp(val, "0"))
+			cfg->mgmt_vlan = ZTE_MGMT_VLAN_OFF;
+		else if (!strcasecmp(val, "any"))
+			cfg->mgmt_vlan = ZTE_MGMT_VLAN_ANY;
+		else
+			fprintf(stderr,
+				"[uci] invalid pon.main.mgmt_vlan='%s' (expected auto|off|any); keeping current mode\n",
+				val);
 	}
 }
 
@@ -2314,13 +2730,14 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 	int r1, r2;
 	char detected_dev[16] = { 0 };
 	const char *env_net_cfg;
+	bool sn_from_uci;
 
 	if (!out)
 		return -EINVAL;
 	memset(out, 0, sizeof(*out));
 
 	out->enabled = true;
-	out->pon_mode = ZTE_PON_MODE_XGPON;
+	out->pon_mode = zte_default_pon_mode();
 	out->omci_tx_mode = 5;
 	out->omci_ik_mode = ZTE_PON_IK_AFTER_NEXT_TX;
 	out->i2c_bus = -1;
@@ -2331,6 +2748,16 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 	out->ctc_oui[1] = 0x11;
 	out->ctc_oui[2] = 0x11;
 	out->ge_ports = 4;
+	out->mcast_gem = ZTE_MCAST_GEM_AUTO;
+	out->mgmt_vlan = ZTE_MGMT_VLAN_AUTO;
+	out->olt_time = true;
+	out->olt_time_utc = false;
+	/* What a CT FTTR master expects of its slaves (ZWRT ct_fttr profile).
+	 * Reported only with fttr_slave on.
+	 */
+	out->fttr_slave = false;
+	snprintf(out->fttr_loid, sizeof(out->fttr_loid), "subGateway");
+	snprintf(out->fttr_loid_passwd, sizeof(out->fttr_loid_passwd), "0000000000");
 	if (detect_pon_netdev(detected_dev, sizeof(detected_dev)))
 		snprintf(out->netdev, sizeof(out->netdev), "%s", detected_dev);
 	else
@@ -2393,6 +2820,7 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 	 * leaves them empty. Never backfill factory RegID/LOID/LOID password and
 	 * never overwrite user-configured LuCI/UCI fields.
 	 */
+	sn_from_uci = out->sn[0] != '\0';
 	if (fac && fac->valid) {
 		if (!out->sn[0] && fac->sn[0])
 			snprintf(out->sn, sizeof(out->sn), "%.19s", fac->sn);
@@ -2426,10 +2854,71 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 		if (!out->equipment_id[0])
 			derive_model_short_id(fac ? fac->model : NULL,
 					      out->equipment_id, sizeof(out->equipment_id));
-		if (!sn_parsed) {
-			memcpy(out->sn_bytes, out->vendor_id, 4);
-			memset(&out->sn_bytes[4], 0, 4);
+		if (sn_parsed) {
+			snprintf(out->sn_source, sizeof(out->sn_source), "%s",
+				 sn_from_uci ? "uci" : "factory");
+		} else if (out->sn[0]) {
+			/*
+			 * A configured SN that does not parse is not used for the
+			 * OMCI serial: record it so zte-pond / zte-ponctl can warn
+			 * and status can show it, instead of falling back silently.
+			 */
+			snprintf(out->sn_rejected, sizeof(out->sn_rejected), "%s",
+				 out->sn);
+			snprintf(out->sn_rejected_from,
+				 sizeof(out->sn_rejected_from), "%s",
+				 sn_from_uci ? "uci" : "factory");
 		}
+		if (!sn_parsed) {
+			uint8_t mac_fb[6] = { 0 };
+			bool have_mac = false;
+
+			if (out->pon_mac_set) {
+				memcpy(mac_fb, out->pon_mac_bytes, 6U);
+				have_mac = true;
+			} else if (fac && fac->mac[0]) {
+				unsigned int b[6];
+
+				if (sscanf(fac->mac, "%x:%x:%x:%x:%x:%x",
+					   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
+					for (size_t mi = 0; mi < 6U; mi++)
+						mac_fb[mi] = (uint8_t)b[mi];
+					have_mac = true;
+				}
+			} else {
+				FILE *mfp = fopen("/sys/class/net/br-lan/address", "r");
+
+				if (!mfp)
+					mfp = fopen("/sys/class/net/eth0/address", "r");
+				if (mfp) {
+					unsigned int b[6];
+
+					if (fscanf(mfp, "%x:%x:%x:%x:%x:%x",
+						   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
+						for (size_t mi = 0; mi < 6U; mi++)
+							mac_fb[mi] = (uint8_t)b[mi];
+						have_mac = true;
+					}
+					fclose(mfp);
+				}
+			}
+			memcpy(out->sn_bytes, out->vendor_id, 4);
+			if (have_mac) {
+				memcpy(&out->sn_bytes[4], &mac_fb[2], 4U);
+				if (!out->sn[0])
+					snprintf(out->sn, sizeof(out->sn),
+						 "%.4s%02X%02X%02X%02X",
+						 out->vendor_id,
+						 mac_fb[2], mac_fb[3],
+						 mac_fb[4], mac_fb[5]);
+			} else {
+				memset(&out->sn_bytes[4], 0, 4);
+			}
+			snprintf(out->sn_source, sizeof(out->sn_source), "%s",
+				 have_mac ? "mac-derived" : "vendor-only");
+		}
+		zte_format_sn_8b(out->sn_bytes, out->sn_omci,
+				 sizeof(out->sn_omci));
 	}
 
 	if (!out->omcc_ver_explicit)

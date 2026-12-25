@@ -62,10 +62,19 @@ function copyTextFallback(text) {
 	});
 }
 
+function fmtPeerTime(sec) {
+	var d = new Date(Number(sec) * 1000);
+	function two(n) { return String(n).padStart(2, '0'); }
+	if (!(Number(sec) > 0))
+		return '-';
+	return d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate()) +
+		' ' + two(d.getHours()) + ':' + two(d.getMinutes());
+}
+
 function renderKvRow(label, value) {
 	return E('div', { 'class': 'zpon-kv-row' }, [
-		E('span', { 'class': 'zpon-kv-k' }, label),
-		E('span', { 'class': 'zpon-kv-v' }, (value !== null && value !== undefined && value !== '') ? String(value) : '-')
+		E('span', { 'class': 'zpon-kv-k' }, [ String(label == null ? '' : label) ]),
+		E('span', { 'class': 'zpon-kv-v' }, [ (value !== null && value !== undefined && value !== '') ? String(value) : '-' ])
 	]);
 }
 
@@ -79,6 +88,8 @@ return view.extend({
 	omciWrap: null,
 	eventsWrap: null,
 	regsPre: null,
+	peersData: null,
+	peersWrap: null,
 
 	load: function() {
 		var self = this;
@@ -92,7 +103,8 @@ return view.extend({
 				return {};
 			}),
 			api.execMgrJson('capture-omci-json', { total_captured: 0, count: 0, frames: [] }),
-			api.execMgr('events').catch(function() { return '[]'; })
+			api.execMgr('events').catch(function() { return '[]'; }),
+			api.execMgrJson('peers-json', null)
 		]);
 	},
 
@@ -108,8 +120,10 @@ return view.extend({
 			if (!q)
 				return true;
 			var hay = [
-				f.me_name, f.class_id, f.entity_id,
-				f.action_name, f.tci, f.hex, f.dir
+				f.protocol, f.me_name, f.class_id, f.entity_id,
+				f.action_name, f.tci, f.oam_code_name, f.oam_code,
+				f.ext_opcode_name, f.vendor, f.oui, f.flags,
+				f.summary, f.hex, f.dir
 			].join(' ').toLowerCase();
 			return hay.indexOf(q) !== -1;
 		});
@@ -137,18 +151,31 @@ return view.extend({
 				]),
 				E('tbody', {}, filtered.map(function(f, idx) {
 					var isRx = String(f.dir || '').toUpperCase() === 'RX';
+					var isEponOam = f.protocol === 'epon_oam';
 					var ts = isFinite(Number(f.mono_ns)) ? (Number(f.mono_ns) / 1e9).toFixed(3) : '-';
 					var tciHex = isFinite(Number(f.tci)) ? ('0x' + Number(f.tci).toString(16).padStart(4, '0')) : '-';
 					var eidHex = isFinite(Number(f.entity_id)) ? ('0x' + Number(f.entity_id).toString(16).padStart(4, '0')) : '-';
 					var actLabel = (f.action_name || String(f.action || '-')) + (f.ak ? ' Resp' : '');
+					var micOrProto = isEponOam
+						? api.pill('info', 'OAM')
+						: api.pill(f.mic_ok ? 'ok' : 'warn', f.mic_ok ? 'OK' : 'N/A');
+					var tciOrFlags = isEponOam
+						? (f.flags || (isFinite(Number(f.flags_num)) ? ('0x' + Number(f.flags_num).toString(16).padStart(4, '0')) : '-'))
+						: tciHex;
+					var actionOrCode = isEponOam
+						? (f.ext_opcode_name ? ((f.vendor ? f.vendor + ' ' : '') + f.ext_opcode_name) : (f.oam_code_name || String(f.oam_code || '-')))
+						: actLabel;
+					var entityOrSummary = isEponOam
+						? (f.summary || (f.oam_code_name || 'EPON OAM 0x8809'))
+						: ((f.me_name || 'ME') + '(' + f.class_id + '):' + eidHex);
 					return E('tr', {}, [
 						E('td', { 'class': 'zpon-mono' }, String(idx + 1)),
 						E('td', { 'class': 'zpon-mono' }, ts),
 						E('td', {}, api.pill(isRx ? 'info' : 'ok', isRx ? 'RX' : 'TX')),
-						E('td', {}, api.pill(f.mic_ok ? 'ok' : 'warn', f.mic_ok ? 'OK' : 'N/A')),
-						E('td', { 'class': 'zpon-mono' }, tciHex),
-						E('td', {}, actLabel),
-						E('td', { 'class': 'zpon-mono' }, (f.me_name || 'ME') + '(' + f.class_id + '):' + eidHex),
+						E('td', {}, micOrProto),
+						E('td', { 'class': 'zpon-mono' }, tciOrFlags),
+						E('td', {}, actionOrCode),
+						E('td', { 'class': 'zpon-mono' }, entityOrSummary),
 						E('td', { 'class': 'zpon-mono', 'style': 'font-size:11px;word-break:break-all;min-width:220px;' }, f.hex || '')
 					]);
 				}))
@@ -200,13 +227,79 @@ return view.extend({
 						detail = JSON.stringify(copy);
 					}
 					return E('tr', {}, [
-						E('td', { 'class': 'zpon-mono' }, formatEventSeqTime(ev)),
+						E('td', { 'class': 'zpon-mono' }, [ String(formatEventSeqTime(ev)) ]),
 						E('td', {}, api.pill(tone, String(kind))),
-						E('td', { 'class': 'zpon-mono', 'style': 'font-size:11.5px;word-break:break-word;' }, String(detail))
+						E('td', { 'class': 'zpon-mono', 'style': 'font-size:11.5px;word-break:break-word;' }, [ String(detail) ])
 					]);
 				}))
 			])
 		]);
+	},
+
+	peersBadgeText: function() {
+		var d = this.peersData;
+		return (d && d.supported)
+			? _('ONUs found: %d').format(d.count || 0)
+			: _('N/A');
+	},
+
+	renderPeers: function() {
+		var d = this.peersData;
+
+		if (!d)
+			return E('div', { 'class': 'zpon-empty' }, _('The ONU list could not be read.'));
+		if (!d.supported)
+			return E('div', { 'class': 'zpon-empty' },
+				_('The ONU list is not available: %s').format(d.error || '-'));
+
+		var peers = Array.isArray(d.peers) ? d.peers : [];
+		var body = peers.length
+			? E('div', { 'class': 'zpon-table-wrap' }, [
+				E('table', { 'class': 'zpon-table' }, [
+					E('thead', {}, [
+						E('tr', {}, [
+							E('th', {}, _('ONU-ID')),
+							E('th', {}, _('Serial Number')),
+							E('th', {}, _('Registrations')),
+							E('th', {}, _('First Seen')),
+							E('th', {}, _('Last Registered')),
+							E('th', {}, _('Note'))
+						])
+					]),
+					E('tbody', {}, peers.map(function(p) {
+						return E('tr', {}, [
+							E('td', { 'class': 'zpon-mono' }, String(p.onu_id)),
+							E('td', { 'class': 'zpon-mono' }, p.sn || '-'),
+							E('td', { 'class': 'zpon-mono' }, String(p.regs || 0)),
+							E('td', { 'class': 'zpon-mono' }, fmtPeerTime(p.first)),
+							E('td', { 'class': 'zpon-mono' }, fmtPeerTime(p.last)),
+							E('td', {}, p.self
+								? api.pill('ok', _('This unit'))
+								: (p.replaced ? api.pill('muted', _('Replaced')) : ''))
+						]);
+					}))
+				])
+			])
+			: E('div', { 'class': 'zpon-empty' }, _('No ONU has been recorded yet.'));
+
+		return E('div', {}, [
+			body,
+			E('div', { 'class': 'zpon-card-sub', 'style': 'margin-top:8px;' },
+				_('Recording since %s · replaced: %d · registrations heard since the driver was loaded: %d')
+					.format(fmtPeerTime(d.since), d.replaced || 0, d.assign_rx || 0))
+		]);
+	},
+
+	refreshPeers: function(badgeEl) {
+		var self = this;
+		return api.execMgrJson('peers-json').then(function(d) {
+			self.peersData = d;
+			badgeEl.textContent = self.peersBadgeText();
+			self.peersWrap.innerHTML = '';
+			self.peersWrap.appendChild(self.renderPeers());
+		}).catch(function(err) {
+			api.notify('error', _('Failed to read the ONU list: %s').format(err && err.message ? err.message : String(err)));
+		});
 	},
 
 	runBackupDownload: function(btn, cmd, filename, label) {
@@ -232,6 +325,47 @@ return view.extend({
 		var opt = status.optical || {};
 		this.omciData = (res && res[1]) || { total_captured: 0, count: 0, frames: [] };
 		this.eventsData = parseEvents(res && res[2]);
+		this.peersData = (res && res[3]) || null;
+
+		/* 0. ONUs sharing this PON port */
+		var peersBadge = api.pill('info', this.peersBadgeText());
+		this.peersWrap = E('div', {}, [this.renderPeers()]);
+		var peersCard = E('section', { 'class': 'zpon-card' }, [
+			E('div', { 'class': 'zpon-card-header' }, [
+				E('div', {}, [
+					E('h3', { 'class': 'zpon-card-title' }, _('ONUs on This PON Port')),
+					E('div', { 'class': 'zpon-card-sub' }, _('Every ONU is listed once, after it has registered with the OLT while this unit was listening. ONUs that stayed online all the time are not visible, so the number is a minimum that grows over time.'))
+				]),
+				E('div', { 'class': 'zpon-toolbar' }, [
+					peersBadge,
+					E('button', {
+						'type': 'button',
+						'class': 'zpon-btn zpon-btn-primary',
+						'click': function(ev) {
+							var b = ev.currentTarget;
+							b.disabled = true;
+							self.refreshPeers(peersBadge).then(function() { b.disabled = false; });
+						}
+					}, _('Refresh')),
+					E('button', {
+						'type': 'button',
+						'class': 'zpon-btn zpon-btn-danger',
+						'click': function(ev) {
+							var b = ev.currentTarget;
+							if (!confirm(_('Forget all recorded ONUs? This cannot be undone.')))
+								return;
+							b.disabled = true;
+							api.execMgr('clear-peers').then(function() {
+								return self.refreshPeers(peersBadge);
+							}).catch(function(err) {
+								api.notify('error', _('Error: %s').format(err && err.message ? err.message : String(err)));
+							}).then(function() { b.disabled = false; });
+						}
+					}, _('Clear'))
+				])
+			]),
+			this.peersWrap
+		]);
 
 		/* 1. OMCI Frame Inspector */
 		var omciBadge = api.pill('info', _('Captured: %d · Showing: %d').format(
@@ -275,6 +409,7 @@ return view.extend({
 					dirSelect,
 					searchInput,
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn zpon-btn-primary',
 						'click': function(ev) {
 							var b = ev.currentTarget;
@@ -296,6 +431,7 @@ return view.extend({
 					E('div', { 'class': 'zpon-card-sub' }, _('Recent OMCI / OAM provisioning and state transition events'))
 				]),
 				E('button', {
+					'type': 'button',
 					'class': 'zpon-btn',
 					'click': function(ev) {
 						var b = ev.currentTarget;
@@ -340,6 +476,7 @@ return view.extend({
 						E('div', { 'class': 'zpon-backup-desc' }, _('Dump raw parameter tags partition containing SN, MAC, and TAGH0201 factory fields.'))
 					]),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn',
 						'click': function(ev) {
 							self.runBackupDownload(ev.currentTarget, 'backup-param', 'zte-pon-mtd-param.bin', _('Factory parameter backup'));
@@ -352,6 +489,7 @@ return view.extend({
 						E('div', { 'class': 'zpon-backup-desc' }, _('Dump raw optical calibration partition (SG350H GN25L95_datas or F7005MV3 usercfg/parameter tags).'))
 					]),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn',
 						'click': function(ev) {
 							self.runBackupDownload(ev.currentTarget, 'backup-calib', 'zte-pon-mtd-calib.bin', _('BOSA calibration backup'));
@@ -364,6 +502,7 @@ return view.extend({
 						E('div', { 'class': 'zpon-backup-desc' }, _('Collect PON telemetry, OMCI captures, NPU status, and redacted system logs (.tar.gz).'))
 					]),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn zpon-btn-primary',
 						'click': function(ev) {
 							self.runBackupDownload(ev.currentTarget, 'collect-debug', 'zte-pon-debug.tar.gz', _('Diagnostic bundle'));
@@ -385,6 +524,7 @@ return view.extend({
 				]),
 				E('div', { 'class': 'zpon-toolbar' }, [
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn zpon-btn-primary',
 						'click': function(ev) {
 							var b = ev.currentTarget;
@@ -401,6 +541,7 @@ return view.extend({
 						}
 					}, _('Load Registers')),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn',
 						'click': function() {
 							if (!self.regsText)
@@ -418,6 +559,7 @@ return view.extend({
 		]);
 
 		return E('div', { 'class': 'zpon-root' }, [
+			peersCard,
 			omciCard,
 			eventsCard,
 			backupCard,

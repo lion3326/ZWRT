@@ -185,7 +185,7 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +	m->used = false;
 +	if (p->active_buckets)
 +		p->active_buckets--;
-+	WRITE_ONCE(eth->seddr_plcr_active, p->active_buckets);
++	WRITE_ONCE(eth->plcr_active_buckets, p->active_buckets);
 +	return 0;
 +}
 +
@@ -393,7 +393,7 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +	m->uncertain = false;
 +	profile->refs++;
 +	p->active_buckets++;
-+	WRITE_ONCE(eth->seddr_plcr_active, p->active_buckets);
++	WRITE_ONCE(eth->plcr_active_buckets, p->active_buckets);
 +
 +	if (profile->refs == 1) {
 +		p->active_profiles++;
@@ -508,7 +508,7 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +EXPORT_SYMBOL_GPL(zte_nppt_meter_flow_id);
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-meter.h
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,40 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _ZX279133_METER_H
 +#define _ZX279133_METER_H
@@ -535,8 +535,19 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +			   struct zx279133_eth *eth,
 +			   const struct zte_nppt_plcr_profile *profile,
 +			   u8 slot, bool download, struct zte_nppt_meter **out);
++#define ZX279133_WAN_DL_PLCR_ID		4095U
++#define ZX279133_WAN_DL_PLCR_BUCKET	(32U + 64U + (4095U - 2100U))
++
 +u32 zx279133_meter_active_count(struct zx279133_meter_pool *pool);
 +u32 zx279133_meter_flow_capacity(struct zx279133_eth *eth);
++int zx279133_meter_wan_dl_pipe_set(struct zx279133_meter_pool **pool,
++				   struct zx279133_eth *eth,
++				   u64 cir_bps, u64 pir_bps, bool ecn_mark);
++#define ZX279133_WIFI_AQL_FLOW_BASE	520U
++#define ZX279133_WIFI_AQL_SLOTS		128U
++int zx279133_meter_wifi_aql_set(struct zx279133_meter_pool **pool,
++				struct zx279133_eth *eth,
++				u8 sta_slot, u32 rate_kbps);
 +#endif
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-native.c
@@ -1732,7 +1743,7 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +}
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -0,0 +1,3910 @@
+@@ -0,0 +1,3912 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -4990,11 +5001,13 @@ Subject: [PATCH] net: zte: add ZX279133 PPU microcode loader, SE/SMMU0 tables, N
 +
 +	inst_num = get_unaligned_be32(fw->data + 8);
 +	first = get_unaligned_be32(fw->data + 12);
-+	if (!first || first > ZX279133_MCODE_INST_NUM - 80 ||
++	if (!first || first > ZX279133_MCODE_INST_NUM - 80)
++		goto err_fw;
++	first = ALIGN(first, 4);
++	if (first > ZX279133_MCODE_INST_NUM - 80 ||
 +	    first * 8 + 16 > fw->size || inst_num * 8 < 624 ||
 +	    inst_num * 8 + 16 > fw->size)
 +		goto err_fw;
-+	first = ALIGN(first, 4);
 +	fw_crc = crc32_le(~0U, fw->data, fw->size) ^ ~0U;
 +	hash = rx_hash && fw->size == 103456 && fw_crc == 0xef1d7647;
 +	if (rx_hash && !hash)

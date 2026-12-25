@@ -69,6 +69,7 @@ return view.extend({
 			var syncBtns = [];
 			if (isSingbox) {
 				syncBtns.push(E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-action',
 					'click': function(ev) {
 						ev.preventDefault();
@@ -86,6 +87,7 @@ return view.extend({
 				}, _('更新 sing-box 规则集 (.srs)')));
 			} else {
 				syncBtns.push(E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-action',
 					'click': function(ev) {
 						ev.preventDefault();
@@ -102,6 +104,7 @@ return view.extend({
 					}
 				}, _('更新精简 GeoIP 库')));
 				syncBtns.push(E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-neutral',
 					'click': function(ev) {
 						ev.preventDefault();
@@ -123,6 +126,7 @@ return view.extend({
 			}
 
 			syncBtns.push(E('button', {
+				'type': 'button',
 				'class': 'btn cbi-button cbi-button-reload',
 				'click': function(ev) {
 					ev.preventDefault();
@@ -299,9 +303,22 @@ return view.extend({
 			_('将局域网终端发往 53 端口的解析请求重定向至核心内置 DNS 监听器。'));
 		o.default = '1';
 
+		o = s.taboption('dns', form.Flag, 'local_dns_hijack', _('接管路由器本机 DNS 请求'),
+			_('在 output 链将路由器本机发往 127.0.0.1 / ::1 53 端口的 UDP/TCP 解析请求重定向至核心内置 DNS 监听器，避免本机服务（订阅更新、DDNS、终端查询等）绕过核心遭受 DNS 污染。已按 routing_mark 豁免核心自身上游查询；若关闭配置覆写且自定义配置未设 routing_mark/default_mark，请勿将 127.0.0.1:53 设为上游 DNS；需保留真实 IP 的本机域名（如 DDNS / WireGuard / 直连订阅）可加入下方 Fake-IP Filter。'));
+		o.default = '0';
+		o.depends('dns_hijack', '1');
+
 		o = s.taboption('dns', form.Value, 'dns_port', _('内置 DNS 监听端口'));
 		o.datatype = 'port';
 		o.default = '1053';
+		o.depends('override_enable', '1');
+
+		o = s.taboption('dns', form.ListValue, 'dns_ipv6', _('IPv6 DNS 解析 (Mihomo)'),
+			_('控制生成的 Mihomo DNS 配置是否返回 AAAA 记录，不改变 IPv6 流量支持。关闭后，仅有 AAAA 记录的域名可能无法解析；IPv6 Fake-IP 地址池仅在同时开启 IPv6 流量支持与 IPv6 DNS 解析时生成（若关闭 IPv6 流量支持但强制启用 IPv6 DNS 解析，仅 Fake-IP Filter 命中域名返回真实 AAAA 记录）。'));
+		o.value('inherit', _('跟随 IPv6 流量设置（默认）'));
+		o.value('1', _('启用'));
+		o.value('0', _('禁用'));
+		o.default = 'inherit';
 		o.depends('override_enable', '1');
 
 		o = s.taboption('dns', form.DynamicList, 'cn_dns', _('本地递归 DNS 服务器'),

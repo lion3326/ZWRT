@@ -1,11 +1,11 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-flowproxy
-PKG_VERSION:=1.0.3
-PKG_RELEASE:=15
+PKG_VERSION:=2.0.0
+PKG_RELEASE:=8
 
-LUCI_TITLE:=LuCI Support for FlowProxy Traffic Diversion
-LUCI_DEPENDS:=+luci-base +nftables +ip-full +iputils-arping +curl +jsonfilter
+LUCI_TITLE:=LuCI Support for FlowProxy
+LUCI_DEPENDS:=+luci-base +rpcd +ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus +nftables +ip-full +iputils-arping +curl +jsonfilter
 
 define Package/$(PKG_NAME)/conffiles
 /etc/config/flowproxy
@@ -14,6 +14,9 @@ endef
 define Package/$(PKG_NAME)/postinst
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] || {
+	if [ -f /etc/uci-defaults/97-flowproxy-v2-npu ]; then
+		sh /etc/uci-defaults/97-flowproxy-v2-npu >/dev/null 2>&1 && rm -f /etc/uci-defaults/97-flowproxy-v2-npu || true
+	fi
 	rm -f /tmp/luci-indexcache.*
 	rm -rf /tmp/luci-modulecache/
 	if [ -x /etc/init.d/flowproxy-guard ]; then
@@ -45,6 +48,7 @@ endef
 define Package/$(PKG_NAME)/postrm
 #!/bin/sh
 if [ -z "$${IPKG_INSTROOT}" ] && [ "$${1:-remove}" = remove ]; then
+	/usr/sbin/flowproxy-engine seddr-scrub >/dev/null 2>&1 || true
 	rm -rf /tmp/flowproxy
 	rm -f /etc/flowproxy/dns_backup.state
 	rm -f /var/log/flowproxy.log*

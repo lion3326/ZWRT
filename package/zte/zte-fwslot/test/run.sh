@@ -41,8 +41,8 @@ fw flash "$VENDOR" 2>/dev/null; t "flash vendor package" '[ $? -eq 0 ]'
 run_in $S0
 fw flash "$OWRT" 2>/dev/null;   t "flash OpenWrt package" '[ $? -eq 0 ]'
 v0=$(json 'd["slots"][0]["version"]'); echo "        slot 0 version: $v0"
-t "slot 0 holds the vendor firmware"  '[ -n "$v0" ] && [[ "$v0" != *ImmortalWrt* ]]'
-t "slot 1 holds ImmortalWrt"          'json "d[\"slots\"][1][\"version\"]" | grep -q ImmortalWrt'
+t "slot 0 holds the vendor firmware"  '[ -n "$v0" ] && [[ "$v0" != *ZWRT* ]] && [[ "$v0" != *ImmortalWrt* ]]'
+t "slot 1 holds ZWRT/ImmortalWrt"     'json "d[\"slots\"][1][\"version\"]" | grep -qE "ZWRT|ImmortalWrt"'
 t "newest header wins: next boot is slot 1" '[ "$(json "d[\"next\"]")" = 1 ]'
 t "running slot is reported"          '[ "$(json "d[\"running\"]")" = 0 ]'
 fw info | sed 's/^/        /'

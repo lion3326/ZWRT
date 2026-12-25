@@ -509,7 +509,6 @@ $(eval $(call KernelPackage,gre6))
 define KernelPackage/tun
   SUBMENU:=$(NETWORK_SUPPORT_MENU)
   TITLE:=Universal TUN/TAP driver
-  DEPENDS:=@!TARGET_zte
   KCONFIG:=CONFIG_TUN
   FILES:=$(LINUX_DIR)/drivers/net/tun.ko
   AUTOLOAD:=$(call AutoLoad,30,tun)
@@ -1322,6 +1321,7 @@ define KernelPackage/rxrpc
   AUTOLOAD:=$(call AutoLoad,30,rxrpc)
   DEPENDS:= \
 	+kmod-crypto-fcrypt \
+	+(LINUX_6_18||LINUX_7_3):kmod-crypto-des \
 	+kmod-crypto-hmac \
 	+kmod-crypto-manager \
 	+kmod-crypto-md5 \

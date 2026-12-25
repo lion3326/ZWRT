@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-lumen
 PKG_VERSION:=1.2.1
-PKG_RELEASE:=4
+PKG_RELEASE:=9
 PKG_LICENSE:=MIT
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
@@ -16,7 +16,7 @@ define Package/luci-app-lumen
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=LuCI Lightweight Pure-C Edge Gateway (Lumen)
-  DEPENDS:=+luci-base +rpcd +libopenssl +libuci +libjson-c +nftables-json +ca-bundle
+  DEPENDS:=+luci-base +rpcd +ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus +libopenssl +libuci +libjson-c +nftables-json +ca-bundle
   DEFAULT:=n
 endef
 
@@ -96,8 +96,8 @@ define Package/luci-app-lumen/install
 	$(LN) /var/run/lumen/fw4-input.nft $(1)/usr/share/nftables.d/chain-pre/input/96-lumen.nft
 	$(LN) /var/run/lumen/fw4-forward.nft $(1)/usr/share/nftables.d/chain-pre/forward/96-lumen.nft
 
-	$(INSTALL_DIR) $(1)/usr/libexec/rpcd
-	$(INSTALL_BIN) ./root/usr/libexec/rpcd/luci.lumen $(1)/usr/libexec/rpcd/luci.lumen
+	$(INSTALL_DIR) $(1)/usr/share/rpcd/ucode
+	$(INSTALL_DATA) ./root/usr/share/rpcd/ucode/luci.lumen $(1)/usr/share/rpcd/ucode/luci.lumen
 
 	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d
 	$(INSTALL_DATA) ./root/usr/share/luci/menu.d/luci-app-lumen.json $(1)/usr/share/luci/menu.d/luci-app-lumen.json
@@ -121,6 +121,7 @@ define Package/luci-app-lumen/postinst
 [ -n "$${IPKG_INSTROOT}" ] || {
 	rm -f /usr/share/nftables.d/chain-pre/input_wan/96-lumen.nft \
 	      /usr/share/nftables.d/chain-pre/forward_wan/96-lumen.nft \
+	      /usr/libexec/rpcd/luci.lumen \
 	      /www/luci-static/resources/view/lumen/overview.js 2>/dev/null || true
 	rm -f /tmp/luci-indexcache.*
 	rm -rf /tmp/luci-modulecache/

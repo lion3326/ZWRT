@@ -118,13 +118,14 @@ return view.extend({
 						])
 					].concat(rows))
 				]),
-				E('div', { 'class': 'right', 'style': 'margin-top:14px;' }, [
+				E('div', { 'class': 'button-row' }, [
 					E('button', {
+						'type': 'button',
 						'class': 'btn cbi-button cbi-button-neutral',
-						'style': 'margin-right:8px;',
 						'click': ui.hideModal
 					}, _('取消')),
 					E('button', {
+						'type': 'button',
 						'class': 'btn cbi-button cbi-button-positive',
 						'click': function() {
 							var picked = [];
@@ -144,7 +145,7 @@ return view.extend({
 						}
 					}, _('添加所选终端'))
 				])
-			]);
+			], 'cbi-modal');
 		};
 
 		var renderSummaryBox = function() {
@@ -164,6 +165,7 @@ return view.extend({
 
 			var quickBtns = [
 				E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-action',
 					'click': function(ev) {
 						ev.preventDefault();
@@ -174,6 +176,7 @@ return view.extend({
 
 			if (lanCidr) {
 				quickBtns.push(E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-neutral',
 					'click': function(ev) {
 						ev.preventDefault();
@@ -184,6 +187,7 @@ return view.extend({
 
 			if (lanV6Prefix) {
 				quickBtns.push(E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-neutral',
 					'click': function(ev) {
 						ev.preventDefault();

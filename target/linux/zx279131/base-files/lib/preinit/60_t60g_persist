@@ -1,0 +1,50 @@
+#!/bin/sh
+# T60G initramfs configuration persistence.
+#
+# The `persist` MTD partition (last 4 MiB of the physical kernel0 area) is a
+# JFFS2 filesystem holding the overlayfs upper/work directories for /etc.
+# The rootfs in the initramfs remains the read-only lower layer, so firmware
+# defaults and scripts are updated by a kernel0 sysupgrade while user config
+# changes in /etc are kept in `persist`.
+
+t60g_mount_persist() {
+	local dev mp upper work
+
+	[ "$(board_name)" = "ruijie,t60g" ] || return 0
+	[ "$FAILSAFE" = "true" ] && return 0
+	[ -n "$INITRAMFS" ] || return 0
+
+	mp=/persist
+	upper="$mp/etc-upper"
+	work="$mp/etc-work"
+	dev="$(find_mtd_part persist)"
+	[ -n "$dev" ] || {
+		 echo "t60g-persist: persist partition not found" >&2
+		 return 0
+	}
+	[ -b "$dev" ] || [ -c "$dev" ] || {
+		echo "t60g-persist: $dev missing" >&2
+		return 0
+	}
+
+	mkdir -p "$mp"
+	grep -q " $mp " /proc/mounts || {
+		mount -t jffs2 "$dev" "$mp" || {
+			echo "t60g-persist: mount $dev on $mp failed" >&2
+			return 0
+		}
+	}
+
+	mkdir -p "$upper" "$work"
+	if ! mount -t overlay overlay -o "lowerdir=/etc,upperdir=$upper,workdir=$work" /etc; then
+		echo "t60g-persist: overlay mount failed, retrying with clean workdir" >&2
+		rm -rf "$work"/* 2>/dev/null
+		mount -t overlay overlay -o "lowerdir=/etc,upperdir=$upper,workdir=$work" /etc || {
+			echo "t60g-persist: overlay retry failed, continuing without persistence" >&2
+			return 0
+		}
+	fi
+	echo "t60g-persist: mounted $dev at $mp (overlay on /etc)" >&2
+}
+
+boot_hook_add preinit_main t60g_mount_persist

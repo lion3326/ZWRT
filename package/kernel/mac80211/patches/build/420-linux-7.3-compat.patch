@@ -1,15 +1,16 @@
 From: ZWRT Project <dev@zwrt.local>
 Subject: [PATCH] backports: add Linux 7.3 compatibility shims
 
-Adapt backports-6.18.55 to Linux 7.3 kernels:
+Adapt backports-6.18.67 to Linux 7.3 kernels:
 - Recognize 7.x kernel versions in Makefile Kconfig.versions generator.
 - Include <linux/hex.h> from backport-include/linux/kernel.h on >= 7.0
   so mac_pton() and hex helpers remain available to cfg80211/mac80211.
 - Guard SOCKWQ_ASYNC_{NOSPACE,WAITDATA} fallback macros on < 7.0 since
   Linux 7.x defines them as enum socket_flags rather than macros.
-- Pass dev_net(dev) to wireless_nlevent_flush() on Linux >= 7.0.
-- Return const struct ns_common * via to_ns_common() from
-  wiphy_namespace() on Linux >= 7.0.
+- Use strscpy_pad() instead of removed strncpy() in net/mac80211/trace.h
+  when CONFIG_EVENT_TRACING / CONFIG_KPROBE_EVENTS is enabled.
+(wireless_nlevent_flush and wiphy_namespace Linux 7.x shims are now
+upstream in backports-6.18.67.)
 ---
 --- a/Makefile
 +++ b/Makefile
@@ -58,41 +59,14 @@ Adapt backports-6.18.55 to Linux 7.3 kernels:
 +#endif
  
  #endif /* __BACKPORT_LINUX_NET_H */
---- a/net/wireless/core.c
-+++ b/net/wireless/core.c
-@@ -1761,7 +1761,11 @@
- 		return NOTIFY_DONE;
- 	}
- 
-+#if LINUX_VERSION_IS_GEQ(7,0,0)
-+	wireless_nlevent_flush(dev_net(dev));
-+#else
- 	wireless_nlevent_flush();
-+#endif
- 
- 	return NOTIFY_OK;
- }
---- a/net/wireless/sysfs.c
-+++ b/net/wireless/sysfs.c
-@@ -171,12 +171,21 @@
- #define WIPHY_PM_OPS NULL
- #endif
- 
-+#if LINUX_VERSION_IS_GEQ(7,0,0)
-+static const struct ns_common *wiphy_namespace(const struct device *d)
-+{
-+	struct wiphy *wiphy = container_of(d, struct wiphy, dev);
-+
-+	return to_ns_common(wiphy_net(wiphy));
-+}
-+#else
- static const void *wiphy_namespace(const struct device *d)
- {
- 	struct wiphy *wiphy = container_of(d, struct wiphy, dev);
- 
- 	return wiphy_net(wiphy);
- }
-+#endif
- 
- struct class ieee80211_class = {
- 	.name = "ieee80211",
+--- a/net/mac80211/trace.h
++++ b/net/mac80211/trace.h
+@@ -1802,7 +1802,7 @@
+ 				SWITCH_ENTRY_ASSIGN(vif.vif_type, vif->type);
+ 				SWITCH_ENTRY_ASSIGN(vif.p2p, vif->p2p);
+ 				SWITCH_ENTRY_ASSIGN(link_id, link_conf->link_id);
+-				strncpy(local_vifs[i].vif.vif_name,
++				strscpy_pad(local_vifs[i].vif.vif_name,
+ 					sdata->name,
+ 					sizeof(local_vifs[i].vif.vif_name));
+ 				SWITCH_ENTRY_ASSIGN(old_chandef.control_freq,

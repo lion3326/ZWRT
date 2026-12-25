@@ -4,527 +4,531 @@
  */
 
 'use strict';
-'require rpc';
+'require view';
+'require dom';
+'require poll';
+'require request';
 'require form';
-'require network';
-'require uci';
-'require tools.widgets as widgets';
+'require ui';
 
-return L.view.extend({
-	load() {
-		return Promise.all([
+var STATE_META = {
+	'STOPPED': { icon: '🟥', label: 'STOPPED' },
+	'RUNNING': { icon: '🟩', label: 'RUNNING' },
+	'FROZEN':  { icon: '🟦', label: 'FROZEN' }
+};
 
+function parseActionJson(res) {
+	if (!res || !res.ok)
+		return Promise.reject(new Error(_('Action failed!')));
+
+	var text = '';
+	try {
+		text = res.text();
+	} catch (e) {
+		text = '';
+	}
+	if (!text || text === '""')
+		return Promise.resolve(null);
+
+	try {
+		var data = JSON.parse(text);
+		if (data && typeof data === 'object' && (data.error || data.code))
+			return Promise.reject(new Error(String(data.error || _('Action failed!'))));
+		return Promise.resolve(data);
+	} catch (e) {
+		return Promise.resolve(text);
+	}
+}
+
+return view.extend({
+	busy: false,
+	refreshSeq: 0,
+	containersCache: {},
+
+	load: function() {
+		return Promise.resolve();
+	},
+
+	showConfirmModal: function(title, message, confirmLabel, btnClass, onConfirm) {
+		var errEl = E('div', { 'class': 'alert-message danger', 'style': 'display:none;margin-bottom:10px;' });
+		var cancelBtn = E('button', {
+			'type': 'button',
+			'class': 'btn cbi-button cbi-button-neutral',
+			'click': ui.hideModal
+		}, _('Cancel'));
+		var confirmBtn = E('button', {
+			'type': 'button',
+			'class': 'btn cbi-button ' + (btnClass || 'cbi-button-negative'),
+			'click': function() {
+				errEl.style.display = 'none';
+				confirmBtn.disabled = true;
+				cancelBtn.disabled = true;
+				Promise.resolve().then(function() {
+					return onConfirm();
+				}).then(function() {
+					ui.hideModal();
+				}).catch(function(err) {
+					confirmBtn.disabled = false;
+					cancelBtn.disabled = false;
+					errEl.textContent = (err && err.message) ? err.message : _('Action failed!');
+					errEl.style.display = '';
+				});
+			}
+		}, confirmLabel || _('Confirm'));
+
+		ui.showModal(title, [
+			errEl,
+			E('p', {}, message),
+			E('div', { 'class': 'button-row' }, [
+				cancelBtn,
+				confirmBtn
+			])
+		], 'cbi-modal');
+	},
+
+	openConfigureModal: function(lxcName) {
+		request.get(L.url('admin/services/lxc/lxc_configuration_get', lxcName), { timeout: 15000 }).then(function(res) {
+			if (!res || !res.ok)
+				throw new Error(_('Action failed!'));
+
+			var confText = res.text() || '';
+			var errEl = E('div', { 'class': 'alert-message danger', 'style': 'display:none;margin-bottom:10px;' });
+			var textarea = E('textarea', {
+				'class': 'cbi-input-textarea',
+				'rows': '18',
+				'style': 'width:100%;font-family:monospace;white-space:pre;overflow-wrap:normal;overflow-x:auto;box-sizing:border-box;'
+			});
+			textarea.value = confText;
+
+			var cancelBtn = E('button', {
+				'type': 'button',
+				'class': 'btn cbi-button cbi-button-neutral',
+				'click': ui.hideModal
+			}, _('Cancel'));
+			var saveBtn = E('button', {
+				'type': 'button',
+				'class': 'btn cbi-button cbi-button-positive',
+				'click': function() {
+					errEl.style.display = 'none';
+					saveBtn.disabled = true;
+					cancelBtn.disabled = true;
+					var encoded = 'lxc_conf=' + encodeURIComponent(encodeURIComponent(textarea.value));
+					request.post(L.url('admin/services/lxc/lxc_configuration_set', lxcName), encoded, {
+						headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+						timeout: 15000
+					}).then(function(postRes) {
+						saveBtn.disabled = false;
+						cancelBtn.disabled = false;
+						if (!postRes || !postRes.ok || (postRes.text() || '').trim() !== '0') {
+							errEl.textContent = _('Action failed!');
+							errEl.style.display = '';
+							return;
+						}
+						ui.hideModal();
+						ui.addTimeLimitedNotification(null, E('p', _('LXC configuration updated')), 3000, 'notice');
+					}).catch(function(err) {
+						saveBtn.disabled = false;
+						cancelBtn.disabled = false;
+						errEl.textContent = (err && err.message) ? err.message : _('Action failed!');
+						errEl.style.display = '';
+					});
+				}
+			}, _('Save'));
+
+			ui.showModal(_('Configure Container') + ' — ' + lxcName, [
+				errEl,
+				E('div', { 'class': 'cbi-map' }, [
+					E('div', { 'class': 'cbi-section' }, [ textarea ])
+				]),
+				E('div', { 'class': 'button-row' }, [
+					cancelBtn,
+					saveBtn
+				])
+			], 'cbi-modal');
+		}).catch(function(err) {
+			ui.addNotification(null, E('p', (err && err.message) ? err.message : _('Action failed!')), 'danger');
+		});
+	},
+
+	runContainerAction: function(action, lxcName, uiRefs, successMsg) {
+		var self = this;
+		self.busy = true;
+		return request.get(L.url('admin/services/lxc/lxc_action', action, lxcName), { timeout: 30000 })
+			.then(parseActionJson)
+			.then(function() {
+				self.busy = false;
+				if (successMsg)
+					ui.addTimeLimitedNotification(null, E('p', successMsg), 3000, 'notice');
+				return self.refreshList(uiRefs);
+			})
+			.catch(function(err) {
+				self.busy = false;
+				throw err;
+			});
+	},
+
+	renderContainerRow: function(lxcName, rawState, uiRefs) {
+		var self = this;
+		var stateKey = String(rawState || 'STOPPED').toUpperCase();
+		var meta = STATE_META[stateKey] || { icon: '🟥', label: stateKey };
+		var loaderEl = E('span', { 'style': 'display:inline-block;min-width:16px;margin-left:6px;vertical-align:middle;' });
+
+		var setRowLoading = function(active) {
+			dom.content(loaderEl, active ? E('em', { 'class': 'spinning' }) : []);
+		};
+
+		var startBtn = E('button', {
+			'type': 'button',
+			'class': 'btn cbi-button cbi-button-apply',
+			'disabled': stateKey === 'RUNNING' ? 'disabled' : null,
+			'click': function() {
+				startBtn.disabled = true;
+				setRowLoading(true);
+				self.runContainerAction('start', lxcName, uiRefs, null).catch(function() {
+					ui.addTimeLimitedNotification(null, E('p', _('Action failed!')), 3000, 'warning');
+				}).finally(function() {
+					setRowLoading(false);
+					startBtn.disabled = false;
+				});
+			}
+		}, _('Start'));
+
+		var stopBtn = E('button', {
+			'type': 'button',
+			'class': 'btn cbi-button cbi-button-reset',
+			'disabled': stateKey === 'STOPPED' ? 'disabled' : null,
+			'click': function() {
+				stopBtn.disabled = true;
+				setRowLoading(true);
+				self.runContainerAction('stop', lxcName, uiRefs, null).catch(function() {
+					ui.addTimeLimitedNotification(null, E('p', _('Action failed!')), 3000, 'warning');
+				}).finally(function() {
+					setRowLoading(false);
+					stopBtn.disabled = false;
+				});
+			}
+		}, _('Stop'));
+
+		var deleteBtn = E('button', {
+			'type': 'button',
+			'class': 'btn cbi-button cbi-button-remove',
+			'click': function() {
+				if (stateKey !== 'STOPPED') {
+					ui.addTimeLimitedNotification(null, E('p', _('Container is still running!')), 3000, 'warning');
+					return;
+				}
+				self.showConfirmModal(
+					_('Delete Container') + ' — ' + lxcName,
+					_('This will completely remove a stopped LXC container from disk. Are you sure?'),
+					_('Delete'),
+					'cbi-button-remove',
+					function() {
+						setRowLoading(true);
+						return self.runContainerAction('destroy', lxcName, uiRefs, null).finally(function() {
+							setRowLoading(false);
+						});
+					}
+				);
+			}
+		}, _('Delete'));
+
+		var moreSelect = E('select', {
+			'class': 'cbi-input-select',
+			'style': 'width:10em;margin-left:4px;',
+			'change': function() {
+				var opt = moreSelect.value;
+				moreSelect.value = 'more';
+				if (opt === 'configure') {
+					self.openConfigureModal(lxcName);
+				} else if (opt === 'freeze') {
+					if (stateKey !== 'RUNNING') {
+						ui.addTimeLimitedNotification(null, E('p', _('Container is not running!')), 3000, 'warning');
+						return;
+					}
+					setRowLoading(true);
+					self.runContainerAction('freeze', lxcName, uiRefs, null).catch(function() {
+						ui.addTimeLimitedNotification(null, E('p', _('Action failed!')), 3000, 'warning');
+					}).finally(function() {
+						setRowLoading(false);
+					});
+				} else if (opt === 'unfreeze') {
+					if (stateKey !== 'FROZEN') {
+						ui.addTimeLimitedNotification(null, E('p', _('Container is not frozen!')), 3000, 'warning');
+						return;
+					}
+					setRowLoading(true);
+					self.runContainerAction('unfreeze', lxcName, uiRefs, null).catch(function() {
+						ui.addTimeLimitedNotification(null, E('p', _('Action failed!')), 3000, 'warning');
+					}).finally(function() {
+						setRowLoading(false);
+					});
+				} else if (opt === 'reboot') {
+					if (stateKey !== 'RUNNING') {
+						ui.addTimeLimitedNotification(null, E('p', _('Container is not running!')), 3000, 'warning');
+						return;
+					}
+					self.showConfirmModal(
+						_('Reboot Container') + ' — ' + lxcName,
+						_('Are you sure?'),
+						_('Reboot'),
+						'cbi-button-action',
+						function() {
+							setRowLoading(true);
+							return self.runContainerAction('reboot', lxcName, uiRefs, _('LXC container rebooted')).finally(function() {
+								setRowLoading(false);
+							});
+						}
+					);
+				}
+			}
+		}, [
+			E('option', { 'value': 'more', 'selected': 'selected', 'disabled': 'disabled' }, _('more')),
+			E('option', { 'value': 'configure' }, _('configure')),
+			E('option', { 'value': 'freeze' }, _('freeze')),
+			E('option', { 'value': 'unfreeze' }, _('unfreeze')),
+			E('option', { 'value': 'reboot' }, _('reboot'))
+		]);
+
+		return E('div', { 'class': 'tr cbi-section-table-row', 'data-id': lxcName }, [
+			E('div', { 'class': 'td', 'style': 'width:30%' }, [ E('strong', {}, lxcName) ]),
+			E('div', { 'class': 'td statusimg', 'style': 'width:20%' }, [ meta.icon + ' ' + meta.label ]),
+			E('div', { 'class': 'td', 'style': 'width:50%;display:flex;gap:6px;align-items:center;flex-wrap:wrap;' }, [
+				startBtn,
+				stopBtn,
+				deleteBtn,
+				moreSelect,
+				loaderEl
+			])
 		]);
 	},
 
-	imagepanel() {
+	renderTableRows: function(data, uiRefs) {
+		var self = this;
+		var headerRow = E('div', { 'class': 'tr cbi-section-table-titles' }, [
+			E('div', { 'class': 'th cbi-section-table-cell' }, [ _('Name') ]),
+			E('div', { 'class': 'th cbi-section-table-cell' }, [ _('Status') ]),
+			E('div', { 'class': 'th cbi-section-table-cell' }, [ _('Actions') ])
+		]);
 
-		window.img    = { 'red' : '🟥', 'green' : '🟩', 'blue' : '🟦' };
-		window.states = { 'STOPPED' : 'red', 'RUNNING' : 'green', 'FROZEN' : 'blue' };
+		var keys = (data && typeof data === 'object') ? Object.keys(data) : [];
+		self.containersCache = (data && typeof data === 'object') ? data : {};
 
-		const t_lxc_list  = document.getElementById('t_lxc_list');
-		const loader_html = `<img src='${L.resource('icons/loading.svg')}' alt='loading' width='16' height='16' style='vertical-align:middle' />`;
-		const output_list = document.getElementById('lxc-list-output');
-		const output_add  = document.getElementById('lxc-add-output');
-		const loader_add  = document.getElementById('lxc-add-loader');
-		const div_create  = document.getElementById('div_create');
-		const bt_create   = div_create.querySelector('#bt_create');
-
-		bt_create.disabled = true;
-		info_message(output_add, _('Template download in progress, please be patient!'));
-		bt_create.addEventListener('click', lxc_create);
-
-		function lxc_create() {
-			const lxc_name     = div_create.querySelector('#tx_name').value.replace(/[\s!@#$%^&*()+=[\]{};':'\\|,<>/?]/g,'');
-			const lxc_template = div_create.querySelector('#s_template').value;
-
-			if (t_lxc_list.querySelector(`[data-id="${lxc_name}"]`) != null) {
-				return info_message(output_add, _('Container with that name already exists!'), 2000);
-			}
-
-			bt_create.disabled = true;
-			output_add.innerHTML = '';
-
-			if (!lxc_template) {
-				return set_no_template();
-			}
-
-			if (!lxc_name || !lxc_name.length) {
-				bt_create.disabled = false;
-				return info_message(output_add, _('The Name field must not be empty!'), 2000);
-			}
-
-			loading(loader_add);
-
-			new window.XHR().get(`/cgi-bin/luci/admin/services/lxc/lxc_create/${lxc_name}/${lxc_template}`, null,
-			function(x) {
-				bt_create.disabled = false;
-				loading(loader_add, 0);
-
-				if (!x) {
-					info_message(output_add, _('Container creation failed!'), 2000);
-				}
-			})
+		if (!keys.length) {
+			dom.content(uiRefs.listOutput, E('em', {}, _('There are no containers available yet.')));
+			dom.content(uiRefs.listTable, [ headerRow ]);
+			return;
 		}
 
-		function lxc_create_template(lxc_name, lxc_state) {
-			if (document.getElementById(lxc_name)) {
-				return;
-			}
-
-			info_message(output_list, '');
-			let actions = '';
-			actions += `<input type='button' onclick='action_handler(this)' data-action='start' value='${_('Start')}' class='cbi-button cbi-button-apply' />`;
-			actions += `&#160;<input type='button' onclick='action_handler(this)' data-action='stop' value='${_('Stop')}' class='cbi-button cbi-button-reset' />`;
-			actions += `&#160;<input type='button' onclick='action_handler(this)' data-action='destroy' value='${_('Delete')}' class='cbi-button cbi-button-remove' />`;
-			actions += `&#160;<select class='cbi-input-select cbi-button' style='width:10em' onchange='action_more_handler(this)'>\
-							<option selected='selected' disabled='disabled'>more</option>\
-							<option>configure</option>\
-							<option>freeze</option>\
-							<option>unfreeze</option>\
-							<option>reboot</option>\
-						</select>`;
-			actions += `<span data-loader='' style='display:inline-block; width:16px; height:16px; margin:0 5px'></span>`;
-
-			const div0 = document.createElement('div');
-			div0.className = 'tr cbi-section-table-row';
-			div0.id = lxc_name;
-			div0.setAttribute('data-id', lxc_name);
-
-			const div1 = document.createElement('div');
-			div1.className = 'td';
-			div1.style.width = "30%";
-			div1.setAttribute('data-id', lxc_name);
-			div1.innerHTML = `<strong>${lxc_name}</strong>`;
-
-			const div2 = document.createElement('div');
-			div2.className = 'td statusimg';
-			div2.style.width = '20%';
-			div2.innerHTML = window.img[lxc_state];
-
-			const div3 = document.createElement('div');
-			div3.className = 'td';
-			div3.style.width = '50%';
-			div3.innerHTML = actions;
-
-			document.getElementById('t_lxc_list').appendChild(div0);
-			div0.appendChild(div1);
-			div0.appendChild(div2);
-			div0.appendChild(div3);
-		}
-
-		function action_handler(self) {
-			const bt_action  = self;
-			const action     = self.dataset['action'];
-			const lxc_name   = self.parentNode.parentNode.dataset['id'];
-			const status_img = self.parentNode.parentNode.querySelector('.statusimg');
-			const loader     = self.parentNode.querySelector('[data-loader]');
-
-			bt_action.disabled = true;
-
-			if (action == 'stop') {
-				loading(loader);
-
-				new window.XHR().get(L.url('admin/services/lxc/lxc_action/%h/%h'.format(action, lxc_name)), null,
-				function(x, ec) {
-					loading(loader, 0);
-					bt_action.disabled = false;
-
-					if (!x || ec) {
-						return info_message(output_list, _('Action failed!'), 2000);
-					}
-					set_status(status_img, 'red');
-				});
-			}
-			else if (action == 'start') {
-				loading(loader);
-
-				new window.XHR().get(L.url('admin/services/lxc/lxc_action/%h/%h'.format(action, lxc_name)), null,
-				function(x, data) {
-					loading(loader, 0);
-					bt_action.disabled = false;
-
-					if (!x || data) {
-						return info_message(output_list, _('Action failed!'), 2000);
-					}
-					set_status(status_img, 'green');
-				});
-			}
-			else if (action == 'destroy') {
-				const div = self.parentNode.parentNode;
-				const img = div.querySelector('.statusimg');;
-
-				if (img.innerHTML != window.img['red']) {
-					bt_action.disabled = false;
-					return info_message(output_list, _('Container is still running!'), 2000);
-				}
-
-				if (!confirm(_('This will completely remove a stopped LXC container from disk. Are you sure?'))) {
-					bt_action.disabled = false;
-					return;
-				}
-				loading(loader);
-
-				new window.XHR().get(L.url('admin/services/lxc/lxc_action/%h/%h'.format(action, lxc_name)), null,
-				function(x, ec) {
-					loading(loader, 0);
-					bt_action.disabled = false;
-
-					if (!x || ec) {
-						return info_message(output_list, _('Action failed!'), 2000);
-					}
-					const div = self.parentNode.parentNode;
-					div.parentNode.removeChild(div);
-				});
-			}
-		}
-
-		function lxc_configure_handler(self) {
-			const div      = self.parentNode;
-			const textarea = div.querySelector('[data-id]');
-			const lxc_name = textarea.dataset['id'];
-			const lxc_conf = textarea.value;
-
-			new window.XHR().post(L.url('admin/services/lxc/lxc_configuration_set/' + lxc_name), {'lxc_conf': encodeURIComponent(lxc_conf)},
-			function(x) {
-				if (!x || x.responseText != '0') {
-					return info_message(output_list, _('Action failed!'), 2000);
-				}
-				info_message(output_list, _('LXC configuration updated'), 2000);
-				var rmdiv = div.parentNode;
-				rmdiv.parentNode.removeChild(rmdiv);
-			})
-		}
-
-		function lxc_configure_template(lxc_name, lxc_conf) {
-			const h = 
-				`<textarea data-id="${lxc_name}" rows="20" style="width:600px;font-family:monospace;white-space:pre;overflow-wrap:normal;overflow-x:scroll;">` +
-				lxc_conf + `</textarea>` +
-				`<input data-id="bt_confirm" onclick="lxc_configure_handler(this)" type="button" class="cbi-button" value="${_('Confirm')}" />`;
-			return h;
-		}
-
-		function action_more_handler(self) {
-			const lxc_name = self.parentNode.parentNode.dataset['id'];
-			const loader   = self.parentNode.querySelector('[data-loader]');
-			const option   = self.options[self.selectedIndex].text;
-			self.value   = 'more';
-
-			let img;
-
-			const div0 = document.createElement('div');
-			const div1 = self.parentNode.parentNode;
-			const next_div = div1.nextSibling;
-
-			switch(option) {
-				case 'configure':
-					if (next_div && next_div.dataset['action'] !== null) {
-						div1.parentNode.removeChild(next_div);
-					}
-
-					new window.XHR().get(L.url('admin/services/lxc/lxc_configuration_get/' + lxc_name), null,
-					function(x) {
-						div0.innerHTML=`<div>${lxc_configure_template(lxc_name, x.responseText)}</div>`;
-						div0.setAttribute('data-action','');
-						div1.parentNode.insertBefore(div0, div1.nextSibling);
-					})
-				break;
-
-				case 'freeze':
-					img = self.parentNode.parentNode.querySelector('.statusimg');
-					if(img.innerHTML != window.img['green']) {
-						return info_message(output_list, _('Container is not running!'), 2000);
-					}
-
-					loading(loader);
-
-					new window.XHR().get(L.url('admin/services/lxc/lxc_action/%h/%h'.format(option, lxc_name)), null,
-					function(x, ec) {
-						loading(loader, 0)
-						if (!x || ec) {
-							return info_message(output_list, _('Action failed!'), 2000);
-						}
-						set_status(img, 'blue');
-					})
-				break;
-
-				case 'unfreeze':
-					img = self.parentNode.parentNode.querySelector('.statusimg');
-					if(img.innerHTML != window.img['blue']) {
-						return info_message(output_list, _('Container is not frozen!'), 2000);
-					}
-
-					loading(loader);
-
-					new window.XHR().get(L.url('admin/services/lxc/lxc_action/%h/%h'.format(option, lxc_name)), null,
-					function(x, ec) {
-						loading(loader, 0);
-						if (!x || ec) {
-							return info_message(output_list, _('Action failed!'), 2000);
-						}
-						set_status(img, 'green');
-					})
-				break;
-
-				case 'reboot':
-					img = self.parentNode.parentNode.querySelector('.statusimg');
-					if(img.innerHTML != window.img['green']) {
-						return info_message(output_list, _('Container is not running!'), 2000);
-					}
-
-					if (!confirm('Are you sure?')) {
-						return;
-					}
-
-					loading(loader);
-
-					new window.XHR().get(L.url('admin/services/lxc/lxc_action/%h/%h'.format(option, lxc_name)), null,
-					function(x, ec) {
-						loading(loader, 0)
-						if (!x || ec) {
-							return info_message(output_list, _('Action failed!'), 2000);
-						}
-						info_message(output_list, _('LXC container rebooted'), 2000);
-					})
-				break;
-			}
-		}
-
-		function set_no_container() {
-			info_message(output_list, _('There are no containers available yet.'));
-		}
-
-		function set_no_template() {
-			bt_create.disabled = true;
-			info_message(output_add, _('There are no templates for your architecture available.') + ' ' +
-				_('Please select another containers URL.'));
-		}
-
-		function lxc_list_update() {
-			window.XHR.poll(4, L.url('admin/services/lxc/lxc_action/list'), null,
-			function(x, data) {
-				if (!x || !data)
-				{
-					return;
-				}
-
-				const lxc_count = Object.keys(data).length;
-				if (!lxc_count) {
-					return set_no_container();
-				}
-
-				const lxcs = t_lxc_list.querySelectorAll('.td[data-id]');
-				const lxc_name_div = {};
-				for (let i = 0, len = lxcs.length; i < len; i++) {
-					const lxc_name = lxcs[i].dataset['id'];
-					if (!(lxc_name in data)) {
-						const div = t_lxc_list.querySelector(`[data-id="${lxc_name}"]`).parentNode;
-						div.parentNode.removeChild(div);
-						continue;
-					}
-					lxc_name_div[lxc_name] = lxcs[i].parentNode.querySelector('.statusimg');
-				}
-
-				for(let key in data) {
-					const lxc_name = key;
-					const state = window.states[data[key]];
-
-					if (!(lxc_name in lxc_name_div))
-					{
-						lxc_create_template(lxc_name, state);
-					}
-					else if (state != get_status(lxc_name_div[lxc_name]))
-					{
-						set_status(lxc_name_div[lxc_name], state);
-					}
-				}
-			})
-		}
-
-		function loading(elem, state) {
-			state = (typeof state === 'undefined') ? 1 : state;
-			if (state === 1) {
-				elem.innerHTML = loader_html;
-			}
-			else {
-				setTimeout(function() { elem.innerHTML = ''}, 2000);
-			}
-		}
-
-		function set_status(elem, state) {
-			if (!elem || typeof elem.setAttribute !== 'function') {
-				console.warn('set_status: invalid element for', state, elem);
-				return;
-			}
-
-			state = (typeof state === 'undefined') ? 1 : state;
-			setTimeout(function() { elem.innerHTML = window.img[state] }, 300);
-		}
-
-		function get_status(elem) {
-			if (!elem || typeof elem.getAttribute !== 'function') {
-				console.warn('get_status: invalid element', elem);
-				return undefined;
-			}
-			const src = elem.innerHTML;
-			for (let i in window.img) {
-				if (window.img[i] == src) {
-					return i;
-				}
-			}
-			return undefined;
-		}
-
-		function info_message(output, msg, timeout) {
-			timeout = timeout || 0;
-			output.innerHTML = '<em>' + msg + '</em>';
-			if (timeout > 0) {
-				setTimeout(function(){ output.innerHTML=''}, timeout);
-			}
-		}
-
-		// expose handlers for generated inline attributes (keeps parity with legacy Lua view)
-		window.action_handler = action_handler;
-		window.action_more_handler = action_more_handler;
-		window.lxc_configure_handler = lxc_configure_handler;
-		window.lxc_create = lxc_create;
-
-		new window.XHR().get(L.url('admin/services/lxc/lxc_get_downloadable'), null,
-		function(x, data) {
-			if (!x) return;
-
-			if (!data) return set_no_template();
-
-
-			var lxc_count = Object.keys(data).length;
-			if (!lxc_count) return set_no_template();
-
-			var select = document.getElementById('s_template');
-			for(var key in data) {
-				var option = document.createElement('option');
-				option.value = data[key];
-				option.text = data[key].replace(/[_:]/g, ' ');
-				select.add(option, -1);
-			}
-
-			info_message(output_add, '');
-			bt_create.disabled = false;
-		})
-
-		lxc_list_update();
-
+		dom.content(uiRefs.listOutput, []);
+		var rows = [ headerRow ];
+		keys.sort().forEach(function(name) {
+			rows.push(self.renderContainerRow(name, data[name], uiRefs));
+		});
+		dom.content(uiRefs.listTable, rows);
 	},
 
-	/** @private */
-	populateBasicOptions(s, tab) {
-		let o;
+	refreshList: function(uiRefs) {
+		if (this.busy)
+			return Promise.resolve();
+		var self = this;
+		var seq = ++this.refreshSeq;
+		return request.get(L.url('admin/services/lxc/lxc_action/list'), { timeout: 10000 }).then(function(res) {
+			if (seq !== self.refreshSeq || self.busy || !res || !res.ok)
+				return;
+			var data = null;
+			try {
+				data = res.json();
+			} catch (e) {
+				data = null;
+			}
+			self.renderTableRows((data && typeof data === 'object') ? data : {}, uiRefs);
+		}).catch(function() {});
+	},
 
-		o = s.taboption(tab, form.Value, 'url', _('Containers URL'))
-		o.value('images.linuxcontainers.org')
-		o.value('repo.turris.cz/lxc', 'repo.turris.cz/lxc (SSL req.)')
-		o.default = 'images.linuxcontainers.org'
-		o.rmempty = false
+	loadTemplates: function(uiRefs) {
+		uiRefs.createBtn.disabled = true;
+		dom.content(uiRefs.addOutput, E('em', {}, _('Template download in progress, please be patient!')));
+
+		return request.get(L.url('admin/services/lxc/lxc_get_downloadable'), { timeout: 60000 }).then(function(res) {
+			var list = null;
+			try {
+				list = res && res.ok ? res.json() : null;
+			} catch (e) {
+				list = null;
+			}
+			if (!Array.isArray(list) || !list.length) {
+				uiRefs.createBtn.disabled = true;
+				dom.content(uiRefs.addOutput, E('em', {},
+					_('There are no templates for your architecture available.') + ' ' +
+					_('Please select another containers URL.')));
+				return;
+			}
+
+			var opts = list.map(function(item) {
+				return E('option', { 'value': item }, String(item).replace(/[_:]/g, ' '));
+			});
+			dom.content(uiRefs.templateSelect, opts);
+			dom.content(uiRefs.addOutput, []);
+			uiRefs.createBtn.disabled = false;
+		}).catch(function() {
+			uiRefs.createBtn.disabled = true;
+			dom.content(uiRefs.addOutput, E('em', {},
+				_('There are no templates for your architecture available.') + ' ' +
+				_('Please select another containers URL.')));
+		});
+	},
+
+	handleCreateContainer: function(uiRefs) {
+		var self = this;
+		var rawName = (uiRefs.nameInput.value || '').replace(/[\s!@#$%^&*()+=[\]{};':'\\|,<>/?]/g, '');
+		var tpl = uiRefs.templateSelect.value;
+
+		if (!rawName) {
+			ui.addTimeLimitedNotification(null, E('p', _('The Name field must not be empty!')), 3000, 'warning');
+			return;
+		}
+		if (self.containersCache && Object.prototype.hasOwnProperty.call(self.containersCache, rawName)) {
+			ui.addTimeLimitedNotification(null, E('p', _('Container with that name already exists!')), 3000, 'warning');
+			return;
+		}
+		if (!tpl) {
+			ui.addTimeLimitedNotification(null, E('p', _('There are no templates for your architecture available.')), 3000, 'warning');
+			return;
+		}
+
+		uiRefs.createBtn.disabled = true;
+		dom.content(uiRefs.addLoader, E('em', { 'class': 'spinning', 'style': 'margin-left:8px;' }));
+		dom.content(uiRefs.addOutput, E('em', {}, _('Template download in progress, please be patient!')));
+
+		request.get(L.url('admin/services/lxc/lxc_create', rawName, tpl), { timeout: 0 }).then(function(res) {
+			uiRefs.createBtn.disabled = false;
+			dom.content(uiRefs.addLoader, []);
+			dom.content(uiRefs.addOutput, []);
+			if (!res || !res.ok || (res.text() || '').trim() !== '0') {
+				ui.addNotification(null, E('p', _('Container creation failed!')), 'danger');
+				return;
+			}
+			uiRefs.nameInput.value = '';
+			return self.refreshList(uiRefs);
+		}).catch(function() {
+			uiRefs.createBtn.disabled = false;
+			dom.content(uiRefs.addLoader, []);
+			dom.content(uiRefs.addOutput, []);
+			ui.addNotification(null, E('p', _('Container creation failed!')), 'danger');
+		});
+	},
+
+	populateBasicOptions: function(s, tab) {
+		var o;
+
+		o = s.taboption(tab, form.Value, 'url', _('Containers URL'));
+		o.value('images.linuxcontainers.org');
+		o.value('repo.turris.cz/lxc', 'repo.turris.cz/lxc (SSL req.)');
+		o.default = 'images.linuxcontainers.org';
+		o.rmempty = false;
 
 		o = s.taboption(tab, form.Value, 'min_space', _('Free Space Threshold'),
-			_('Minimum required free space for LXC Container creation in KB'))
-		o.default = '100000'
-		o.datatype = 'min(50000)'
-		o.rmempty = false
+			_('Minimum required free space for LXC Container creation in KB'));
+		o.default = '100000';
+		o.datatype = 'min(50000)';
+		o.rmempty = false;
 
 		o = s.taboption(tab, form.Value, 'min_temp', _('Free Temp Threshold'),
-			_('Minimum required free temp space for LXC Container creation in KB'))
-		o.default = '100000'
-		o.datatype = 'min(50000)'
-		o.rmempty = false
+			_('Minimum required free temp space for LXC Container creation in KB'));
+		o.default = '100000';
+		o.datatype = 'min(50000)';
+		o.rmempty = false;
 
 		o = s.taboption(tab, form.Value, 'lxcpath', _('Container Storage Path'),
-			_('Where the containers (root file systems and configuration) are kept. It must be on a file system with Unix permissions (ext4, btrfs, f2fs, xfs), not FAT, exFAT or NTFS; a USB disk is the usual place, for example /mnt/sda1/lxc. The directory is created on "Save & Apply"; existing containers are not moved. Refused paths are reported in the system log (luci-lxc-path).'))
-		o.default = '/srv/lxc'
-		o.rmempty = false
+			_('Where the containers (root file systems and configuration) are kept. It must be on a file system with Unix permissions (ext4, btrfs, f2fs, xfs), not FAT, exFAT or NTFS; a USB disk is the usual place, for example /mnt/sda1/lxc. The directory is created on "Save & Apply"; existing containers are not moved. Refused paths are reported in the system log (luci-lxc-path).'));
+		o.default = '/srv/lxc';
+		o.rmempty = false;
 		o.validate = function(section_id, value) {
 			if (!/^\/[A-Za-z0-9._\/-]*$/.test(value) || /(^|\/)\.\.(\/|$)/.test(value))
-				return _('An absolute path of letters, digits and . _ - /')
-			return true
-		}
-
+				return _('An absolute path of letters, digits and . _ - /');
+			return true;
+		};
 	},
 
-	/** @private */
-	populateOptions(s) {
-
+	populateOptions: function(s) {
 		s.tab('basic', _('Basic Settings'));
 		this.populateBasicOptions(s, 'basic');
-
 	},
 
-	render() {
-		let m, s;
-
-		m = new form.Map('lxc', _('LXC Containers'),
+	render: function() {
+		var self = this;
+		var m = new form.Map('lxc', _('LXC Containers'),
 			_('<b>Please note:</b> LXC Containers require features not available on OpenWrt images for devices with small flash.') + '<br /> ' +
 			_("Also you may want to install 'kmod-veth' for optional network support."));
 
-		s = m.section(form.TypedSection, 'lxc');
+		var s = m.section(form.TypedSection, 'lxc');
 		s.addremove = false;
 		s.anonymous = true;
+		this.populateOptions(s);
 
-		let lxc_list = E('div', {'class': 'cbi-section'}, [
-			E('h3', {}, [_('Available Containers')]),
-			E('div', {'class': 'cbi-section-node'}, [
-				E('div', { 'class': 'table cbi-section-table', id: 't_lxc_list' }, [
-					E('div', { 'class': 'tr cbi-section-table-titles' }, [
-						E('div', { 'class': 'th cbi-section-table-cell' }, [ _('Name') ]),
-						E('div', { 'class': 'th cbi-section-table-cell' }, [ _('Status') ]),
-						E('div', { 'class': 'th cbi-section-table-cell' }, [ _('Actions') ]),
+		var listTable = E('div', { 'class': 'table cbi-section-table', 'id': 't_lxc_list' }, [
+			E('div', { 'class': 'tr cbi-section-table-titles' }, [
+				E('div', { 'class': 'th cbi-section-table-cell' }, [ _('Name') ]),
+				E('div', { 'class': 'th cbi-section-table-cell' }, [ _('Status') ]),
+				E('div', { 'class': 'th cbi-section-table-cell' }, [ _('Actions') ])
+			])
+		]);
+		var listOutput = E('span', { 'id': 'lxc-list-output' }, []);
+		var nameInput = E('input', { 'id': 'tx_name', 'class': 'cbi-input-text', 'type': 'text', 'placeholder': _('Enter new name') });
+		var templateSelect = E('select', { 'id': 's_template', 'class': 'cbi-input-select' });
+		var addLoader = E('span', { 'id': 'lxc-add-loader' }, []);
+		var addOutput = E('span', { 'id': 'lxc-add-output' }, []);
+		var createBtn = E('button', {
+			'id': 'bt_create',
+			'type': 'button',
+			'class': 'btn cbi-button cbi-button-add',
+			'disabled': 'disabled'
+		}, [ _('Create') ]);
+
+		var uiRefs = {
+			listTable: listTable,
+			listOutput: listOutput,
+			nameInput: nameInput,
+			templateSelect: templateSelect,
+			addLoader: addLoader,
+			addOutput: addOutput,
+			createBtn: createBtn
+		};
+
+		createBtn.addEventListener('click', function() {
+			self.handleCreateContainer(uiRefs);
+		});
+
+		var lxcListSection = E('div', { 'class': 'cbi-section' }, [
+			E('h3', {}, [ _('Available Containers') ]),
+			E('div', { 'class': 'cbi-section-node' }, [ listTable ])
+		]);
+		var lxcOutputSection = E('div', { 'class': 'cbi-section' }, [ listOutput ]);
+		var createNewSection = E('div', { 'class': 'cbi-section' }, [
+			E('h3', {}, [ _('Create New Container') ]),
+			E('div', { 'class': 'cbi-section-node' }, [
+				E('table', { 'class': 'table cbi-section-table', 'id': 't_lxc_create' }, [
+					E('tr', { 'class': 'tr cbi-section-table-titles' }, [
+						E('th', { 'class': 'th cbi-section-table-cell' }, [ _('Name') ]),
+						E('th', { 'class': 'th cbi-section-table-cell' }, [ _('Template') ]),
+						E('th', { 'class': 'th cbi-section-table-cell' }, [ _('Actions') ])
+					]),
+					E('tr', { 'class': 'tr cbi-section-table-row', 'id': 'div_create' }, [
+						E('td', { 'class': 'td' }, [ nameInput ]),
+						E('td', { 'class': 'td' }, [ templateSelect ]),
+						E('td', { 'class': 'td' }, [ createBtn, addLoader ])
 					])
 				])
 			])
 		]);
 
-		let lxc_output= E('div', { 'class': 'cbi-section' }, [
-			E('span', { 'id': 'lxc-list-output' }, [
-
-			])
-		]);
-
-		let create_new = E('div', {'class': 'cbi-section'}, [
-			E('h3', {}, [_('Create New Container')]),
-			E('div', {'class': 'cbi-section-node'}, [
-				E('table', { 'class': 'table cbi-section-table', id: 't_lxc_create' }, [
-					E('tr', { 'class': 'tr cbi-section-table-titles' }, [
-						E('th', { 'class': 'th cbi-section-table-cell' }, [ _('Name') ]),
-						E('th', { 'class': 'th cbi-section-table-cell' }, [ _('Status') ]),
-						E('th', { 'class': 'th cbi-section-table-cell' }, [ _('Actions') ]),
-					]),
-					E('tr', { 'class': 'tr cbi-section-table-row', id: 'div_create' }, [
-						E('td', { 'class': 'td cbi-section-table-titles' }, [ 
-							E('input', { id: 'tx_name', 'class': 'cbi-input-text', type: 'text', placeholder: _('Enter new name') }),
-						]),
-						E('td', { }, [ 
-							E('select', { id: 's_template', 'class': 'cbi-input-select cbi-button' }),
-						]),
-						E('td', { }, [ 
-							E('button', { id: 'bt_create', 'class': 'cbi-button cbi-button-add', disabled: false }, [ _('Create') ]),
-							E('span', { 'id': 'lxc-add-loader' }, [  ]),
-						]),
-					]),
-				]),				
-			])
-		]);
-
-		let create_output = E('span', { id: 'lxc-add-output' }, []);
-
-		this.populateOptions(s);
-
-		/*
-		 * Return the page instead of appending it to #tabmenu: themes may
-		 * hide that element (Argon does), which left the page empty. The
-		 * image panel looks its elements up by id, so it starts once the
-		 * view is in the document.
-		 */
-		return m.render().then(node => {
-			window.setTimeout(() => this.imagepanel(), 0);
-			return E([], [ node, lxc_list, lxc_output, create_new, create_output ]);
+		return m.render().then(function(node) {
+			self.loadTemplates(uiRefs);
+			self.refreshList(uiRefs);
+			poll.add(function() {
+				return self.refreshList(uiRefs);
+			}, 4);
+			return E('div', {}, [ node, lxcListSection, lxcOutputSection, createNewSection, addOutput ]);
 		});
-	},
+	}
 });

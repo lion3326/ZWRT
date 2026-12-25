@@ -49,6 +49,12 @@ function execIptvCtl(subcmd) {
 	});
 }
 
+var callIptvStatus = rpc.declare({
+	object: 'luci.zte-iptv',
+	method: 'status',
+	expect: {}
+});
+
 var callUciCommit = rpc.declare({
 	object: 'uci',
 	method: 'commit',
@@ -547,7 +553,13 @@ return view.extend({
 	busyAction: false,
 
 	fetchStatus: function() {
-		return execIptvCtl('status').catch(function(err) {
+		return callIptvStatus().then(function(st) {
+			if (st && st.ok === true)
+				return st;
+			return execIptvCtl('status');
+		}).catch(function() {
+			return execIptvCtl('status');
+		}).catch(function(err) {
 			return {
 				ok: false,
 				error: err && err.message ? err.message : String(err),
@@ -590,10 +602,38 @@ return view.extend({
 		});
 	},
 
+	ensureTabMounted: function(tabId) {
+		var self = this;
+		if (!this._tabMaps || !this._tabMapSlots || this._tabMounted[tabId])
+			return Promise.resolve();
+		this._tabMounted[tabId] = true;
+		var st = this.statusData || {};
+		var mapObj = null;
+		if (tabId === 'bridge') {
+			this.bridgeMap = this.buildBridgeMap(st);
+			mapObj = this.bridgeMap;
+		} else if (tabId === 'omcproxy') {
+			this.omcMap = this.buildOmcMap(st);
+			mapObj = this.omcMap;
+		} else if (tabId === 'msd') {
+			this.msdMap = this.buildMsdMap(st);
+			mapObj = this.msdMap;
+		}
+		this._tabMaps[tabId] = mapObj;
+		if (!mapObj)
+			return Promise.resolve();
+		return mapObj.render().then(function(node) {
+			var slot = self._tabMapSlots[tabId];
+			if (slot)
+				dom.content(slot, node);
+		});
+	},
+
 	switchTab: function(tabId) {
 		this.activeTab = tabId;
-		if (this.navEl && this.statusData)
-			dom.content(this.navEl, this.renderTopNavCards(this.statusData));
+		this.ensureTabMounted(tabId);
+		if (this.statusData)
+			this.applyStatusSnapshot(this.statusData);
 		var self = this;
 		Object.keys(this.panelEls).forEach(function(k) {
 			var el = self.panelEls[k];
@@ -710,8 +750,8 @@ return view.extend({
 			el.value = String(vid);
 			el.dispatchEvent(new Event('input', { bubbles: true }));
 			el.dispatchEvent(new Event('change', { bubbles: true }));
-			ui.addNotification(null, E('p', _('已将 VLAN %s 填入「%s」，点击下方「应用专网桥连」即可生效。').format(
-				String(vid), optionName === 'mcast_vlan' ? _('独立组播 VLAN ID') : _('IPTV 业务 VLAN ID'))));
+			ui.addTimeLimitedNotification(null, E('p', _('已将 VLAN %s 填入「%s」，点击下方「应用专网桥连」即可生效。').format(
+				String(vid), optionName === 'mcast_vlan' ? _('独立组播 VLAN ID') : _('IPTV 业务 VLAN ID'))), 3000, 'notice');
 		} else {
 			uci.set('zte_iptv', 'main', optionName, String(vid));
 		}
@@ -860,17 +900,24 @@ return view.extend({
 				bridgeDesc += ' + ' + (st.wan_dev || 'pon') + '.' + st.mcast_vlan;
 			ipoeMainText = bridgeDesc;
 			ipoeSubNodes = [
-				E('div', {}, _('二层透明桥接 (proto=none)，双 VLAN 已自动开启端口环路隔离 (isolate=1)')),
+				E('div', {}, _('二层透明桥接 (proto=none)，双 VLAN 时组播与单播 VLAN 之间由 nftables 网桥规则互相隔离，单播仍由 NPU 硬件转发')),
 				E('div', {}, _('下挂机顶盒以自身物理 MAC 直连完成 Option 60 / Option 125 认证'))
 			];
 		} else {
-			ipoeMainText = ipoe.ipaddr ? (ipoe.ipaddr + (ipoe.mask ? ('/' + ipoe.mask) : '')) : _('等待获取专网 IPv4...');
+			var isPppoe = (st.auth_type === 'pppoe' || ipoe.proto === 'pppoe');
+			var protoTag = isPppoe ? 'PPPoE' : ((st.auth_type === 'static_unauth' || ipoe.proto === 'static') ? _('静态 IP') : 'IPoE/DHCP');
+			ipoeMainText = ipoe.ipaddr ? (ipoe.ipaddr + (ipoe.mask ? ('/' + ipoe.mask) : '')) :
+				(isPppoe ? _('等待 PPPoE 专网拨号上线...') : _('等待获取专网 IPv4...'));
 			var dnsStr = (Array.isArray(ipoe.dns) && ipoe.dns.length) ? ipoe.dns.join(', ') : '-';
+			var macStr = ipoe.macaddr ? (' · MAC: ' + ipoe.macaddr) : '';
 			ipoeSubNodes = [
-				E('div', {}, _('网关：%s · 接口：%s').format(ipoe.gateway || '-', ipoe.device || '-')),
+				E('div', {}, _('协议：%s · 网关：%s · 接口：%s%s').format(protoTag, ipoe.gateway || '-', ipoe.device || '-', macStr)),
 				E('div', {}, _('专网 DNS：%s').format(dnsStr)),
-				E('div', {}, _('独立路由表 #%d：%d 条活跃路由 (Option 121: %d 条) · 在线：%s').format(
-					st.ip4table || 108, ipoe.table_routes || 0, ipoe.opt121_count || 0, fmtDuration(ipoe.uptime)))
+				E('div', {}, isPppoe ?
+					_('独立路由表 #%d：%d 条活跃路由 · 在线：%s').format(
+						st.ip4table || 108, ipoe.table_routes || 0, fmtDuration(ipoe.uptime)) :
+					_('独立路由表 #%d：%d 条活跃路由 (Option 121: %d 条) · 在线：%s').format(
+						st.ip4table || 108, ipoe.table_routes || 0, ipoe.opt121_count || 0, fmtDuration(ipoe.uptime)))
 			];
 		}
 
@@ -882,7 +929,10 @@ return view.extend({
 				'class': 'btn cbi-button cbi-button-action',
 				'click': ui.createHandlerFn(self, function() {
 					return execIptvCtl('renew').then(function() {
-						ui.addNotification(null, E('p', _('已向 IPTV IPoE 接口发送 DHCP 重新拨号请求（含动态时间戳刷新）。')));
+						ui.addTimeLimitedNotification(null, E('p',
+							st.auth_type === 'pppoe' ?
+								_('已向 IPTV PPPoE 专网接口发送重新拨号请求。') :
+								_('已向 IPTV IPoE 接口发送 DHCP 重新拨号请求（含动态时间戳刷新）。')), 3000, 'notice');
 						return self.refreshStatus(false);
 					});
 				})
@@ -963,28 +1013,35 @@ return view.extend({
 						'class': 'ziptv-pill ' + (omc.running ? 'ziptv-pill-ok' : (omc.enabled ? 'ziptv-pill-warn' : 'ziptv-pill-muted'))
 					}, omc.running ? _('运行中 · PID ') + (d.pid || '-') : (omc.enabled ? _('待专网就绪') : _('未启用')))
 				]),
-				E('button', {
-					'type': 'button',
-					'class': 'btn cbi-button cbi-button-neutral',
-					'click': ui.createHandlerFn(self, function() { return self.refreshStatus(false); })
-				}, _('刷新状态'))
+				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;' }, [
+					E('button', {
+						'type': 'button',
+						'class': 'btn cbi-button cbi-button-action',
+						'click': ui.createHandlerFn(self, function() { return self.handleRouterSingleCablePreset(); })
+					}, _('一键光猫拨号单线复用 (WAN + IGMPv2)')),
+					E('button', {
+						'type': 'button',
+						'class': 'btn cbi-button cbi-button-neutral',
+						'click': ui.createHandlerFn(self, function() { return self.refreshStatus(false); })
+					}, _('刷新状态'))
+				])
 			]),
 			E('div', { 'class': 'ziptv-grid' }, [
 				E('div', { 'class': 'ziptv-tile' }, [
 					E('div', { 'class': 'ziptv-tile-label' }, _('上游组播入站接口 (VIF #0)')),
-					E('div', { 'class': 'ziptv-tile-main' }, omc.running ? (d.uplink || '-') : (omc.uplink_cfg || 'auto')),
+					E('div', { 'class': 'ziptv-tile-main' }, [ String(omc.running ? (d.uplink || '-') : (omc.uplink_cfg || 'auto')) ]),
 					E('div', { 'class': 'ziptv-tile-sub' },
 						_('严格隔离公网 WAN，自动支持独立组播 VLAN · 在线：%s').format(fmtDuration(d.uptime)))
 				]),
 				E('div', { 'class': 'ziptv-tile' }, [
 					E('div', { 'class': 'ziptv-tile-label' }, _('下游组播分发网桥')),
-					E('div', { 'class': 'ziptv-tile-main' },
+					E('div', { 'class': 'ziptv-tile-main' }, [ String(
 						omc.running && Array.isArray(d.downlinks) && d.downlinks.length
 							? d.downlinks.join(', ')
-							: ((omc.downlink_cfg || []).join(', ') || 'lan')),
+							: ((omc.downlink_cfg || []).join(', ') || 'lan')) ]),
 					E('div', { 'class': 'ziptv-tile-sub' },
 						_('IGMPv%d + 快速离组：%s · 自动拦截 239.255.255.250 SSDP 泄漏').format(
-							d.igmp_version || 3, d.quickleave ? _('开启') : _('关闭')))
+							d.igmp_version || 2, d.quickleave ? _('开启') : _('关闭')))
 				]),
 				E('div', { 'class': 'ziptv-tile' }, [
 					E('div', { 'class': 'ziptv-tile-label' }, _('活跃组播流统计')),
@@ -1261,10 +1318,10 @@ return view.extend({
 						dstArea.select();
 						if (navigator.clipboard && navigator.clipboard.writeText) {
 							navigator.clipboard.writeText(dstArea.value).then(function() {
-								ui.addNotification(null, E('p', _('已复制转换后的 M3U 列表到剪贴板。')));
+								ui.addTimeLimitedNotification(null, E('p', _('已复制转换后的 M3U 列表到剪贴板。')), 2500, 'notice');
 							});
 						} else {
-							ui.addNotification(null, E('p', _('已全选转换结果，可按 Ctrl+C / Cmd+C 复制。')));
+							ui.addTimeLimitedNotification(null, E('p', _('已全选转换结果，可按 Ctrl+C / Cmd+C 复制。')), 2500, 'notice');
 						}
 					}
 				}, _('复制转换结果')),
@@ -1275,15 +1332,15 @@ return view.extend({
 
 	applyStatusSnapshot: function(st) {
 		this.statusData = st;
-		if (this.lanPortsOpt && st && st.br_lan && Array.isArray(st.br_lan.all_ports))
+		if (this.lanPortsOpt && this.activeTab === 'bridge' && st && st.br_lan && Array.isArray(st.br_lan.all_ports))
 			this.lanPortsOpt.updatePortBadges('main', st.br_lan.all_ports);
 		if (this.navEl)
 			dom.content(this.navEl, this.renderTopNavCards(st));
-		if (this.bridgeStatusEl)
+		if (this.activeTab === 'bridge' && this.bridgeStatusEl)
 			dom.content(this.bridgeStatusEl, this.renderBridgeStatusCard(st));
-		if (this.omcStatusEl)
+		else if (this.activeTab === 'omcproxy' && this.omcStatusEl)
 			dom.content(this.omcStatusEl, this.renderOmcStatusCard(st));
-		if (this.msdStatusEl)
+		else if (this.activeTab === 'msd' && this.msdStatusEl)
 			dom.content(this.msdStatusEl, this.renderMsdStatusCard(st));
 	},
 
@@ -1292,6 +1349,8 @@ return view.extend({
 		if (this.busyAction)
 			return Promise.resolve();
 		if (isPoll && typeof document !== 'undefined') {
+			if (document.hidden)
+				return Promise.resolve();
 			var act = document.activeElement;
 			if (act && (act.tagName === 'INPUT' || act.tagName === 'TEXTAREA' || act.tagName === 'SELECT'))
 				return Promise.resolve();
@@ -1310,7 +1369,7 @@ return view.extend({
 		return mapObj.save(function() {
 			uci.set(pkgName, 'main', 'enabled', '1');
 		}, true).then(function() {
-			ui.showModal(modalTitle, [ E('p', { 'class': 'spinning' }, modalBody) ]);
+			ui.showModal(modalTitle, [ E('p', { 'class': 'spinning' }, modalBody) ], 'cbi-modal');
 			/*
 			 * Commit only the target package via ubus uci.commit so rpcd flushes
 			 * its per-session delta (/var/run/rpcd/uci-<sid>/) into /etc/config/
@@ -1333,7 +1392,7 @@ return view.extend({
 					? ctlRes.restored_ports.join(', ') : _('无需迁移（端口已在 br-lan）');
 				noticeMsg = _('未勾选绑定物理 LAN 口，已将端口 [%s] 归还至 br-lan 并自动切换为「纯上游 IPoE 接入」。').format(rp2);
 			}
-			ui.addNotification(null, E('p', noticeMsg));
+			ui.addTimeLimitedNotification(null, E('p', noticeMsg), 3500, 'notice');
 			uci.unload(pkgName);
 			return Promise.all([
 				uci.load(pkgName),
@@ -1363,18 +1422,66 @@ return view.extend({
 		});
 	},
 
+	handleRouterSingleCablePreset: function() {
+		var self = this;
+		if (this.busyAction)
+			return Promise.resolve();
+
+		this.busyAction = true;
+		if (!uci.get('zte_omcproxy', 'main'))
+			uci.add('zte_omcproxy', 'omcproxy', 'main');
+		uci.set('zte_omcproxy', 'main', 'enabled', '1');
+		uci.set('zte_omcproxy', 'main', 'uplink', 'wan');
+		uci.set('zte_omcproxy', 'main', 'downlink', [ 'lan' ]);
+		uci.set('zte_omcproxy', 'main', 'igmp_version', '2');
+		uci.set('zte_omcproxy', 'main', 'quickleave', '1');
+		uci.set('zte_omcproxy', 'main', 'snooping_guard', '1');
+
+		ui.showModal(_('正在一键配置光猫拨号单线复用'), [
+			E('p', { 'class': 'spinning' }, _('正在绑定主宽带 WAN 上游、br-lan 下游、强制 IGMPv2 与网桥 Snooping 并重载组播代理，请稍候...'))
+		], 'cbi-modal');
+
+		return uci.save().then(function() {
+			return commitPackageUci('zte_omcproxy');
+		}).then(function() {
+			return execIptvCtl('apply-omc');
+		}).then(function() {
+			ui.hideModal();
+			self.busyAction = false;
+			ui.addTimeLimitedNotification(null, E('p', _('已一键启用光猫拨号单线复用（WAN → br-lan，强制 IGMPv2 + 快速离组 + 网桥 Snooping）。')), 4000, 'notice');
+			uci.unload('zte_omcproxy');
+			return Promise.all([
+				uci.load('zte_omcproxy'),
+				syncUiChangesIndicator(),
+				self.fetchStatus()
+			]).then(function(res) {
+				var st = res[2];
+				var p = self.omcMap
+					? self.omcMap.load().then(function() { return self.omcMap.renderContents(); }).catch(function() {})
+					: Promise.resolve();
+				return p.then(function() { self.applyStatusSnapshot(st); });
+			});
+		}).catch(function(err) {
+			ui.hideModal();
+			self.busyAction = false;
+			syncUiChangesIndicator();
+			self.refreshStatus(false).catch(function() {});
+			ui.addNotification(null, E('p', _('一键配置失败：%s').format(err && err.message ? err.message : String(err))), 'warning');
+		});
+	},
+
 	runStopService: function(pkgName, ctlSubcmd, okMsg) {
 		var self = this;
 		if (this.busyAction)
 			return;
 		this.busyAction = true;
-		ui.showModal(_('正在停用服务'), [ E('p', { 'class': 'spinning' }, _('正在停止守护进程并清理 fw4 动态规则，请稍候...')) ]);
+		ui.showModal(_('正在停用服务'), [ E('p', { 'class': 'spinning' }, _('正在停止守护进程并清理 fw4 动态规则，请稍候...')) ], 'cbi-modal');
 		execIptvCtl(ctlSubcmd).then(function() {
 			return revertPackageUci(pkgName);
 		}).then(function() {
 			ui.hideModal();
 			self.busyAction = false;
-			ui.addNotification(null, E('p', okMsg));
+			ui.addTimeLimitedNotification(null, E('p', okMsg), 3000, 'notice');
 			uci.unload(pkgName);
 			return Promise.all([ uci.load(pkgName), syncUiChangesIndicator() ]).then(function() {
 				return self.refreshStatus(false);
@@ -1399,11 +1506,11 @@ return view.extend({
 		ui.showModal(_('确认停用专网桥连并归还端口'), [
 			E('p', {}, _('停用后将执行完全可逆清理：')),
 			E('ul', { 'style': 'margin:6px 0 14px 20px;line-height:1.6;' }, [
-				E('li', {}, _('将端口 [%s] 100%% 归还至主网桥 br-lan（完整保留 VLAN 后缀）；').format(portHint)),
+				E('li', {}, [ _('将端口 [%s] 100%% 归还至主网桥 br-lan（完整保留 VLAN 后缀）；').format(portHint) ]),
 				E('li', {}, _('移除独立网桥 br-iptv、pon.<VLAN> 子接口、策略路由表与全部 zte_iptv_* 配置段；')),
 				E('li', {}, _('绝不污染用户原有的 lan / wan 网络设置。'))
 			]),
-			E('div', { 'class': 'right', 'style': 'display:flex;justify-content:flex-end;gap:8px;' }, [
+			E('div', { 'class': 'button-row' }, [
 				E('button', {
 					'type': 'button',
 					'class': 'btn cbi-button cbi-button-neutral',
@@ -1418,7 +1525,7 @@ return view.extend({
 						self.busyAction = true;
 						ui.showModal(_('正在停用并归还端口'), [
 							E('p', { 'class': 'spinning' }, _('正在将端口归还至 br-lan 并清理专网配置，请稍候...'))
-						]);
+						], 'cbi-modal');
 						execIptvCtl('disable').then(function(res) {
 							return revertPackageUci('zte_iptv').then(function() { return res; });
 						}).then(function(res) {
@@ -1426,14 +1533,19 @@ return view.extend({
 							self.busyAction = false;
 							var restored = (res && Array.isArray(res.restored_ports) && res.restored_ports.length)
 								? res.restored_ports.join(', ') : _('无需迁移（端口已在 br-lan）');
-							ui.addNotification(null, E('p', _('已停用专网桥连，端口归还结果：%s。').format(restored)));
+							ui.addTimeLimitedNotification(null, E('p', {}, [ _('已停用专网桥连，端口归还结果：%s。').format(restored) ]), 3500, 'notice');
 							uci.unload('zte_iptv');
-							return Promise.all([ uci.load('zte_iptv'), syncUiChangesIndicator() ]).then(function() {
+							return Promise.all([
+								uci.load('zte_iptv'),
+								syncUiChangesIndicator(),
+								self.fetchStatus()
+							]).then(function(r) {
+								var st = r[2];
 								var reloadMap = self.bridgeMap
 									? self.bridgeMap.load().then(function() { return self.bridgeMap.renderContents(); }).catch(function() {})
 									: Promise.resolve();
 								return reloadMap.then(function() {
-									return self.refreshStatus(false);
+									self.applyStatusSnapshot(st);
 								});
 							});
 						}).catch(function(err) {
@@ -1445,7 +1557,7 @@ return view.extend({
 					}
 				}, _('确认停用并归还端口'))
 			])
-		]);
+		], 'cbi-modal');
 	},
 
 	buildBridgeMap: function(st) {
@@ -1456,7 +1568,7 @@ return view.extend({
 		s.addremove = false;
 
 		s.tab('basic', _('基础拓扑与 VLAN'));
-		s.tab('auth', _('IPoE 认证与 Option 60'));
+		s.tab('auth', _('专网拨号与认证 (IPoE / PPPoE)'));
 		s.tab('subnet', _('专网子网与路由隔离'));
 
 		var ipoeDeps = [
@@ -1464,13 +1576,19 @@ return view.extend({
 			{ mode: 'ipoe_route' },
 			{ mode: 'ipoe_bridge', bridge_router_ipoe: '1' }
 		];
+		var dhcpDeps = [];
+		[ 'none', 'ascii', 'hex', 'auth' ].forEach(function(at) {
+			ipoeDeps.forEach(function(d) {
+				dhcpDeps.push(Object.assign({ auth_type: at }, d));
+			});
+		});
 
 		var o;
 		o = s.taboption('basic', form.ListValue, 'mode', _('专网接入拓扑模式'),
-			_('若无需插运营商机顶盒、只用全屋 Wi-Fi/Apple TV/电视 App 观看，强烈推荐「纯上游 IPoE 接入」（不占用任何物理 LAN 口）；若有专用机顶盒需要插线，可选择「IPoE 路由绑定口」或「二层桥接透传」。'));
-		o.value('ipoe_wan_only', _('纯上游 IPoE / 组播接入（不抽离物理 LAN 口，100% 保留于 br-lan）'));
-		o.value('ipoe_route', _('IPoE 路由拨号 + br-iptv 物理口绑定（独立专网子网 + 策略路由）'));
-		o.value('ipoe_bridge', _('IPoE / 组播二层 VLAN 桥接透传（机顶盒直连拨号 + 双 VLAN 组播桥）'));
+			_('支持 IPoE / PPPoE / 静态 IP 等专网拨号（在「专网拨号与认证」页切换）。若无需插运营商机顶盒、只用全屋 Wi-Fi/Apple TV/电视 App 观看，强烈推荐「纯上游专网接入」（不占用任何物理 LAN 口）；若有专用机顶盒需要插线，可选择「路由拨号绑定口」或「二层桥接透传」。'));
+		o.value('ipoe_wan_only', _('纯上游专网 / 组播接入（IPoE / PPPoE，不抽离物理 LAN 口，100% 保留于 br-lan）'));
+		o.value('ipoe_route', _('路由拨号 + br-iptv 物理口绑定（IPoE / PPPoE + 独立专网子网与策略路由）'));
+		o.value('ipoe_bridge', _('二层 VLAN 桥接透传（机顶盒直连拨号 + 双 VLAN 组播桥）'));
 		o.default = 'ipoe_wan_only';
 		o.rmempty = false;
 
@@ -1501,7 +1619,7 @@ return view.extend({
 		o.rmempty = true;
 
 		o = s.taboption('basic', form.Value, 'mcast_vlan', _('独立组播 VLAN ID（可选）'),
-			_('双 VLAN 地区（如单播 VLAN 45 + 独立组播 VLAN 85/4000）在此填入组播 VLAN；桥接模式下会自动将双 VLAN 同时接入 br-iptv 并开启 isolate=1 防环。'));
+			_('双 VLAN 地区（如单播 VLAN 45 + 独立组播 VLAN 85/4000）在此填入组播 VLAN；桥接模式下会自动将双 VLAN 同时接入 br-iptv，两个 VLAN 之间用 nftables 网桥规则防环（不用 isolate=1，以免整个网桥退出 NPU 硬件转发）。'));
 		o.datatype = 'range(1,4094)';
 		o.validate = makeVlanValidator(self, true);
 		o.placeholder = _('留空表示单 VLAN 混合承载');
@@ -1524,8 +1642,8 @@ return view.extend({
 		o.depends('mode', 'ipoe_bridge');
 		this.lanPortsOpt = o;
 
-		o = s.taboption('basic', form.Flag, 'bridge_router_ipoe', _('桥接同时启用路由器旁路 IPoE 拨号'),
-			_('开启后，除了绑定口下挂机顶盒直连二层透传外，路由器自身也会在 br-iptv 上按「IPoE 认证」页填写的 Option 60 参数获取专网 IP（进 108 路由表 + 独立防火墙隔离域），实现机顶盒看电视与全屋 FCC/RTSP 单播转换兼得。'));
+		o = s.taboption('basic', form.Flag, 'bridge_router_ipoe', _('桥接同时启用路由器旁路拨号 (IPoE / PPPoE)'),
+			_('开启后，除了绑定口下挂机顶盒直连二层透传外，路由器自身也会在 br-iptv 上按「专网拨号与认证」页配置（IPoE / PPPoE / 静态 IP）获取专网地址（进 108 路由表 + 独立防火墙隔离域），实现机顶盒看电视与全屋 FCC/RTSP 单播转换兼得。'));
 		o.default = '0';
 		o.depends('mode', 'ipoe_bridge');
 
@@ -1535,29 +1653,72 @@ return view.extend({
 		o.rmempty = false;
 		o.depends('mode', 'ipoe_bridge');
 
-		o = s.taboption('basic', form.Value, 'macaddr', _('上游克隆 MAC 地址'),
-			_('可选：克隆原装机顶盒 MAC 以通过局端绑定校验（纯二层桥接由机顶盒自身发包无需克隆；若开启桥接旁路拨号，请勿克隆同一网桥下在线机顶盒的 MAC 以防冲突）。'));
+		o = s.taboption('basic', form.Value, 'macaddr', _('上游克隆 / 独立 MAC 地址'),
+			_('可选：指定 IPTV 专网子接口的独立单播 MAC（例如克隆原装机顶盒 MAC，或为 WAN + IPTV 双 PPPoE 拨号指定独立源 MAC 避免 BRAS 同 MAC 会话冲突）。PPPoE 模式下留空且开启「自动生成独立源 MAC」时会自动派生固定 MAC。'));
 		o.datatype = 'macaddr';
 		o.placeholder = 'AA:BB:CC:DD:EE:FF';
 		o.rmempty = true;
 		ipoeDeps.forEach(function(d) { o.depends(d); });
 
 		o = s.taboption('auth', form.DummyValue, '_bridge_pure_note', _('纯二层桥接提示'));
-		o.rawhtml = true;
 		o.depends({ mode: 'ipoe_bridge', bridge_router_ipoe: '0' });
-		o.cfgvalue = function() {
+		o.renderWidget = function() {
 			return E('div', { 'style': 'padding:8px 12px;border-radius:6px;background:rgba(37,99,235,0.08);font-size:13px;' },
-				_('当前为纯二层透传桥接，源 MAC 与 DHCP Option 60/125 均由下挂机顶盒直接发出；若希望由路由器拨号，请在上一页勾选「桥接同时启用路由器旁路 IPoE 拨号」或改选 IPoE 模式。'));
+				_('当前为纯二层透传桥接，源 MAC 与 DHCP Option 60/125 或 PPPoE 拨号均由下挂机顶盒直接发出；若希望由路由器拨号，请在上一页勾选「桥接同时启用路由器旁路拨号」或改选纯上游/路由拨号模式。'));
 		};
 
-		o = s.taboption('auth', form.ListValue, 'auth_type', _('IPoE / 专网获取地址方式'));
-		o.value('none', _('无认证纯 DHCP（不附加自定义 Option 60）'));
-		o.value('ascii', _('明文 ASCII Option 60 (vendorid)'));
-		o.value('hex', _('十六进制 Hex Option 60 (0x3c:...)'));
-		o.value('auth', _('账号 + 密码自动封装 Option 60（支持明文 / MD5 / TLV 模板）'));
+		o = s.taboption('auth', form.ListValue, 'auth_type', _('专网获取地址 / 拨号方式'));
+		o.value('none', _('IPoE 无认证纯 DHCP（不附加自定义 Option 60）'));
+		o.value('ascii', _('IPoE 明文 ASCII Option 60 (vendorid)'));
+		o.value('hex', _('IPoE 十六进制 Hex Option 60 (0x3c:...)'));
+		o.value('auth', _('IPoE 账号 + 密码自动封装 Option 60（支持明文 / MD5 / TLV 模板）'));
+		o.value('pppoe', _('PPPoE 账号密码拨号（独立专网会话 + 隔离路由表，不抢占主宽带）'));
 		o.value('static_unauth', _('免拨号静态专网 IP（适用于纯组播或固定静态专网）'));
 		o.default = 'none';
 		ipoeDeps.forEach(function(d) { o.depends(d); });
+
+		o = s.taboption('auth', form.Value, 'pppoe_user', _('PPPoE 专网拨号账号'),
+			_('运营商下发的 IPTV 专网 PPPoE 用户名（持久化保存至 zte_iptv，重启及应用配置后不会丢失）。'));
+		o.placeholder = 'iptv12345678@iptv';
+		o.rmempty = true;
+		o.validate = function(section_id, value) {
+			if (!value || !String(value).trim())
+				return _('PPPoE 拨号模式必须填写 IPTV 专网账号');
+			return true;
+		};
+		ipoeDeps.forEach(function(d) { o.depends(Object.assign({ auth_type: 'pppoe' }, d)); });
+
+		o = s.taboption('auth', form.Value, 'pppoe_pass', _('PPPoE 专网拨号密码'));
+		o.password = true;
+		o.rmempty = true;
+		ipoeDeps.forEach(function(d) { o.depends(Object.assign({ auth_type: 'pppoe' }, d)); });
+
+		o = s.taboption('auth', form.Flag, 'pppoe_auto_mac', _('自动为 IPTV 子接口派生独立源 MAC（推荐）'),
+			_('主宽带与 IPTV 在同一物理光口同时 PPPoE 双拨时，共用物理口 MAC 易被 BRAS 判为重复会话导致掉线。开启后在「上游克隆 / 独立 MAC 地址」留空时自动基于光口 MAC 与 VLAN ID 确定性派生合法单播 MAC（每次重启恒定不变）；若您已手填克隆 MAC，则以手填值为准。'));
+		o.default = '1';
+		o.rmempty = false;
+		ipoeDeps.forEach(function(d) { o.depends(Object.assign({ auth_type: 'pppoe' }, d)); });
+
+		o = s.taboption('auth', form.ListValue, 'pppoe_mcast_mode', _('单 VLAN PPPoE 组播承载接口'),
+			_('仅在「独立组播 VLAN ID」留空时生效（若已填写独立组播 VLAN，组播会自动走独立组播 VLAN）。多数地区组播直接随 PPPoE 接口下发；若局端 OLT（如华为 MA5800）仅在裸 802.1q VLAN 层嗅探 IGMP、忽略 PPPoE 隧道内 IGMP，请切换为「裸走下层 802.1q VLAN 子接口」。'));
+		o.value('pppoe', _('跟随 PPPoE 专网会话接口 (pppoe-zte_iptv_wan，默认)'));
+		o.value('vlan', _('裸走下层 802.1q VLAN 子接口 (pon.<VLAN>，PPPoE 承载单播/FCC)'));
+		o.default = 'pppoe';
+		o.rmempty = false;
+		o.depends({ mode: 'ipoe_wan_only', auth_type: 'pppoe' });
+		o.depends({ mode: 'ipoe_route', auth_type: 'pppoe' });
+
+		o = s.taboption('auth', form.Value, 'pppoe_service', _('PPPoE 服务名 / AC Name（可选）'),
+			_('多数地区留空即可，仅在运营商要求指定 PPPoE Service Name 时填写。'));
+		o.rmempty = true;
+		ipoeDeps.forEach(function(d) { o.depends(Object.assign({ auth_type: 'pppoe' }, d)); });
+
+		o = s.taboption('auth', form.Value, 'pppoe_mtu', _('PPPoE 接口 MTU（可选）'),
+			_('留空由 netifd 自动协商（常见 1492 / 1480），范围 576–1500。'));
+		o.datatype = 'range(576,1500)';
+		o.placeholder = '1492';
+		o.rmempty = true;
+		ipoeDeps.forEach(function(d) { o.depends(Object.assign({ auth_type: 'pppoe' }, d)); });
 
 		o = s.taboption('auth', form.Value, 'static_ipaddr', _('静态专网 IPv4 地址'));
 		o.datatype = 'ip4addr("nomask")';
@@ -1622,30 +1783,30 @@ return view.extend({
 
 		o = s.taboption('auth', form.Value, 'hostname', _('Option 12 主机名 (Hostname)'));
 		o.placeholder = 'ZTE-STB';
-		ipoeDeps.forEach(function(d) { o.depends(d); });
+		dhcpDeps.forEach(function(d) { o.depends(d); });
 
 		o = s.taboption('auth', form.Value, 'clientid', _('Option 61 客户端标识 (Client ID)'));
 		o.placeholder = '01:aa:bb:cc:dd:ee:ff';
-		ipoeDeps.forEach(function(d) { o.depends(d); });
+		dhcpDeps.forEach(function(d) { o.depends(d); });
 
 		o = s.taboption('auth', form.Flag, 'clientid_clone_mac', _('自动将克隆 MAC 同步为 Option 61'));
 		o.default = '0';
-		ipoeDeps.forEach(function(d) { o.depends(d); });
+		dhcpDeps.forEach(function(d) { o.depends(d); });
 
 		o = s.taboption('auth', form.Value, 'reqopts', _('Option 55 请求参数列表 (reqopts)'));
 		o.placeholder = '1 3 6 15 28 33 42 43 121 125 249';
 		o.validate = validateReqOpts;
-		ipoeDeps.forEach(function(d) { o.depends(d); });
+		dhcpDeps.forEach(function(d) { o.depends(d); });
 
 		o = s.taboption('auth', form.Flag, 'strict_reqopts', _('严格替换默认 Option 55 (-o)'));
 		o.default = '0';
-		ipoeDeps.forEach(function(d) { o.depends(d); });
+		dhcpDeps.forEach(function(d) { o.depends(d); });
 
 		o = s.taboption('auth', form.DynamicList, 'sendopts', _('自定义附加 DHCP 发送项 (sendopts)'),
 			_('支持 Option 125 (0x7d:0000...)、Option 43 等任意附加项。'));
 		o.placeholder = '0x7d:00000000...';
 		o.validate = validateSendOpt;
-		ipoeDeps.forEach(function(d) { o.depends(d); });
+		dhcpDeps.forEach(function(d) { o.depends(d); });
 
 		o = s.taboption('subnet', form.Value, 'ip4table', _('策略路由表编号 (ip4table)'),
 			_('默认使用 108 号独立路由表承载 IPTV 网关与 Option 121 路由（内置防漏流阻断路由），绝不抢占主宽带默认路由或串入代理隧道。'));
@@ -1726,10 +1887,10 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.option(form.ListValue, 'igmp_version', _('上游 IGMP 协议版本'),
-			_('默认 IGMPv3（向下兼容 v2/v1）；若部分老旧局端交换机/OLT 不响应 IGMPv3 Report，可切换为强制 IGMPv2。'));
-		o.value('3', _('IGMPv3（标准默认，支持 SSM 源特定组播）'));
-		o.value('2', _('强制 IGMPv2（兼容老旧 OLT 局端）'));
-		o.default = '3';
+			_('默认强制 IGMPv2（光猫拨号单线复用及绝大多数国内 OLT 兼容性最佳，可避免直播几秒后卡顿）；仅当运营商要求 SSM 源特定组播时再切换为 IGMPv3。'));
+		o.value('2', _('强制 IGMPv2（推荐，兼容光猫拨号与老旧 OLT）'));
+		o.value('3', _('IGMPv3（支持 SSM 源特定组播）'));
+		o.default = '2';
 
 		o = s.option(form.Flag, 'quickleave', _('开启 IGMP 快速离组 (Fast Leave)'),
 			_('下游机顶盒换台发送 Leave 时立即回收上一频道内核转发项，避免多路 4K 组播流短暂叠加挤占带宽。'));
@@ -1885,26 +2046,26 @@ return view.extend({
 	render: function(st) {
 		var self = this;
 		this.statusData = st || {};
+		this._tabMaps = {};
+		this._tabMounted = {};
+		this._tabMapSlots = {
+			bridge: E('div', {}),
+			omcproxy: E('div', {}),
+			msd: E('div', {})
+		};
 
-		this.bridgeMap = this.buildBridgeMap(st);
-		this.omcMap = this.buildOmcMap(st);
-		this.msdMap = this.buildMsdMap(st);
-
-		return Promise.all([
-			this.bridgeMap.render(),
-			this.omcMap.render(),
-			this.msdMap.render()
-		]).then(function(nodes) {
+		var initTab = this.activeTab || 'bridge';
+		return this.ensureTabMounted(initTab).then(function() {
 			self.navEl = E('div', {}, [ self.renderTopNavCards(st) ]);
-			self.bridgeStatusEl = E('div', {}, [ self.renderBridgeStatusCard(st) ]);
-			self.omcStatusEl = E('div', {}, [ self.renderOmcStatusCard(st) ]);
-			self.msdStatusEl = E('div', {}, [ self.renderMsdStatusCard(st) ]);
+			self.bridgeStatusEl = E('div', {}, initTab === 'bridge' ? [ self.renderBridgeStatusCard(st) ] : []);
+			self.omcStatusEl = E('div', {}, initTab === 'omcproxy' ? [ self.renderOmcStatusCard(st) ] : []);
+			self.msdStatusEl = E('div', {}, initTab === 'msd' ? [ self.renderMsdStatusCard(st) ] : []);
 
 			var bridgePanel = E('div', {
 				'class': 'ziptv-panel' + (self.activeTab === 'bridge' ? ' is-active' : '')
 			}, [
 				self.bridgeStatusEl,
-				nodes[0],
+				self._tabMapSlots.bridge,
 				E('div', { 'class': 'cbi-page-actions ziptv-footer' }, [
 					E('button', {
 						'type': 'button',
@@ -1930,7 +2091,7 @@ return view.extend({
 				'class': 'ziptv-panel' + (self.activeTab === 'omcproxy' ? ' is-active' : '')
 			}, [
 				self.omcStatusEl,
-				nodes[1],
+				self._tabMapSlots.omcproxy,
 				E('div', { 'class': 'cbi-page-actions ziptv-footer' }, [
 					E('button', {
 						'type': 'button',
@@ -1958,7 +2119,7 @@ return view.extend({
 				'class': 'ziptv-panel' + (self.activeTab === 'msd' ? ' is-active' : '')
 			}, [
 				self.msdStatusEl,
-				nodes[2],
+				self._tabMapSlots.msd,
 				E('div', { 'class': 'cbi-page-actions ziptv-footer' }, [
 					E('button', {
 						'type': 'button',
@@ -1991,7 +2152,7 @@ return view.extend({
 
 			poll.add(function() {
 				return self.refreshStatus(true);
-			}, 3);
+			}, 5);
 
 			return E('div', { 'class': 'ziptv-wrap' }, [
 				E('div', { 'class': 'ziptv-hero' }, [

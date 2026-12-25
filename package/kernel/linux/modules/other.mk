@@ -34,10 +34,10 @@ define KernelPackage/dma-buf
   KCONFIG:=CONFIG_DMA_SHARED_BUFFER
   ifeq ($(strip $(CONFIG_EXTERNAL_KERNEL_TREE)),"")
     ifeq ($(strip $(CONFIG_KERNEL_GIT_CLONE_URI)),"")
-      FILES:=$(LINUX_DIR)/drivers/dma-buf/dma-shared-buffer.ko
+      FILES:=$(if $(call kernel_patchver_ge,7.3),,$(LINUX_DIR)/drivers/dma-buf/dma-shared-buffer.ko)
     endif
   endif
-  AUTOLOAD:=$(call AutoLoad,20,dma-shared-buffer)
+  AUTOLOAD:=$(if $(call kernel_patchver_ge,7.3),,$(call AutoLoad,20,dma-shared-buffer))
 endef
 $(eval $(call KernelPackage,dma-buf))
 
@@ -62,7 +62,7 @@ define KernelPackage/eeprom-at24
   TITLE:=EEPROM AT24 support
   KCONFIG:=CONFIG_EEPROM_AT24
   DEPENDS:=+kmod-i2c-core +kmod-regmap-i2c
-  FILES:=$(LINUX_DIR)/drivers/misc/eeprom/at24.ko
+  FILES:=$(LINUX_DIR)/drivers/$(if $(call kernel_patchver_ge,7.3),nvmem,misc/eeprom)/at24.ko
   AUTOLOAD:=$(call AutoProbe,at24)
 endef
 
@@ -77,7 +77,7 @@ define KernelPackage/eeprom-at25
   SUBMENU:=$(OTHER_MENU)
   TITLE:=EEPROM AT25 support
   KCONFIG:=CONFIG_EEPROM_AT25
-  FILES:=$(LINUX_DIR)/drivers/misc/eeprom/at25.ko
+  FILES:=$(LINUX_DIR)/drivers/$(if $(call kernel_patchver_ge,7.3),nvmem,misc/eeprom)/at25.ko
   AUTOLOAD:=$(call AutoProbe,at25)
 endef
 
@@ -619,7 +619,7 @@ define KernelPackage/serial-8250-exar
   KCONFIG:= CONFIG_SERIAL_8250_EXAR
   FILES:=$(LINUX_DIR)/drivers/tty/serial/8250/8250_exar.ko
   AUTOLOAD:=$(call AutoProbe,8250 8250_base 8250_exar)
-  DEPENDS:=@PCI_SUPPORT +kmod-serial-8250
+  DEPENDS:=@PCI_SUPPORT +kmod-serial-8250 +kmod-eeprom-93cx6
 endef
 
 define KernelPackage/serial-8250-exar/description
@@ -919,8 +919,8 @@ define KernelPackage/echo
   SUBMENU:=$(OTHER_MENU)
   TITLE:=Line Echo Canceller
   KCONFIG:=CONFIG_ECHO
-  FILES:=$(LINUX_DIR)/drivers/misc/echo/echo.ko
-  AUTOLOAD:=$(call AutoLoad,50,echo)
+  FILES:=$(if $(call kernel_patchver_ge,6.18),,$(LINUX_DIR)/drivers/misc/echo/echo.ko)
+  AUTOLOAD:=$(if $(call kernel_patchver_ge,6.18),,$(call AutoLoad,50,echo))
 endef
 
 define KernelPackage/echo/description

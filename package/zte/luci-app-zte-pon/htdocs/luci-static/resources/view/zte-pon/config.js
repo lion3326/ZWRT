@@ -275,6 +275,7 @@ return view.extend({
 	},
 
 	buildFactoryStrip: function(data) {
+		var self = this;
 		var fac = (data && data.factory) || {};
 		var netdevs = (data && data.netdevs) || {};
 		var ponName = (netdevs.pon && netdevs.pon.name) || 'pon';
@@ -289,6 +290,7 @@ return view.extend({
 				]),
 				E('div', { 'class': 'zpon-actions' }, [
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn',
 						'click': function(ev) {
 							var btn = ev.currentTarget;
@@ -303,19 +305,19 @@ return view.extend({
 						}
 					}, _('Fill Empty Fields from Factory')),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn zpon-btn-primary',
 						'click': function(ev) {
 							var btn = ev.currentTarget;
 							btn.disabled = true;
-							api.execMgr('apply').then(function() {
-								api.notify('info', _('Current PON configuration applied to kernel and zte-pond.'));
-							}).catch(function(err) {
-								api.notify('error', _('Apply failed: %s').format(err && err.message ? err.message : String(err)));
-							}).then(function() {
+							/* Save and commit edited UCI fields before applying live. */
+							Promise.resolve(self.handleSaveApply(ev)).then(function() {
+								btn.disabled = false;
+							}, function() {
 								btn.disabled = false;
 							});
 						}
-					}, _('Apply Now'))
+					}, _('Save & Apply'))
 				])
 			]),
 			E('div', { 'class': 'zpon-hero-stats' }, [
@@ -355,7 +357,7 @@ return view.extend({
 		var ponName = (netdevs.pon && netdevs.pon.name) || 'pon';
 		var supportedModes = resolveSupportedPonModes(this.statusData);
 		var dualBob = api.flagOn(caps.dual_bob);
-		var defaultMode = clampSupportedPonMode('xgpon', supportedModes);
+		var defaultMode = clampSupportedPonMode(dualBob ? 'gpon' : 'xgpon', supportedModes);
 		var rawSavedMode = uci.get('pon', 'main', 'mode');
 		var normSavedMode = normalizePonMode(rawSavedMode);
 		var hasUnsupportedSavedMode = !!(normSavedMode && supportedModes.indexOf(normSavedMode) === -1);
@@ -388,8 +390,8 @@ return view.extend({
 		var o;
 
 		/* Tab 1: Link & Hardware */
-		o = s.taboption('general', form.Flag, 'enabled', _('Enable PON Subsystem'),
-			_('Turn off to stop zte-pond and power down the optical TX laser.'));
+		o = s.taboption('general', form.Flag, 'enabled', _('PON Optical Master Switch'),
+			_('Default on. When disabled, the optical TX laser stays off across reboots and zte-pond is not started. Toggle and click Save & Apply to apply changes.'));
 		o.default = '1';
 		o.rmempty = false;
 
@@ -684,6 +686,28 @@ return view.extend({
 		o.value('0', _('0 — Activate Immediately'));
 		o.value('2', _('2 — Delayed Compatibility'));
 		o.default = '1';
+		o.rmempty = true;
+
+		o = s.taboption('advanced', form.ListValue, 'mcast_gem', _('Multicast GEM Ports'),
+			_('How to admit the multicast GEM ports the OLT provisions. Auto admits a port when a dedicated VLAN sub-interface, the bare PON port, or an active IPTV IGMP group uses it; switch to On when IPTV shares a unicast VLAN without an OLT-provisioned MVLAN.'));
+		o.depends('mode', 'gpon');
+		o.depends('mode', 'xgpon');
+		o.depends('mode', 'xgspon');
+		o.value('auto', _('Auto (Admit While Received)'));
+		o.value('on', _('On (Always Admit)'));
+		o.value('off', _('Off (Never Admit)'));
+		o.default = 'auto';
+		o.rmempty = true;
+
+		o = s.taboption('advanced', form.ListValue, 'mgmt_vlan', _('FTTR Management VLAN'),
+			_('Management VLAN provisioned by the FTTR master over OMCI. Auto accepts it only with pon.main.fttr_slave = 1. When accepted, interface pon_mgmt comes up on pon.VID for SSH and LuCI, separate from the user LAN. Any OLT also accepts an operator OLT\'s management VLAN and starts a DHCP client on it.'));
+		o.depends('mode', 'gpon');
+		o.depends('mode', 'xgpon');
+		o.depends('mode', 'xgspon');
+		o.value('auto', _('Auto (ZWRT FTTR Master and fttr_slave = 1)'));
+		o.value('off', _('Off (Ignore)'));
+		o.value('any', _('Any OLT'));
+		o.default = 'auto';
 		o.rmempty = true;
 
 		var self = this;

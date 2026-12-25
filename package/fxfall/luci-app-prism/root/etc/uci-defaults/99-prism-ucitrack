@@ -126,6 +126,11 @@ elif [ -z "$(uci -q get prism.config.acl_mode 2>/dev/null || true)" ]; then
 	prism_dirty=1
 fi
 
+if [ -n "$(uci -q get prism.config.use_reserved_mem 2>/dev/null || true)" ]; then
+	uci -q delete prism.config.use_reserved_mem 2>/dev/null || true
+	prism_dirty=1
+fi
+
 [ "$prism_dirty" -eq 1 ] && uci -q commit prism
 
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/*

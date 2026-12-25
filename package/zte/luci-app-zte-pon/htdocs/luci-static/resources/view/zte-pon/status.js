@@ -20,11 +20,36 @@ function renderKvRow(label, value) {
 	]);
 }
 
+/* pon_mgmt is created by zte-pond (zte-pon-mgmt) when the OLT provisions a management VLAN */
+function formatMgmtVlan(ifaces) {
+	var ifc = null;
+	(ifaces || []).forEach(function(i) {
+		if (i && i.interface === 'pon_mgmt')
+			ifc = i;
+	});
+	if (!ifc)
+		return (uci.get('pon', 'main', 'mgmt_vlan') === 'off') ? _('Disabled') : _('Not provisioned');
+
+	var m = String(ifc.l3_device || ifc.device || '').match(/\.(\d+)$/);
+	var addrs = Array.isArray(ifc['ipv4-address']) ? ifc['ipv4-address'] : [];
+	var addr = addrs.length && addrs[0].address
+		? addrs[0].address + '/' + addrs[0].mask
+		: (ifc.up ? _('No address') : _('Down'));
+	return (m ? m[1] : '-') + ' · ' + addr;
+}
+
 function renderSignalCell(label, ok, okText, badText, warnWhenBad) {
 	var tone = ok ? 'ok' : (warnWhenBad ? 'warn' : 'err');
 	return E('div', { 'class': 'zpon-signal-cell' }, [
 		E('span', {}, label),
 		api.pill(tone, ok ? okText : badText)
+	]);
+}
+
+function renderMutedSignalCell(label, text) {
+	return E('div', { 'class': 'zpon-signal-cell' }, [
+		E('span', {}, label),
+		api.pill('muted', text)
 	]);
 }
 
@@ -86,6 +111,74 @@ function pillWithTitle(tone, text, title) {
 	if (title)
 		attrs.title = title;
 	return E('span', attrs, text);
+}
+
+/*
+ * PON optical master switch. Prefer what zte-ponctl reports (same rule as
+ * zte-pond.init: only an explicit 0/false/no/off/disabled is off, unset or
+ * empty means on); fall back to the cached UCI value with the same rule.
+ */
+function masterSwitchOn(st) {
+	var ms = st && st.master_switch;
+	if (ms && typeof ms.enabled === 'boolean')
+		return ms.enabled;
+	var v = uci.get('pon', 'main', 'enabled');
+	if (v == null)
+		return true;
+	return !/^(0|false|no|off|disabled)$/i.test(String(v).trim());
+}
+
+function masterSwitchRaw(st) {
+	var ms = st && st.master_switch;
+	if (ms && typeof ms.raw === 'string')
+		return ms.set ? ms.raw : _('unset');
+	var v = uci.get('pon', 'main', 'enabled');
+	return (v == null) ? _('unset') : String(v);
+}
+
+function snSourceLabel(src) {
+	switch (src) {
+	case 'uci': return _('UCI');
+	case 'factory': return _('factory');
+	case 'mac-derived': return _('derived from MAC');
+	case 'vendor-only': return _('vendor ID only, no MAC');
+	default: return src || '';
+	}
+}
+
+/* Reasons the PON laser is dark or the ONU cannot pass O3 (raw values). */
+function noLightReasons(st, masterOn) {
+	var drv = st.driver || {};
+	/* EPON registers by MAC and LOID, the SN plays no part there */
+	var isEpon = String(drv.mode || '').indexOf('epon') !== -1;
+	var sni = isEpon ? null : (st.sn_info || null);
+	var out = [];
+
+	if (!masterOn) {
+		if (api.flagOn(drv.tx_enabled))
+			out.push(_('PON optical master switch is set off (pon.main.enabled=%s) but not applied yet; the TX laser is still on.').format(masterSwitchRaw(st)));
+		else
+			out.push(_('PON optical master switch is off (pon.main.enabled=%s): the TX laser is kept dark and zte-pond is not started. Turn it on under PON Access → Parameters and click Save & Apply.').format(masterSwitchRaw(st)));
+		return out;
+	}
+	if (!drv.present) {
+		out.push(_('PON driver is not loaded (/dev/zte-pon missing); there is no optical link.'));
+		return out;
+	}
+	if (sni && sni.invalid) {
+		out.push(_('The %s SN "%s" is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex). The driver does not accept it and keeps SN "%s"; OMCI uses SN "%s" (%s). The OLT may not recognise this ONU (stuck at O3).').format(
+			snSourceLabel(sni.rejected_from), sni.rejected, sni.driver || '-',
+			sni.omci || '-', snSourceLabel(sni.source)));
+	} else if (sni && sni.driver && sni.omci &&
+		   String(sni.driver).toUpperCase() !== String(sni.omci).toUpperCase()) {
+		out.push(_('Driver SN "%s" differs from OMCI SN "%s" (%s); the last PON config may have been rejected by the driver (see the system log). The OLT may not recognise this ONU.').format(
+			sni.driver, sni.omci, snSourceLabel(sni.source)));
+	}
+	if (drv.init_stage === 'disabled')
+		out.push(_('PON SerDes is disabled in the driver (Stop Laser, or the last apply failed). Use Apply or Re-init to bring it up.'));
+	else if (!api.flagOn(drv.tx_enabled))
+		out.push(_('Master switch is on but the TX laser is off (init_stage=%s). Use Apply or Re-init to bring it up.').format(drv.init_stage || '-'));
+	return out;
 }
 
 function isValidVidNum(v) {
@@ -315,7 +408,8 @@ return view.extend({
 	refreshSeq: 0,
 	rootEl: null,
 
-	fetchAll: function() {
+	fetchAll: function(includeBindCtx) {
+		var wantBind = (includeBindCtx !== false);
 		return Promise.all([
 			api.execMgrJson('status-json').then(function(st) {
 				return { data: st || {}, error: null };
@@ -326,9 +420,9 @@ return view.extend({
 				};
 			}),
 			L.resolveDefault(callNetIfaces(), null),
-			api.fetchBindContext().catch(function() {
+			wantBind ? api.fetchBindContext().catch(function() {
 				return null;
-			})
+			}) : Promise.resolve(null)
 		]);
 	},
 
@@ -336,7 +430,7 @@ return view.extend({
 		var seq = ++this.refreshSeq;
 		api.ensureCss();
 		return Promise.all([
-			this.fetchAll(),
+			this.fetchAll(true),
 			uci.load('pon').catch(function() { return null; })
 		]).then(function(res) {
 			res.seq = seq;
@@ -367,39 +461,50 @@ return view.extend({
 		if (!confirmText)
 			return execute();
 
+		var cancelBtn = E('button', {
+			'type': 'button',
+			'class': 'btn zpon-btn',
+			'click': ui.hideModal
+		}, _('Cancel'));
+		var confirmBtn = E('button', {
+			'type': 'button',
+			'class': 'btn zpon-btn zpon-btn-danger',
+			'click': function() {
+				cancelBtn.disabled = true;
+				confirmBtn.disabled = true;
+				confirmBtn.classList.add('spinning');
+				execute().then(function() {
+					ui.hideModal();
+				}, function() {
+					ui.hideModal();
+				});
+			}
+		}, label);
+
 		ui.showModal(_('Confirm Action'), [
 			E('p', {}, confirmText),
-			E('div', { 'class': 'right' }, [
-				E('button', {
-					'class': 'zpon-btn',
-					'click': ui.hideModal
-				}, _('Cancel')),
-				' ',
-				E('button', {
-					'class': 'zpon-btn zpon-btn-danger',
-					'style': 'margin-left:8px;',
-					'click': function() {
-						ui.hideModal();
-						execute();
-					}
-				}, label)
+			E('div', { 'class': 'button-row' }, [
+				cancelBtn,
+				confirmBtn
 			])
-		], 'zpon-modal');
+		], 'cbi-modal', 'zpon-modal');
 	},
 
-	refreshView: function() {
+	refreshView: function(includeBindCtx) {
 		var self = this;
 		if (!this.rootEl || this.busy)
 			return Promise.resolve();
+		var wantBind = (includeBindCtx !== false);
 		var seq = ++this.refreshSeq;
-		return this.fetchAll().then(function(pair) {
+		return this.fetchAll(wantBind).then(function(pair) {
 			if (seq !== self.refreshSeq || !self.rootEl || self.busy)
 				return;
 			var stRes = pair[0] || { data: null, error: null };
 			self.loadError = stRes.error || null;
 			self.statusData = stRes.data || self.statusData || {};
 			self.wanIfaces = Array.isArray(pair[1]) ? pair[1] : (self.wanIfaces || []);
-			self.bindContext = pair[2] || self.bindContext || api.defaultBindContext();
+			if (wantBind)
+				self.bindContext = pair[2] || self.bindContext || api.defaultBindContext();
 			dom.content(self.rootEl, self.buildDashboard());
 		});
 	},
@@ -410,14 +515,32 @@ return view.extend({
 		var fac = st.factory || {};
 		var pond = st.pond || null;
 
-		var tone = api.stateTone(drv);
-		var headline = drv.present
-			? (drv.onu_state || _('Stopped'))
-			: _('Driver Unavailable');
+		var ponEnabled = masterSwitchOn(st);
+		var txOn = api.flagOn(drv.tx_enabled);
+		var drvInit = api.flagOn(drv.initialized);
+		var serdesInactive = !drv.present || !drvInit || drv.init_stage === 'disabled';
+		var masterOff = !ponEnabled && !txOn;
+		var sni = st.sn_info || null;
+		var reasons = noLightReasons(st, ponEnabled);
+		var snText;
+		if (sni) {
+			var srcLbl = snSourceLabel(sni.source);
+			if (sni.driver && sni.omci && String(sni.driver).toUpperCase() !== String(sni.omci).toUpperCase())
+				snText = 'SN: ' + sni.driver + ' · OMCI: ' + sni.omci + (srcLbl ? ' (' + srcLbl + ')' : '');
+			else if (sni.driver || sni.omci)
+				snText = 'SN: ' + (sni.driver || sni.omci) + (srcLbl ? ' (' + srcLbl + ')' : '');
+			else
+				snText = (drv.sn || fac.sn) ? 'SN: ' + (drv.sn || fac.sn) : '';
+		} else {
+			snText = (drv.sn || fac.sn) ? 'SN: ' + (drv.sn || fac.sn) : '';
+		}
+		var tone = (masterOff || (drv.present && serdesInactive)) ? 'muted' : api.stateTone(drv);
+		var headline = !drv.present
+			? _('Driver Unavailable')
+			: ((masterOff || drv.init_stage === 'disabled') ? _('PON Disabled') : (drv.onu_state || _('Stopped')));
 		var modeText = api.modeLabel(drv.mode || uci.get('pon', 'main', 'mode') || 'xgpon');
 		var srvReady = api.flagOn(drv.service_ready) || (pond && pond.backend_state === 'ready');
 		var rxLos = !drv.present || api.flagOn(drv.rx_los);
-		var txOn = api.flagOn(drv.tx_enabled);
 
 		var oltParts = pond
 			? [pond.olt_vendor_id, pond.olt_equipment_id, pond.olt_version].filter(function(x) { return !!x; })
@@ -430,8 +553,21 @@ return view.extend({
 			: '-';
 
 		var loidLabel = (drv.loid ? (drv.loid + ' · ') : '') + formatAuthStatus(drv, pond);
+		var ctrlStateMap = {
+			ready: _('Ready'),
+			idle: _('Idle'),
+			starting: _('Starting'),
+			waiting_link: _('Waiting for link'),
+			waiting_o5: _('Waiting for O5'),
+			provisioning: _('Provisioning'),
+			auth_failed: _('Auth Failed'),
+			disabled: _('Disabled'),
+			oam_auth: _('OAM Auth'),
+			oam_discovery: _('OAM Discovery')
+		};
+		var ctrlState = pond ? (pond.backend_state || 'idle') : '';
 		var ctrlPlane = pond
-			? ((pond.protocol || 'omci').toUpperCase() + ' · ' + (pond.backend_state || 'idle'))
+			? ((pond.protocol || 'omci').toUpperCase() + ' · ' + (ctrlStateMap[ctrlState] || ctrlState))
 			: _('Stopped');
 
 		var modelBadge = (fac.model || '') + (fac.hw_ver ? ' (' + fac.hw_ver + ')' : '');
@@ -445,28 +581,42 @@ return view.extend({
 						E('div', { 'class': 'zpon-hero-headline' }, headline),
 						E('div', { 'class': 'zpon-hero-meta' }, [
 							api.pill('info', modeText),
-							api.pill(srvReady ? 'ok' : 'warn', srvReady ? _('Datapath Ready') : _('Provisioning')),
-							api.pill(rxLos ? 'err' : 'ok', rxLos ? _('Optical LOS') : _('Signal Present')),
+							masterOff
+								? api.pill('muted', _('Master Switch OFF'))
+								: (serdesInactive
+									? api.pill('muted', drv.init_stage === 'disabled' ? _('SerDes Disabled') : _('Initializing'))
+									: api.pill(srvReady ? 'ok' : 'warn', srvReady ? _('Datapath Ready') : _('Provisioning'))),
+							(masterOff || serdesInactive)
+								? ''
+								: api.pill(rxLos ? 'err' : 'ok', rxLos ? _('Optical LOS') : _('Signal Present')),
 							api.pill(txOn ? 'ok' : 'muted', txOn ? _('TX Laser ON') : _('TX Laser OFF')),
 							modelBadge ? api.pill('muted', modelBadge) : '',
-							(drv.sn || fac.sn) ? E('span', { 'class': 'zpon-mono' }, 'SN: ' + (drv.sn || fac.sn)) : ''
-						])
+							snText ? E('span', { 'class': 'zpon-mono' }, [ snText ]) : '',
+							(sni && sni.invalid) ? pillWithTitle(
+								String(drv.mode || '').indexOf('epon') !== -1 ? 'warn' : 'err', _('SN Invalid'), sni.rejected) : ''
+						]),
+						reasons.length ? E('div', { 'class': 'zpon-card-sub', 'style': 'margin-top:6px;color:var(--zpon-warn);' },
+							reasons.map(function(r) { return E('div', {}, [ r ]); })) : ''
 					])
 				]),
 				E('div', { 'class': 'zpon-actions' }, [
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn zpon-btn-primary',
 						'click': function() { self.runAction('apply', _('Apply Settings')); }
 					}, _('Apply')),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn',
 						'click': function() { self.runAction('register', _('Re-register ONU')); }
 					}, _('Re-register')),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn',
 						'click': function() { self.runAction('calibrate', _('BOSA Calibration')); }
 					}, _('Calibrate BOSA')),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn',
 						'click': function() {
 							self.runAction('reinit', _('Re-init PON'),
@@ -474,6 +624,7 @@ return view.extend({
 						}
 					}, _('Re-init')),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn zpon-btn-danger',
 						'click': function() {
 							self.runAction('stop', _('Stop Laser'),
@@ -481,6 +632,7 @@ return view.extend({
 						}
 					}, _('Stop Laser')),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn',
 						'click': function(ev) {
 							self.autoPoll = !self.autoPoll;
@@ -488,6 +640,7 @@ return view.extend({
 						}
 					}, this.autoPoll ? _('Auto: 5s') : _('Auto: Paused')),
 					E('button', {
+						'type': 'button',
 						'class': 'zpon-btn',
 						'click': function() { self.refreshView(); }
 					}, _('Refresh'))
@@ -496,23 +649,23 @@ return view.extend({
 			E('div', { 'class': 'zpon-hero-stats' }, [
 				E('div', { 'class': 'zpon-stat-tile' }, [
 					E('div', { 'class': 'zpon-stat-label' }, _('OLT Vendor / Ver')),
-					E('div', { 'class': 'zpon-stat-val' }, oltLabel)
+					E('div', { 'class': 'zpon-stat-val' }, [ String(oltLabel) ])
 				]),
 				E('div', { 'class': 'zpon-stat-tile' }, [
 					E('div', { 'class': 'zpon-stat-label' }, _('ONU-ID')),
-					E('div', { 'class': 'zpon-stat-val' }, drv.onu_id || '-')
+					E('div', { 'class': 'zpon-stat-val' }, [ String(drv.onu_id || '-') ])
 				]),
 				E('div', { 'class': 'zpon-stat-tile' }, [
 					E('div', { 'class': 'zpon-stat-label' }, _('EqD')),
-					E('div', { 'class': 'zpon-stat-val' }, drv.eqd !== undefined ? String(drv.eqd) : '-')
+					E('div', { 'class': 'zpon-stat-val' }, [ drv.eqd !== undefined ? String(drv.eqd) : '-' ])
 				]),
 				E('div', { 'class': 'zpon-stat-tile' }, [
 					E('div', { 'class': 'zpon-stat-label' }, _('Alloc / GEM')),
-					E('div', { 'class': 'zpon-stat-val' }, allocGem)
+					E('div', { 'class': 'zpon-stat-val' }, [ String(allocGem) ])
 				]),
 				E('div', { 'class': 'zpon-stat-tile' }, [
 					E('div', { 'class': 'zpon-stat-label' }, _('LOID / Auth')),
-					E('div', { 'class': 'zpon-stat-val' }, loidLabel)
+					E('div', { 'class': 'zpon-stat-val' }, [ String(loidLabel) ])
 				]),
 				E('div', { 'class': 'zpon-stat-tile' }, [
 					E('div', { 'class': 'zpon-stat-label' }, _('Control Plane')),
@@ -523,16 +676,31 @@ return view.extend({
 	},
 
 	buildOpticalCard: function(st) {
+		var drv = st.driver || {};
 		var opt = st.optical || {};
+		var ponEnabled = masterSwitchOn(st);
+		var drvInit = api.flagOn(drv.initialized);
+		var txOn = api.flagOn(drv.tx_enabled);
+		var serdesInactive = !drv.present || !drvInit || drv.init_stage === 'disabled';
+		var ponOff = (!ponEnabled && !txOn) || serdesInactive;
+		var calibOk = (typeof opt.calibrated === 'boolean')
+			? opt.calibrated
+			: (opt.calib_status === 'applied' || opt.calib_status === 'already_calibrated');
+		var ddmValid = !ponOff && calibOk && !opt.calib_busy &&
+			(opt.ddm_valid !== false) && (opt.a2_status === 'raw');
 		var calibStatus = opt.calib_busy ? 'busy' : (opt.calib_status || _('unknown'));
-		var calibTone = (opt.calib_status === 'applied' || opt.calib_status === 'already_calibrated')
+		var calibTone = calibOk
 			? 'ok'
-			: (opt.calib_status === 'partition_present' || opt.calib_busy ? 'warn' : 'err');
+			: (opt.calib_busy
+				? 'warn'
+				: (ponOff && opt.calib_status === 'partition_present'
+					? 'muted'
+					: (opt.calib_status === 'partition_present' ? 'warn' : 'err')));
 		var calibSrc = (opt.calib_source && opt.calib_source !== 'none') ? opt.calib_source : '';
 		var calibFallback = !!opt.calib_mode_fallback;
 
 		var bosaItems = [
-			E('span', {}, [_('Chip: '), E('strong', {}, opt.chip || 'GN28L97')]),
+			E('span', {}, [_('Chip: '), E('strong', {}, opt.chip || _('unknown'))]),
 			E('span', {}, [_('I2C Bus: '), E('strong', {}, opt.i2c_bus !== undefined ? String(opt.i2c_bus) : '-')]),
 			E('span', {}, [_('Partition: '), E('strong', {}, opt.calib_partition || '-')]),
 			E('span', {}, [_('Calib Bytes: '), E('strong', {}, opt.calib_bytes !== undefined ? String(opt.calib_bytes) : '-')]),
@@ -550,7 +718,7 @@ return view.extend({
 		if (Math.abs(rxOff) >= 0.005 || Math.abs(txOff) >= 0.005) {
 			var offStr = 'RX ' + (rxOff >= 0 ? '+' : '') + rxOff.toFixed(2) +
 				' / TX ' + (txOff >= 0 ? '+' : '') + txOff.toFixed(2) + ' dB';
-			if (typeof opt.rx_power_raw_dbm === 'number' && typeof opt.tx_power_raw_dbm === 'number') {
+			if (ddmValid && typeof opt.rx_power_raw_dbm === 'number' && typeof opt.tx_power_raw_dbm === 'number') {
 				offStr += ' (' + _('raw') + ' ' + opt.rx_power_raw_dbm.toFixed(2) +
 					' / ' + opt.tx_power_raw_dbm.toFixed(2) + ' dBm)';
 			}
@@ -560,20 +728,41 @@ return view.extend({
 			]));
 		}
 
+		var cardSub;
+		if (ddmValid)
+			cardSub = _('Real-time BOSA optical power, bias, temperature, and calibration status');
+		else if (opt.calib_busy)
+			cardSub = _('BOSA calibration is in progress; optical DDM telemetry is temporarily unavailable (N/A).');
+		else if (ponOff && !calibOk)
+			cardSub = _('PON is disabled and BOSA is not calibrated; no valid optical power data (N/A).');
+		else if (ponOff)
+			cardSub = _('PON is disabled; optical DDM monitoring is paused (N/A).');
+		else if (!calibOk)
+			cardSub = _('BOSA is not calibrated; raw A2h registers are withheld until calibration succeeds (N/A).');
+		else
+			cardSub = _('Optical DDM telemetry is currently unavailable (N/A).');
+
+		var headerRight = ddmValid
+			? api.pill(calibTone, _('Calibration: %s').format(calibStatus))
+			: E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;' }, [
+				api.pill('muted', _('DDM: N/A')),
+				api.pill(calibTone, _('Calibration: %s').format(calibStatus))
+			]);
+
 		var cardChildren = [
 			E('div', { 'class': 'zpon-card-header' }, [
 				E('div', {}, [
 					E('h3', { 'class': 'zpon-card-title' }, _('Optical Transceiver Telemetry (SFF-8472 DDM)')),
-					E('div', { 'class': 'zpon-card-sub' }, _('Real-time BOSA optical power, bias, temperature, and calibration status'))
+					E('div', { 'class': 'zpon-card-sub' }, cardSub)
 				]),
-				api.pill(calibTone, _('Calibration: %s').format(calibStatus))
+				headerRight
 			]),
 			E('div', { 'class': 'zpon-ddm-grid' }, [
-				api.renderDdmGauge('rx', opt.rx_power_dbm),
-				api.renderDdmGauge('tx', opt.tx_power_dbm),
-				api.renderDdmGauge('bias', opt.tx_bias_ma),
-				api.renderDdmGauge('temp', opt.temp_c),
-				api.renderDdmGauge('vcc', opt.vcc_v)
+				api.renderDdmGauge('rx', ddmValid ? opt.rx_power_dbm : null),
+				api.renderDdmGauge('tx', ddmValid ? opt.tx_power_dbm : null),
+				api.renderDdmGauge('bias', ddmValid ? opt.tx_bias_ma : null),
+				api.renderDdmGauge('temp', ddmValid ? opt.temp_c : null),
+				api.renderDdmGauge('vcc', ddmValid ? opt.vcc_v : null)
 			]),
 			E('div', { 'class': 'zpon-bosa-strip' }, bosaItems)
 		];
@@ -589,8 +778,11 @@ return view.extend({
 		var drv = st.driver || {};
 		var pond = st.pond || null;
 
+		var drvInit = api.flagOn(drv.initialized);
+		var serdesInactive = !drv.present || !drvInit || drv.init_stage === 'disabled';
 		var rxLos = api.flagOn(drv.rx_los);
-		var opsd = api.flagOn(drv.bosa_opsd);
+		var hasOpsd = drv.bosa_opsd !== undefined && drv.bosa_opsd !== null && drv.bosa_opsd !== '';
+		var opsd = hasOpsd && api.flagOn(drv.bosa_opsd);
 		var txOn = api.flagOn(drv.tx_enabled);
 		var pll = api.flagOn(drv.pll_locked);
 		var cdr = api.flagOn(drv.cdr_locked);
@@ -605,17 +797,38 @@ return view.extend({
 		var isEpon = !!(drv.epon || (pond && pond.protocol === 'oam'));
 		var epon = drv.epon || {};
 
-		var signalCells = [
-			renderSignalCell('LOS', !rxLos, _('OK'), _('ALARM'), false),
-			renderSignalCell('OPSD', opsd, _('ON'), _('OFF'), true),
-			renderSignalCell('TX', txOn, _('ON'), _('OFF'), true),
-			renderSignalCell('PLL', pll, _('LOCKED'), _('UNLOCKED'), false),
-			renderSignalCell('CDR', cdr, _('LOCKED'), _('UNLOCKED'), true),
-			renderSignalCell('SYNC', dsSync, _('LOCKED'), _('UNLOCKED'), true)
-		];
-		if (!isEpon) {
-			signalCells.push(renderSignalCell('KEYS', keysOk, _('OK'), _('PENDING'), true));
-			signalCells.push(renderSignalCell('MIC', micOk, _('VERIFIED'), _('PENDING'), true));
+		var signalCells;
+		if (serdesInactive) {
+			var inactiveLabel = !drv.present
+				? _('N/A')
+				: (drv.init_stage === 'disabled' ? _('DISABLED') : _('UNKNOWN'));
+			signalCells = [
+				renderMutedSignalCell('LOS', inactiveLabel),
+				renderMutedSignalCell('OPSD', inactiveLabel),
+				txOn ? renderSignalCell('TX', true, _('ON'), _('OFF'), true)
+				     : renderMutedSignalCell('TX', _('OFF')),
+				renderMutedSignalCell('PLL', inactiveLabel),
+				renderMutedSignalCell('CDR', inactiveLabel),
+				renderMutedSignalCell('SYNC', inactiveLabel)
+			];
+			if (!isEpon) {
+				signalCells.push(renderMutedSignalCell('KEYS', inactiveLabel));
+				signalCells.push(renderMutedSignalCell('MIC', inactiveLabel));
+			}
+		} else {
+			signalCells = [
+				renderSignalCell('LOS', !rxLos, _('OK'), _('ALARM'), false),
+				hasOpsd ? renderSignalCell('OPSD', opsd, _('ON'), _('OFF'), true)
+				        : renderMutedSignalCell('OPSD', _('N/A')),
+				renderSignalCell('TX', txOn, _('ON'), _('OFF'), true),
+				renderSignalCell('PLL', pll, _('LOCKED'), _('UNLOCKED'), false),
+				renderSignalCell('CDR', cdr, _('LOCKED'), _('UNLOCKED'), true),
+				renderSignalCell('SYNC', dsSync, _('LOCKED'), _('UNLOCKED'), true)
+			];
+			if (!isEpon) {
+				signalCells.push(renderSignalCell('KEYS', keysOk, _('OK'), _('PENDING'), true));
+				signalCells.push(renderSignalCell('MIC', micOk, _('VERIFIED'), _('PENDING'), true));
+			}
 		}
 
 		var physRows = [
@@ -638,6 +851,7 @@ return view.extend({
 				(drv.omci_tx_mode !== undefined ? drv.omci_tx_mode : '-') + ' / ' +
 				(drv.omci_ik_mode !== undefined ? drv.omci_ik_mode : '-')));
 			physRows.push(renderKvRow(_('OMCC Version'), omccHex));
+			physRows.push(renderKvRow(_('Management VLAN'), formatMgmtVlan(this.wanIfaces)));
 		}
 
 		var physCard = E('section', { 'class': 'zpon-card' }, [
@@ -1025,6 +1239,7 @@ return view.extend({
 				]),
 				E('tbody', {}, flows.map(function(f) {
 					var isMc = api.flagOn(f.multicast);
+					var held = api.flagOn(f.held);
 					var actStr = f.vlan_act_str ? String(f.vlan_act_str).toUpperCase() : 'PASS';
 					var spec = resolveFlowSpec(f, baseDev);
 					var dsaBlocked = isDsaReserved(spec.vid, ctx);
@@ -1046,6 +1261,7 @@ return view.extend({
 					if (!isMc) {
 						var wanBound = !!(ctx.wan && ctx.wan.exists && ctx.wan.auto && ctx.wan.device === spec.dev);
 						btns.push(E('button', {
+							'type': 'button',
 							'class': 'zpon-btn zpon-btn-xs ' + (wanBound ? 'zpon-btn-soft-ok' : 'zpon-btn-primary'),
 							'disabled': dsaBlocked ? 'disabled' : null,
 							'title': dsaBlocked
@@ -1056,12 +1272,14 @@ return view.extend({
 
 						if (!iptvInstalled) {
 							btns.push(E('button', {
+								'type': 'button',
 								'class': 'zpon-btn zpon-btn-xs',
 								'disabled': 'disabled',
 								'title': _('Package luci-app-zte-iptv is not installed.')
 							}, _('Bind IPTV')));
 						} else if (spec.barePon || dsaBlocked) {
 							btns.push(E('button', {
+								'type': 'button',
 								'class': 'zpon-btn zpon-btn-xs',
 								'disabled': 'disabled',
 								'title': spec.barePon
@@ -1071,6 +1289,7 @@ return view.extend({
 						} else {
 							var isIptvUc = matchPonIptvVid(spec.vid, 'unicast', false, baseDev, ctx);
 							btns.push(E('button', {
+								'type': 'button',
 								'class': 'zpon-btn zpon-btn-xs ' + (isIptvUc ? 'zpon-btn-soft-blue' : ''),
 								'click': function() { self.openIptvBindModal(f, spec, 'unicast', flows); }
 							}, isIptvUc ? _('IPTV Service ✓') : _('Bind IPTV')));
@@ -1078,6 +1297,7 @@ return view.extend({
 
 						if (spec.barePon || dsaBlocked) {
 							btns.push(E('button', {
+								'type': 'button',
 								'class': 'zpon-btn zpon-btn-xs',
 								'disabled': 'disabled',
 								'title': spec.barePon
@@ -1087,6 +1307,7 @@ return view.extend({
 						} else {
 							var inBr = findManagedBridgesForVid(spec.vid, false, ctx).length > 0;
 							btns.push(E('button', {
+								'type': 'button',
 								'class': 'zpon-btn zpon-btn-xs ' + (inBr ? 'zpon-btn-soft-ok' : ''),
 								'click': function() { self.openBridgeBindModal(f, spec, flows); }
 							}, inBr ? _('Configure Bridge') : _('Bridge to LAN')));
@@ -1094,12 +1315,14 @@ return view.extend({
 					} else {
 						if (!iptvInstalled) {
 							btns.push(E('button', {
+								'type': 'button',
 								'class': 'zpon-btn zpon-btn-xs',
 								'disabled': 'disabled',
 								'title': _('Package luci-app-zte-iptv is not installed.')
 							}, _('Bind IPTV Multicast')));
 						} else if (spec.vid === null || dsaBlocked) {
 							btns.push(E('button', {
+								'type': 'button',
 								'class': 'zpon-btn zpon-btn-xs',
 								'disabled': 'disabled',
 								'title': spec.vid === null
@@ -1109,14 +1332,23 @@ return view.extend({
 						} else {
 							var isIptvMc = matchPonIptvVid(spec.vid, 'multicast', true, baseDev, ctx);
 							btns.push(E('button', {
+								'type': 'button',
 								'class': 'zpon-btn zpon-btn-xs zpon-btn-soft-purple',
 								'click': function() { self.openIptvBindModal(f, spec, 'multicast', flows); }
 							}, isIptvMc ? _('Multicast VLAN %d ✓').format(spec.vid) : _('Bind IPTV Multicast')));
 						}
 					}
 
+					var typePill = api.pill(isMc ? 'info' : 'ok', isMc ? _('Multicast') : _('Unicast'));
+					var heldTitle = String((pond && pond.mcast_gem) || 'auto') === 'off'
+						? _('Not handed to the kernel: Multicast GEM Ports is set to Off in the PON configuration. Binding an interface here does not admit it; set the option to Auto or On instead.')
+						: _('Not handed to the kernel: no host interface receives this multicast flow. Bind it here, or set Multicast GEM Ports to On in the PON configuration.');
+
 					return E('tr', {}, [
-						E('td', {}, api.pill(isMc ? 'info' : 'ok', isMc ? _('Multicast') : _('Unicast'))),
+						E('td', {}, held ? E('div', { 'class': 'zpon-occ-badges' }, [
+							typePill,
+							pillWithTitle('warn', _('Held'), heldTitle)
+						]) : typePill),
 						E('td', { 'class': 'zpon-mono' }, isMc ? '-' : String(f.alloc_id)),
 						E('td', { 'class': 'zpon-mono' }, String(f.gem_id) + ' (0x' + Number(f.gem_id || 0).toString(16) + ')'),
 						E('td', { 'class': 'zpon-mono' }, formatVid(f.uni_vid !== undefined ? f.uni_vid : f.vlan_id)),
@@ -1244,6 +1476,7 @@ return view.extend({
 						: NaN;
 					var canUnbind = !!(m ? isValidVidNum(m.vid) : isValidVidNum(fallbackVid));
 					var actBtn = canUnbind ? E('button', {
+						'type': 'button',
 						'class': 'zpon-btn zpon-btn-xs zpon-btn-danger',
 						'click': function() { self.openUnbindBridgeModal(m || { bridge: brName, vid: fallbackVid }); }
 					}, _('Unbind & Restore')) : E('span', { 'style': 'color:var(--zpon-text-muted);font-size:11.5px;' }, _('External'));
@@ -1449,7 +1682,8 @@ return view.extend({
 		var ipv6HelpNode = E('div', { 'class': 'zpon-form-help' });
 
 		var cancelBtn = E('button', {
-			'class': 'zpon-btn',
+			'type': 'button',
+			'class': 'btn zpon-btn',
 			'click': function() {
 				if (submitting)
 					return;
@@ -1458,7 +1692,8 @@ return view.extend({
 		}, _('Cancel'));
 
 		var submitBtn = E('button', {
-			'class': 'zpon-btn zpon-btn-primary',
+			'type': 'button',
+			'class': 'btn zpon-btn zpon-btn-primary',
 			'disabled': (dsaBlocked || hasCustomL3Conflict) ? 'disabled' : null,
 			'click': function() {
 				if (submitting || self.busy || hasCustomL3Conflict)
@@ -1651,13 +1886,13 @@ return view.extend({
 				]),
 				E('div', { 'class': 'zpon-modal-foot' }, [
 					E('span', { 'class': 'zpon-form-help' }, _('Executes ubus call network reload after commit')),
-					E('div', { 'class': 'zpon-modal-foot-right right' }, [
+					E('div', { 'class': 'zpon-modal-foot-right button-row right' }, [
 						cancelBtn,
 						submitBtn
 					])
 				])
 			])
-		], 'zpon-modal');
+		], 'cbi-modal', 'zpon-modal');
 	},
 
 	openIptvBindModal: function(flow, spec, role, flows) {
@@ -1793,7 +2028,8 @@ return view.extend({
 		var footContainer = E('div', { 'class': 'zpon-modal-foot' });
 
 		var cancelBtn = E('button', {
-			'class': 'zpon-btn',
+			'type': 'button',
+			'class': 'btn zpon-btn',
 			'click': function() {
 				if (submitting)
 					return;
@@ -1818,7 +2054,8 @@ return view.extend({
 		}
 
 		var submitBtn = E('button', {
-			'class': 'zpon-btn zpon-btn-primary',
+			'type': 'button',
+			'class': 'btn zpon-btn zpon-btn-primary',
 			'click': function() {
 				if (submitting || self.busy)
 					return;
@@ -1881,10 +2118,11 @@ return view.extend({
 
 					dom.content(footContainer, [
 						E('span', { 'class': 'zpon-form-help' }, L.url('admin/network/zte-iptv')),
-						E('div', { 'class': 'zpon-modal-foot-right right' }, [
-							E('button', { 'class': 'zpon-btn', 'click': ui.hideModal }, _('Stay on Current Page')),
+						E('div', { 'class': 'zpon-modal-foot-right button-row right' }, [
+							E('button', { 'type': 'button', 'class': 'btn zpon-btn', 'click': ui.hideModal }, _('Stay on Current Page')),
 							E('button', {
-								'class': 'zpon-btn zpon-btn-primary',
+								'type': 'button',
+								'class': 'btn zpon-btn zpon-btn-primary',
 								'click': function() {
 									ui.hideModal();
 									window.location.href = L.url('admin/network/zte-iptv');
@@ -1958,7 +2196,7 @@ return view.extend({
 
 		dom.content(footContainer, [
 			E('span', { 'class': 'zpon-form-help' }, _('Pre-fills UCI parameters without disrupting active links')),
-			E('div', { 'class': 'zpon-modal-foot-right right' }, [
+			E('div', { 'class': 'zpon-modal-foot-right button-row right' }, [
 				cancelBtn,
 				submitBtn
 			])
@@ -2003,7 +2241,7 @@ return view.extend({
 					footContainer
 				])
 			],
-			'zpon-modal'
+			'cbi-modal', 'zpon-modal'
 		);
 	},
 
@@ -2305,7 +2543,8 @@ return view.extend({
 		}
 
 		var cancelBtn = E('button', {
-			'class': 'zpon-btn',
+			'type': 'button',
+			'class': 'btn zpon-btn',
 			'click': function() {
 				if (submitting)
 					return;
@@ -2314,7 +2553,8 @@ return view.extend({
 		}, _('Cancel'));
 
 		var submitBtn = E('button', {
-			'class': 'zpon-btn zpon-btn-primary',
+			'type': 'button',
+			'class': 'btn zpon-btn zpon-btn-primary',
 			'click': function() {
 				if (submitting || self.busy)
 					return;
@@ -2795,13 +3035,13 @@ return view.extend({
 				]),
 				E('div', { 'class': 'zpon-modal-foot' }, [
 					E('span', { 'class': 'zpon-form-help' }, _('Active bridges appear immediately in the D-13 card below')),
-					E('div', { 'class': 'zpon-modal-foot-right right' }, [
+					E('div', { 'class': 'zpon-modal-foot-right button-row right' }, [
 						cancelBtn,
 						submitBtn
 					])
 				])
 			])
-		], 'zpon-modal');
+		], 'cbi-modal', 'zpon-modal');
 	},
 
 	openUnbindBridgeModal: function(brInfo) {
@@ -2826,7 +3066,8 @@ return view.extend({
 		}, validVid ? '' : _('Invalid managed bridge VLAN ID (expected 1–4094).'));
 
 		var cancelBtn = E('button', {
-			'class': 'zpon-btn',
+			'type': 'button',
+			'class': 'btn zpon-btn',
 			'click': function() {
 				if (submitting)
 					return;
@@ -2835,7 +3076,8 @@ return view.extend({
 		}, _('Cancel'));
 
 		var confirmBtn = E('button', {
-			'class': 'zpon-btn zpon-btn-danger',
+			'type': 'button',
+			'class': 'btn zpon-btn zpon-btn-danger',
 			'disabled': validVid ? null : 'disabled',
 			'click': function() {
 				if (submitting || self.busy || !validVid)
@@ -2882,13 +3124,13 @@ return view.extend({
 				errBox,
 				E('div', { 'class': 'zpon-modal-foot' }, [
 					E('span', { 'class': 'zpon-form-help' }, _('Executes ubus call network reload after cleanup')),
-					E('div', { 'class': 'zpon-modal-foot-right right' }, [
+					E('div', { 'class': 'zpon-modal-foot-right button-row right' }, [
 						cancelBtn,
 						confirmBtn
 					])
 				])
 			])
-		], 'zpon-modal');
+		], 'cbi-modal', 'zpon-modal');
 	},
 
 	buildDashboard: function() {
@@ -2921,7 +3163,7 @@ return view.extend({
 		poll.add(function() {
 			if (!self.autoPoll)
 				return Promise.resolve();
-			return self.refreshView();
+			return self.refreshView(false);
 		}, 5);
 
 		return this.rootEl;

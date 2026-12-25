@@ -18,7 +18,9 @@ function shellquote(value) {
 }
 
 function is_valid_lxc_name(value) {
-	return type(value) == 'string' && match(value, /^[A-Za-z0-9._-]{1,64}$/) != null;
+	return type(value) == 'string' &&
+	       match(value, /^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/) != null &&
+	       index(value, '..') == -1;
 }
 
 function is_valid_lxc_template(value) {
@@ -26,7 +28,7 @@ function is_valid_lxc_template(value) {
 }
 
 function statfs(path) {
-	let p = fs.popen('df -kP ' + path);
+	let p = fs.popen('df -kP ' + shellquote(path));
 	p.read('line');               // header
 	let line = p.read('line');    // data line
 	p.close();
@@ -49,7 +51,7 @@ const LXCController = {
 	lxc_get_downloadable: function() {
 		let target = this.lxc_get_arch_target(LXC_URL);
 		let templates = [];
-		let content = fs.popen(`sh /usr/share/lxc/templates/lxc-download --list --server ${LXC_URL} 2>/dev/null`, 'r').read('all');
+		let content = fs.popen(`sh /usr/share/lxc/templates/lxc-download --list --server ${shellquote(LXC_URL)} 2>/dev/null`, 'r').read('all');
 		content = split(content, '\n');
 		for (let line in content) {
 			let arr = match(line, /^(\S+)\s+(\S+)\s+(\S+)\s+default\s+(\S+)\s*$/);
@@ -67,20 +69,25 @@ const LXCController = {
 	},
 
 	lxc_create: function(lxc_name, lxc_template) {
-		http.prepare_content('text/plain');
-		if (!is_valid_lxc_name(lxc_name)) {
-			return;
-		}
-		if (!is_valid_lxc_template(lxc_template)) {
+		if (!is_valid_lxc_name(lxc_name) || !is_valid_lxc_template(lxc_template)) {
+			http.status(400, 'Bad Request');
+			http.prepare_content('text/plain');
+			http.write('lxc error: invalid container name or template');
 			return;
 		}
 
 		let path = this.lxc_get_config_path();
-		if (!path) return;
+		if (!path || index(path, 'lxc error') == 0) {
+			http.status(500, 'Internal Server Error');
+			http.prepare_content('text/plain');
+			http.write(path || 'lxc error: invalid config path');
+			return;
+		}
+		http.prepare_content('text/plain');
 		let arr = match(lxc_template, /^(.+):(.+)$/);
 		let lxc_dist = arr[1], lxc_release = arr[2];
 
-		system(`/usr/bin/lxc-create --quiet --name ${shellquote(lxc_name)} --bdev best --template download -- --dist ${shellquote(lxc_dist)} --release ${shellquote(lxc_release)} --arch ${this.lxc_get_arch_target(LXC_URL)} --server ${LXC_URL}`);
+		system(`/usr/bin/lxc-create --quiet --name ${shellquote(lxc_name)} --bdev best --template download -- --dist ${shellquote(lxc_dist)} --release ${shellquote(lxc_release)} --arch ${shellquote(this.lxc_get_arch_target(LXC_URL))} --server ${shellquote(LXC_URL)}`);
 
 		while (fs.access(path + lxc_name + '/partial')) {
 			sleep(1000);
@@ -123,23 +130,63 @@ const LXCController = {
 	},
 
 	lxc_configuration_get: function(lxc_name) {
-		let content = fs.readfile(this.lxc_get_config_path() + lxc_name + '/config');
+		if (!is_valid_lxc_name(lxc_name)) {
+			http.status(400, 'Bad Request');
+			http.prepare_content('text/plain');
+			http.write('lxc error: invalid container name');
+			return;
+		}
+		let base = this.lxc_get_config_path();
+		if (!base || index(base, 'lxc error') == 0) {
+			http.status(500, 'Internal Server Error');
+			http.prepare_content('text/plain');
+			http.write(base || 'lxc error: invalid config path');
+			return;
+		}
+		let content = fs.readfile(base + lxc_name + '/config');
+		if (content == null) {
+			http.status(404, 'Not Found');
+			http.prepare_content('text/plain');
+			http.write('lxc error: config file not found');
+			return;
+		}
 
 		http.prepare_content('text/plain');
 		http.write(content);
 	},
 
 	lxc_configuration_set: function(lxc_name) {
-		http.prepare_content('text/plain');
+		if (!is_valid_lxc_name(lxc_name)) {
+			http.status(400, 'Bad Request');
+			http.prepare_content('text/plain');
+			http.write('lxc error: invalid container name');
+			return;
+		}
+		let base = this.lxc_get_config_path();
+		if (!base || index(base, 'lxc error') == 0) {
+			http.status(500, 'Internal Server Error');
+			http.prepare_content('text/plain');
+			http.write(base || 'lxc error: invalid config path');
+			return;
+		}
 
 		let lxc_configuration = http.formvalue('lxc_conf');
 		lxc_configuration = http.urldecode(lxc_configuration, true);
 		if (!lxc_configuration) {
-			return 'lxc error: config formvalue is empty';
+			http.status(400, 'Bad Request');
+			http.prepare_content('text/plain');
+			http.write('lxc error: config formvalue is empty');
+			return;
 		}
 
-		fs.writefile(this.lxc_get_config_path() + lxc_name + '/config', lxc_configuration);
+		if (fs.writefile(base + lxc_name + '/config', lxc_configuration) == null) {
+			http.status(500, 'Internal Server Error');
+			http.prepare_content('text/plain');
+			http.write('lxc error: failed to write config');
+			return;
+		}
 
+		http.prepare_content('text/plain');
 		http.write('0');
 	},
 

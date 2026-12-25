@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # ZTE ZXHN G7615AV5 (FTTR Wi-Fi 6 master gateway, HW V2.0, vid=104):
-#  - ZX279133 (133s, dual Cortex-A53), 512 MiB DDR3L (uniform 32 MiB PON NPU
-#    SE-DDR @ 0x91000000 + dedicated 32 MiB Wi-Fi WOE offload @ 0x93000000),
+#  - ZX279133 (133s, dual Cortex-A53), 512 MiB DDR3L (dedicated 32 MiB Wi-Fi
+#    WOE offload @ 0x93000000),
 #    256 MiB SPI-NAND (16 MiB raw FIT kernel @ 0x01700000 + 217 MiB shared
 #    dynamic UBI @ 0x02700000, preserving u-boot/others/parameter tags/wlan/
 #    usercfg/middle read-only).
@@ -25,7 +25,11 @@ define Device/zte_g7615av5
 	kmod-mt7915e \
 	kmod-mt7916-firmware \
 	wpad-openssl \
-	zte-wlan-caldata
+	zte-wlan-caldata \
+	zte-fttrd \
+	luci-app-zte-fttr \
+	zmesh-agent \
+	zmesh-backhaul
   SUPPORTED_DEVICES := zte,g7615av5 zte,zxhn-g7615av5
 endef
 TARGET_DEVICES += zte_g7615av5

@@ -49,6 +49,9 @@
 #define LUMEN_HDR_BUF_SIZE       16384
 #define LUMEN_IO_BUF_SIZE        32768
 #define LUMEN_SPLICE_CHUNK       65536
+#define LUMEN_MAX_BASIC_AUTH_RAW 160
+#define LUMEN_MAX_BASIC_AUTH_B64 256
+#define LUMEN_MAX_IP_CMD_LEN     256
 
 typedef enum {
 	LUMEN_FAM_DUAL = 0,
@@ -133,7 +136,7 @@ typedef struct {
 	char redirect_target[256];
 	int redirect_code;
 	char host_override[128];
-	char basic_auth_b64[192];
+	char basic_auth_b64[LUMEN_MAX_BASIC_AUTH_B64];
 	lumen_acl_t acl;
 	bool acl_reject_close;
 	char custom_headers[512]; /* '|'-delimited "Header-Name: value" entries */

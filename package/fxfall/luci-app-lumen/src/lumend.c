@@ -556,8 +556,17 @@ static bool load_config_file(const char *path, lumen_config_t *cfg)
 			snprintf(pr->host_override, sizeof(pr->host_override), "%s", dash_empty(cols[15]));
 			const char *up = dash_empty(cols[16]);
 			if (up[0]) {
+				size_t up_len = strlen(up);
+				const char *colon = strchr(up, ':');
+				if (up_len > LUMEN_MAX_BASIC_AUTH_RAW || !colon || colon == up) {
+					lumen_log("ERROR",
+						"proxy[%s]: rejected invalid or overlong basic_auth (%zu bytes, max %d, format user:pass)",
+						pr->name, up_len, LUMEN_MAX_BASIC_AUTH_RAW);
+					cfg->proxy_count--;
+					continue;
+				}
 				EVP_EncodeBlock((unsigned char *)pr->basic_auth_b64,
-					(const unsigned char *)up, (int)strlen(up));
+					(const unsigned char *)up, (int)up_len);
 			}
 			parse_acl_fields(cols[17], cols[18], &pr->acl);
 			if (nc >= 20 && strcasecmp(dash_empty(cols[19]), "close") == 0)
@@ -674,6 +683,14 @@ int main(int argc, char **argv)
 			conf_path = argv[++i];
 		else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc)
 			pid_path = argv[++i];
+		else {
+			bool help = strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0;
+
+			/* Never start a second daemon */
+			fprintf(help ? stdout : stderr,
+				"Usage: lumend [-c <config>] [-p <pidfile>] | -v | compile | status | ddns-sync | acme-issue | acme-renew-all | save-manual-cert | crypto\n");
+			return help ? 0 : 2;
+		}
 	}
 
 	signal(SIGPIPE, SIG_IGN);

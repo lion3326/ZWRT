@@ -7,35 +7,88 @@
 return baseclass.extend({
 	__init__: function() {
 		var params = new URLSearchParams(window.location.search);
+		var forceFlush = (params.get('menu') === 'flush');
 
-		if (params.get('menu') === 'flush') {
+		if (forceFlush) {
 			ui.menu.flushCache();
+			try {
+				window.sessionStorage.removeItem('design.menu.fw-target');
+				window.sessionStorage.removeItem('design.menu.stamp-checked');
+			} catch (e) {}
 			params.delete('menu');
 			window.history.replaceState(null, '', window.location.pathname +
 				(params.toString() ? '?' + params.toString() : '') +
 				window.location.hash);
 		}
 
-		this.dynamicMenuTargets = {};
+		this.dynamicMenuTargets = this.loadCachedDynamicTargets();
 
-		this.syncConditionalMenuCache()
-			.then(L.bind(function() {
-				return this.resolveDynamicMenuTargets()
-					.then(L.bind(function() {
-						return ui.menu.load().then(L.bind(this.render, this));
-					}, this));
-			}, this));
+		var startPromise = forceFlush
+			? this.syncConditionalMenuCache(true)
+			: Promise.resolve();
+
+		startPromise.then(L.bind(function() {
+			return ui.menu.load().then(L.bind(this.render, this));
+		}, this)).then(L.bind(function() {
+			this.refreshDynamicTargetsBackground();
+			if (!forceFlush)
+				this.syncConditionalMenuCacheBackground();
+		}, this));
 	},
 
-	resolveDynamicMenuTargets: function() {
-		this.dynamicMenuTargets = {};
-
+	loadCachedDynamicTargets: function() {
+		var targets = {};
 		if (!document.body.classList.contains('logged-in'))
-			return Promise.resolve();
+			return targets;
+		try {
+			var cached = window.sessionStorage.getItem('design.menu.fw-target');
+			if (cached && cached !== 'nftables')
+				targets['admin/status/nftables'] = cached;
+		} catch (e) {}
+		return targets;
+	},
 
-		return this.resolveFirewallMenuTarget().then(L.bind(function(target) {
-			if (target)
+	refreshDynamicTargetsBackground: function() {
+		if (!document.body.classList.contains('logged-in'))
+			return;
+		try {
+			if (window.sessionStorage.getItem('design.menu.fw-target') != null)
+				return;
+		} catch (e) {}
+
+		if (L.hasSystemFeature('firewall4')) {
+			try { window.sessionStorage.setItem('design.menu.fw-target', 'nftables'); } catch (e) {}
+			return;
+		}
+
+		this.resolveFirewallMenuTarget().then(L.bind(function(target) {
+			var val = target || 'nftables';
+			try { window.sessionStorage.setItem('design.menu.fw-target', val); } catch (e) {}
+			if (target && this.dynamicMenuTargets['admin/status/nftables'] !== target) {
 				this.dynamicMenuTargets['admin/status/nftables'] = target;
+				var link = document.querySelector('#mainmenu a[href$="/admin/status/nftables"]');
+				if (link)
+					link.setAttribute('href', L.url.apply(L, target.split('/')));
+			}
+		}, this));
+	},
+
+	syncConditionalMenuCacheBackground: function() {
+		if (!document.body.classList.contains('logged-in'))
+			return;
+		var checkKey = 'design.menu.stamp-checked';
+		var now = Date.now();
+		try {
+			var last = Number(window.sessionStorage.getItem(checkKey) || '0');
+			if (last > 0 && (now - last) < 120000)
+				return;
+			window.sessionStorage.setItem(checkKey, String(now));
+		} catch (e) {}
+
+		this.syncConditionalMenuCache(false).then(L.bind(function(changed) {
+			if (changed) {
+				ui.menu.load().then(L.bind(this.render, this));
+			}
 		}, this));
 	},
 
@@ -104,22 +157,46 @@ return baseclass.extend({
 		});
 	},
 
-	syncConditionalMenuCache: function() {
+	syncConditionalMenuCache: function(force) {
 		var storageKey = 'design.menu.condition-stamp';
 
 		if (!document.body.classList.contains('logged-in'))
-			return Promise.resolve();
+			return Promise.resolve(false);
 
 		return this.getConditionalMenuStamp().then(L.bind(function(stamp) {
-			var previousStamp = window.localStorage.getItem(storageKey);
+			var previousStamp = null;
+			var storageAvailable = true;
 
-			if (previousStamp === stamp)
-				return false;
+			try {
+				previousStamp = window.localStorage.getItem(storageKey);
+			} catch (e) {
+				storageAvailable = false;
+			}
+
+			if (!force) {
+				if (!storageAvailable)
+					return false;
+
+				/* First visit in this browser: just record the stamp. Treating a
+				 * missing stamp as a change used to flush the menu cache and trigger
+				 * a second ui.menu.load().then(render) during the very first page
+				 * load, duplicating the sidebar menu. */
+				if (previousStamp === null) {
+					try { window.localStorage.setItem(storageKey, stamp); } catch (e) {}
+					return false;
+				}
+
+				if (previousStamp === stamp)
+					return false;
+			}
 
 			return this.flushBackendMenuCache().then(function() {
 				// Reload only the menu: navigating here can abort form saves.
 				ui.menu.menu = null;
-				window.localStorage.setItem(storageKey, stamp);
+				if (storageAvailable) {
+					try { window.localStorage.setItem(storageKey, stamp); } catch (e) {}
+				}
+				return true;
 			});
 		}, this));
 	},
@@ -132,24 +209,40 @@ return baseclass.extend({
 
 		// 兼容新旧版本的 dispatchpath
 		var dispatchpath = L.env.dispatchpath || [];
+		var tabRendered = false;
 		if (dispatchpath.length >= 3) {
 			for (var i = 0; i < 3 && node; i++) {
-				node = node.children[dispatchpath[i]];
+				node = node.children ? node.children[dispatchpath[i]] : null;
 				url = url + (url ? '/' : '') + dispatchpath[i];
 			}
 
-			if (node)
+			if (node) {
 				this.renderTabMenu(node, url);
+				tabRendered = true;
+			}
 		}
 
-		var showSideBtn = document.querySelector('.showSide');
-		var darkMask = document.querySelector('.darkMask');
-		
-		if (showSideBtn)
-			showSideBtn.addEventListener('click', ui.createHandlerFn(this, 'handleSidebarToggle'));
+		if (!tabRendered) {
+			var tabContainer = document.querySelector('#tabmenu');
+			if (tabContainer) {
+				tabContainer.textContent = '';
+				tabContainer.style.display = 'none';
+			}
+		}
 
-		if (darkMask)
-			darkMask.addEventListener('click', ui.createHandlerFn(this, 'handleSidebarToggle'));
+		if (!this._boundEvents) {
+			this._boundEvents = true;
+			var showSideBtn = document.querySelector('.showSide');
+			var darkMask = document.querySelector('.darkMask');
+
+			if (showSideBtn)
+				showSideBtn.addEventListener('click', ui.createHandlerFn(this, 'handleSidebarToggle'));
+
+			if (darkMask)
+				darkMask.addEventListener('click', ui.createHandlerFn(this, 'handleSidebarToggle'));
+
+			window.addEventListener('resize', this.handleSidebarToggle, true);
+		}
 		
 		var loadingEl = document.querySelector(".main > .loading");
 		if (loadingEl) {
@@ -166,8 +259,6 @@ return baseclass.extend({
 		var mainRight = document.querySelector('.main-right');
 		if (mainRight)
 			mainRight.style.overflow = 'auto';
-			
-		window.addEventListener('resize', this.handleSidebarToggle, true);
 	},
 
 	handleMenuExpand: function(ev) {
@@ -220,10 +311,17 @@ return baseclass.extend({
 	renderMainMenu: function(tree, url, level) {
 		var l = (level || 0) + 1,
 		    ul = E('ul', { 'class': level ? 'slide-menu' : 'nav' }),
-		    children = ui.menu.getChildren(tree);
+		    children = ui.menu.getChildren(tree),
+		    container = (l == 1) ? document.querySelector('#mainmenu') : null;
 
-		if (children.length == 0 || l > 2)
+		if (container)
+			container.textContent = '';
+
+		if (children.length == 0 || l > 2) {
+			if (container)
+				container.style.display = 'none';
 			return E([]);
+		}
 		for (var i = 0; i < children.length; i++) {
 			var isActive = ((L.env.dispatchpath[l] == children[i].name) && (L.env.dispatchpath[l - 1] == tree.name)),
 				submenu = this.renderMainMenu(children[i], url + '/' + children[i].name, l),
@@ -247,9 +345,7 @@ return baseclass.extend({
 			]));
 		}
 
-		if (l == 1) {
-			var container = document.querySelector('#mainmenu');
-
+		if (container) {
 			container.appendChild(ul);
 			container.style.display = '';
 		}
@@ -260,8 +356,10 @@ return baseclass.extend({
 	renderModeMenu: function(tree) {
 		var ul = document.querySelector('#modemenu');
 		if (!ul) return;
-		
+
+		ul.textContent = '';
 		var children = ui.menu.getChildren(tree);
+		var renderedMain = false;
 
 		// 兼容新旧版本的 requestpath
 		var requestpath = L.env.requestpath || [];
@@ -276,15 +374,25 @@ return baseclass.extend({
 				}, [ _(children[i].title) ])
 			]));
 
-			if (isActive)
+			if (isActive) {
 				this.renderMainMenu(children[i], children[i].name);
+				renderedMain = true;
+			}
 
 			if (i > 0 && i < children.length)
 				ul.appendChild(E('li', {'class': 'divider'}, [E('span')]))
 		}
 
-		if (children.length > 1 && ul.parentElement)
-			ul.parentElement.style.display = '';
+		if (!renderedMain) {
+			var mainContainer = document.querySelector('#mainmenu');
+			if (mainContainer) {
+				mainContainer.textContent = '';
+				mainContainer.style.display = 'none';
+			}
+		}
+
+		if (ul.parentElement)
+			ul.parentElement.style.display = (children.length > 1) ? '' : 'none';
 	},
 
 	renderTabMenu: function(tree, url, level) {
@@ -293,6 +401,14 @@ return baseclass.extend({
 			ul = E('ul', { 'class': 'tabs' }),
 			children = ui.menu.getChildren(tree),
 			activeNode = null;
+
+		if (!container)
+			return E([]);
+
+		if (l == 1) {
+			container.textContent = '';
+			container.style.display = 'none';
+		}
 
 		if (children.length == 0)
 			return E([]);

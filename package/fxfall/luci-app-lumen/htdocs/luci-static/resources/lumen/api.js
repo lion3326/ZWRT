@@ -272,7 +272,7 @@ function appendDynListItems(section_id, optName, newItems) {
 	var dlEl = document.getElementById('cbid.lumen.' + section_id + '.' + optName);
 	var inst = dlEl ? dom.findClassInstance(dlEl) : null;
 	if (!inst || typeof inst.getValue !== 'function' || typeof inst.setValue !== 'function')
-		return;
+		return 0;
 	var cur = toArrayClean(inst.getValue());
 	var added = 0;
 	(newItems || []).forEach(function(item) {
@@ -283,69 +283,41 @@ function appendDynListItems(section_id, optName, newItems) {
 		}
 	});
 	inst.setValue(cur);
-	if (added > 0)
-		ui.addTimeLimitedNotification(null, E('p', _('已添加 ') + added + _(' 条网段')), 1800, 'info');
+	return added;
 }
 
 function renderAclPresetButtons(section_id, st) {
 	st = st || {};
 	var btns = [];
-
-	btns.push(E('button', {
-		'type': 'button',
-		'class': 'btn cbi-button cbi-button-neutral',
-		'style': 'padding:1px 8px;font-size:12px;',
-		'click': function(ev) {
-			ev.preventDefault();
-			appendDynListItems(section_id, 'acl_cidr', [ '192.168.0.0/16', '10.0.0.0/8', '172.16.0.0/12' ]);
-		}
-	}, _('+ IPv4 私网全段')));
-
-	if (st.lan_cidr) {
-		btns.push(E('button', {
+	var makePresetBtn = function(label, cidrs) {
+		return E('button', {
 			'type': 'button',
 			'class': 'btn cbi-button cbi-button-neutral',
 			'style': 'padding:1px 8px;font-size:12px;',
 			'click': function(ev) {
 				ev.preventDefault();
-				appendDynListItems(section_id, 'acl_cidr', [ st.lan_cidr ]);
+				var added = appendDynListItems(section_id, 'acl_cidr', cidrs);
+				var btn = ev.currentTarget;
+				if (btn) {
+					btn.textContent = added > 0 ? ('✓ +' + added) : _('✓ 已存在');
+					window.setTimeout(function() { btn.textContent = label; }, 1400);
+				}
 			}
-		}, _('+ LAN (') + st.lan_cidr + ')'));
-	}
+		}, label);
+	};
 
-	if (st.ipv6_prefix64) {
-		btns.push(E('button', {
-			'type': 'button',
-			'class': 'btn cbi-button cbi-button-neutral',
-			'style': 'padding:1px 8px;font-size:12px;',
-			'click': function(ev) {
-				ev.preventDefault();
-				appendDynListItems(section_id, 'acl_cidr', [ st.ipv6_prefix64 ]);
-			}
-		}, _('+ 本机 IPv6 /64')));
-	}
+	btns.push(makePresetBtn(_('+ IPv4 私网全段'), [ '192.168.0.0/16', '10.0.0.0/8', '172.16.0.0/12' ]));
 
-	if (st.ipv6_prefix48) {
-		btns.push(E('button', {
-			'type': 'button',
-			'class': 'btn cbi-button cbi-button-neutral',
-			'style': 'padding:1px 8px;font-size:12px;',
-			'click': function(ev) {
-				ev.preventDefault();
-				appendDynListItems(section_id, 'acl_cidr', [ st.ipv6_prefix48 ]);
-			}
-		}, _('+ 运营商 IPv6 /48')));
-	}
+	if (st.lan_cidr)
+		btns.push(makePresetBtn(_('+ LAN (') + st.lan_cidr + ')', [ st.lan_cidr ]));
 
-	btns.push(E('button', {
-		'type': 'button',
-		'class': 'btn cbi-button cbi-button-neutral',
-		'style': 'padding:1px 8px;font-size:12px;',
-		'click': function(ev) {
-			ev.preventDefault();
-			appendDynListItems(section_id, 'acl_cidr', [ 'fc00::/7', 'fe80::/10' ]);
-		}
-	}, _('+ IPv6 本地网段')));
+	if (st.ipv6_prefix64)
+		btns.push(makePresetBtn(_('+ 本机 IPv6 /64'), [ st.ipv6_prefix64 ]));
+
+	if (st.ipv6_prefix48)
+		btns.push(makePresetBtn(_('+ 运营商 IPv6 /48'), [ st.ipv6_prefix48 ]));
+
+	btns.push(makePresetBtn(_('+ IPv6 本地网段'), [ 'fc00::/7', 'fe80::/10' ]));
 
 	return E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:6px;' }, btns);
 }
@@ -479,7 +451,7 @@ function openAcmeIssueModal(certId, onFinished) {
 	ui.showModal(_('SSL 证书签发 — ') + certId, [
 		stageEl,
 		timerEl,
-		E('div', { 'class': 'right' }, [
+		E('div', { 'class': 'button-row' }, [
 			E('button', {
 				'type': 'button',
 				'class': 'btn cbi-button cbi-button-neutral',
@@ -489,7 +461,7 @@ function openAcmeIssueModal(certId, onFinished) {
 				}
 			}, _('后台运行并关闭窗口'))
 		])
-	]);
+	], 'cbi-modal');
 
 	var pollLoop = function() {
 		if (closed) return;
@@ -524,10 +496,7 @@ function openAcmeIssueModal(certId, onFinished) {
 		});
 	};
 
-	return uci.save().then(function() {
-		return uci.apply();
-	}).catch(function() {}).then(function() {
-		ui.changes.setIndicator(0);
+	return applyIfDirty().then(function() {
 		return callAcmeIssueStart(certId, true);
 	}).then(function(res) {
 		if (!res || (!res.ok && !res.already_running)) {
@@ -542,6 +511,130 @@ function openAcmeIssueModal(certId, onFinished) {
 		ui.hideModal();
 		ui.addNotification(null, E('p', _('签发请求异常：') + (err.message || err)), 'danger');
 	});
+}
+
+/* Async ACME batch renewal modal with live 2s polling (non-blocking rpcd) */
+function openAcmeRenewModal(onFinished) {
+	var stageEl = E('p', { 'class': 'spinning', 'style': 'margin:8px 0;' },
+		_('正在按续签周期策略检查 ACME 证书有效期...'));
+	var timerEl = E('div', { 'style': 'font-size:12px;color:var(--text-color-medium,#6b7280);margin-bottom:8px;' },
+		_('已用时 0 秒'));
+
+	var closed = false;
+	var pollTimer = null;
+	var startTs = Date.now();
+
+	var stopPolling = function() {
+		closed = true;
+		if (pollTimer) {
+			window.clearTimeout(pollTimer);
+			pollTimer = null;
+		}
+	};
+
+	ui.showModal(_('证书续签巡检'), [
+		stageEl,
+		timerEl,
+		E('div', { 'class': 'button-row' }, [
+			E('button', {
+				'type': 'button',
+				'class': 'btn cbi-button cbi-button-neutral',
+				'click': function() {
+					stopPolling();
+					ui.hideModal();
+				}
+			}, _('后台运行并关闭窗口'))
+		])
+	], 'cbi-modal');
+
+	var showSummary = function(r) {
+		var checked = (r && r.checked) || 0;
+		var renewed = (r && r.renewed) || 0;
+		var skipped = (r && r.skipped != null) ? r.skipped : Math.max(0, checked - renewed);
+		ui.addTimeLimitedNotification(null,
+			E('p', _('已检查 ') + checked + _(' 张证书：续签 ') + renewed + _(' 张，未到续签期跳过 ') + skipped + _(' 张。')),
+			3500, (r && r.ok === false) ? 'warning' : 'info');
+	};
+
+	var pollLoop = function() {
+		if (closed) return;
+		var sec = Math.max(0, Math.round((Date.now() - startTs) / 1000));
+		timerEl.textContent = _('已用时 ') + sec + _(' 秒');
+
+		callAcmeJobStatus().then(function(job) {
+			if (closed) return;
+			if (job && job.stage)
+				stageEl.textContent = job.stage;
+
+			if (job && job.running === false && job.done) {
+				stopPolling();
+				ui.hideModal();
+				showSummary(job);
+				if (typeof onFinished === 'function')
+					onFinished(job);
+				return;
+			}
+			pollTimer = window.setTimeout(pollLoop, 2000);
+		}).catch(function() {
+			if (!closed)
+				pollTimer = window.setTimeout(pollLoop, 2500);
+		});
+	};
+
+	return applyIfDirty().then(function() {
+		return callAction('acme_renew_all', '');
+	}).then(function(res) {
+		if (!res || (!res.ok && !res.already_running)) {
+			stopPolling();
+			ui.hideModal();
+			ui.addNotification(null, E('p', _('巡检失败：') + ((res && res.error) || 'error')), 'danger');
+			return;
+		}
+		if (res.started || res.already_running) {
+			pollTimer = window.setTimeout(pollLoop, 1200);
+			return;
+		}
+		stopPolling();
+		ui.hideModal();
+		showSummary(res);
+		if (typeof onFinished === 'function')
+			onFinished(res);
+	}).catch(function(err) {
+		stopPolling();
+		ui.hideModal();
+		ui.addNotification(null, E('p', _('巡检失败：') + (err.message || err)), 'danger');
+	});
+}
+
+function applyIfDirty() {
+	var hasLocal = !!(uci.state && uci.state.changes && uci.state.changes.lumen && uci.state.changes.lumen.length > 0);
+	var p = hasLocal ? uci.save().catch(function() {}) : Promise.resolve();
+	return p.then(function() {
+		return uci.changes('lumen').catch(function() { return {}; });
+	}).then(function(ch) {
+		var list = (ch && Array.isArray(ch.lumen)) ? ch.lumen : [];
+		if (!hasLocal && list.length === 0)
+			return;
+		return uci.apply().catch(function() {}).then(function() {
+			ui.changes.setIndicator(0);
+		});
+	});
+}
+
+function statusSignature(st) {
+	if (!st) return '';
+	try {
+		return JSON.stringify({
+			e: st.enabled, r: st.running, i: st.on_demand_idle, p: st.pid,
+			ra: st.rss_anon_kb, rk: st.rss_kb, v4: st.wan_ipv4, v6: st.public_ipv6,
+			p64: st.ipv6_prefix64, lc: st.lan_cidr, nf: st.nft_active,
+			pf: st.portfwd_total, pn: st.portfwd_nft, pr: st.portfwd_relay,
+			px: st.proxy_total, dd: st.ddns_total, ct: st.cert_total,
+			st: st.stats, dm: st.ddns, cm: st.certs, aj: st.acme_job
+		});
+	} catch (e) {
+		return '';
+	}
 }
 
 function renderStatusBar(st, actionButtons) {
@@ -611,7 +704,7 @@ function renderStatusBar(st, actionButtons) {
 function triggerBackupDownload() {
 	ui.showModal(_('导出配置与证书备份'), [
 		E('p', { 'class': 'spinning' }, _('正在打包 /etc/config/lumen 与 /etc/lumen 证书库...'))
-	]);
+	], 'cbi-modal');
 	return callExportBackup().then(function(res) {
 		if (!res || !res.ok)
 			throw new Error((res && res.error) || 'export error');
@@ -625,11 +718,10 @@ function triggerBackupDownload() {
 		var objUrl = URL.createObjectURL(blob);
 		ui.showModal(_('备份包已生成'), [
 			E('p', {}, _('包含全部规则配置与已签发 SSL 证书私钥，请妥善保管：')),
-			E('div', { 'class': 'right', 'style': 'margin-top:12px;' }, [
+			E('div', { 'class': 'button-row' }, [
 				E('button', {
 					'type': 'button',
 					'class': 'btn cbi-button cbi-button-neutral',
-					'style': 'margin-right:8px;',
 					'click': function() {
 						URL.revokeObjectURL(objUrl);
 						ui.hideModal();
@@ -647,7 +739,7 @@ function triggerBackupDownload() {
 					}
 				}, _('下载 ') + fname)
 			])
-		]);
+		], 'cbi-modal');
 	}).catch(function(err) {
 		ui.hideModal();
 		ui.addNotification(null, E('p', _('备份导出失败：') + (err.message || err)), 'danger');
@@ -658,7 +750,7 @@ function triggerBackupRestore(onRestored) {
 	return ui.uploadFile('/tmp/lumen_restore.tar.gz').then(function() {
 		ui.showModal(_('恢复备份'), [
 			E('p', { 'class': 'spinning' }, _('正在校验归档安全性并恢复配置与证书...'))
-		]);
+		], 'cbi-modal');
 		return callImportBackup(true);
 	}).then(function(res) {
 		ui.hideModal();
@@ -704,6 +796,9 @@ return baseclass.extend({
 	addAcmeRenewalOptions: addAcmeRenewalOptions,
 	bindAcmeRenewalLinkage: bindAcmeRenewalLinkage,
 	openAcmeIssueModal: openAcmeIssueModal,
+	openAcmeRenewModal: openAcmeRenewModal,
+	applyIfDirty: applyIfDirty,
+	statusSignature: statusSignature,
 	renderStatusBar: renderStatusBar,
 	triggerBackupDownload: triggerBackupDownload,
 	triggerBackupRestore: triggerBackupRestore

@@ -2,10 +2,13 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -14,12 +17,15 @@
 #define MSG_NOSIGNAL 0
 #endif
 
-/* Probe the LAN SOCKS5 listener without requiring unauthenticated access or a live remote node. */
+/*
+ * Dual-stack (IPv4 + IPv6, including fe80::%iface link-local scope) SOCKS5
+ * listener probe without requiring unauthenticated access or a live remote node.
+ */
 static long long now_ms(void)
 {
 	struct timespec t;
 	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+	return (long long)t.tv_sec * 1000LL + t.tv_nsec / 1000000LL;
 }
 
 static int wait_fd(int fd, short events, long long deadline)
@@ -39,6 +45,58 @@ static int wait_fd(int fd, short events, long long deadline)
 	}
 }
 
+static int parse_target(const char *host_arg, uint16_t port,
+			struct sockaddr_storage *ss, socklen_t *slen)
+{
+	memset(ss, 0, sizeof(*ss));
+
+	struct sockaddr_in *v4 = (struct sockaddr_in *)ss;
+	if (inet_pton(AF_INET, host_arg, &v4->sin_addr) == 1) {
+		v4->sin_family = AF_INET;
+		v4->sin_port = htons(port);
+		*slen = (socklen_t)sizeof(*v4);
+		return AF_INET;
+	}
+
+	char ip6_buf[INET6_ADDRSTRLEN + 32];
+	size_t n = strlen(host_arg);
+	if (n >= sizeof(ip6_buf))
+		return -1;
+	/* Strip optional [fe80::1] brackets */
+	if (n >= 2 && host_arg[0] == '[' && host_arg[n - 1] == ']') {
+		memcpy(ip6_buf, host_arg + 1, n - 2);
+		ip6_buf[n - 2] = '\0';
+	} else {
+		memcpy(ip6_buf, host_arg, n + 1);
+	}
+
+	uint32_t scope_id = 0;
+	char *pct = strchr(ip6_buf, '%');
+	if (pct) {
+		*pct++ = '\0';
+		if (*pct) {
+			scope_id = if_nametoindex(pct);
+			if (!scope_id) {
+				char *end = NULL;
+				unsigned long idx = strtoul(pct, &end, 10);
+				if (*end || !idx)
+					return -1;
+				scope_id = (uint32_t)idx;
+			}
+		}
+	}
+
+	struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)ss;
+	if (inet_pton(AF_INET6, ip6_buf, &v6->sin6_addr) == 1) {
+		v6->sin6_family = AF_INET6;
+		v6->sin6_port = htons(port);
+		v6->sin6_scope_id = scope_id;
+		*slen = (socklen_t)sizeof(*v6);
+		return AF_INET6;
+	}
+	return -1;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 4)
@@ -53,17 +111,16 @@ int main(int argc, char **argv)
 	if (!argv[3][0] || *end || timeout < 1 || timeout > 30)
 		return 2;
 
-	struct sockaddr_in a = {
-		.sin_family = AF_INET,
-		.sin_port = htons((uint16_t)port)
-	};
-	if (inet_pton(AF_INET, argv[1], &a.sin_addr) != 1)
+	struct sockaddr_storage ss;
+	socklen_t slen = 0;
+	int af = parse_target(argv[1], (uint16_t)port, &ss, &slen);
+	if (af < 0)
 		return 2;
 
 #ifdef SOCK_CLOEXEC
-	int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	int fd = socket(af, SOCK_STREAM | SOCK_CLOEXEC, 0);
 #else
-	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	int fd = socket(af, SOCK_STREAM, 0);
 	if (fd >= 0)
 		(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 #endif
@@ -76,8 +133,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	long long deadline = now_ms() + timeout * 1000;
-	int rc = connect(fd, (struct sockaddr *)&a, sizeof(a));
+	long long deadline = now_ms() + timeout * 1000LL;
+	int rc = connect(fd, (struct sockaddr *)&ss, slen);
 	if (rc < 0) {
 		int error = 0;
 		socklen_t size = sizeof(error);

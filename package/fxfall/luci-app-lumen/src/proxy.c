@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <sys/epoll.h>
 #include <netinet/tcp.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 
 typedef struct proxy_listener {
@@ -773,9 +774,11 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 	}
 
 	if (rule->basic_auth_b64[0] != '\0') {
-		char expected[256];
-		snprintf(expected, sizeof(expected), "Basic %s", rule->basic_auth_b64);
-		if (strcmp(auth_hdr, expected) != 0) {
+		char expected[sizeof("Basic ") + sizeof(rule->basic_auth_b64)];
+		int exp_len = snprintf(expected, sizeof(expected), "Basic %s", rule->basic_auth_b64);
+		if (exp_len <= 0 || (size_t)exp_len >= sizeof(expected) ||
+		    strlen(auth_hdr) != (size_t)exp_len ||
+		    CRYPTO_memcmp(auth_hdr, expected, (size_t)exp_len) != 0) {
 			queue_simple_http_response(c, 401, "Unauthorized",
 				"WWW-Authenticate: Basic realm=\"Lumen Protected Service\"\r\nContent-Type: text/plain\r\n",
 				"401 Unauthorized\n");

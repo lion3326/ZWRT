@@ -1,4 +1,4 @@
-(function ($) {
+(function () {
     function applySafeAreaFix() {
         var url = self.location.href;
 
@@ -12,10 +12,14 @@
     }
 
     function setHeaderShadow() {
+        var header = document.querySelector("header");
+        if (!header) {
+            return;
+        }
         if (window.innerWidth <= 992) {
-            $("header").css("box-shadow", "0 2px 4px rgb(0 0 0 / 8%)");
+            header.style.boxShadow = "0 2px 4px rgb(0 0 0 / 8%)";
         } else {
-            $("header").css("box-shadow", "17rem 2px 4px rgb(0 0 0 / 8%)");
+            header.style.boxShadow = "17rem 2px 4px rgb(0 0 0 / 8%)";
         }
     }
 
@@ -140,11 +144,12 @@
             img.style.setProperty('object-fit', 'contain', 'important');
         });
 
-        Array.prototype.forEach.call(view.querySelectorAll('.cbi-section > div'), function (grid) {
+        Array.prototype.forEach.call(view.querySelectorAll('.cbi-section > div, .cbi-section > div > div'), function (grid) {
+            var gtc = (grid && grid.style && grid.style.gridTemplateColumns) || '';
             var isPortGrid = grid &&
                 grid.style &&
                 grid.style.display === 'grid' &&
-                grid.style.gridTemplateColumns.indexOf('minmax(70px, 1fr)') !== -1 &&
+                (gtc.indexOf('minmax(70px, 1fr)') !== -1 || gtc.indexOf('minmax(100px, 1fr)') !== -1) &&
                 grid.querySelector(portIconSelector);
 
             if (!isPortGrid) {
@@ -162,10 +167,12 @@
             var card = img.closest('.ifacebox');
             var slot = card ? card.closest('.port-status-slot') : null;
             var parent = card ? (slot ? slot.parentElement : card.parentElement) : null;
-            var iconType = (img.getAttribute('src') || '').indexOf('port_down.png') !== -1 ? 'down' : 'up';
+            var src = img.getAttribute('src') || '';
+            var isPseIcon = src.indexOf('port_pse_') !== -1;
+            var iconType = src.indexOf('port_down') !== -1 ? 'down' : 'up';
             var badge = img.closest('.ifacebadge');
 
-            if (badge) {
+            if (badge && !isPseIcon) {
                 img.setAttribute('src', mediaPath + '/images/port_' + iconType + '.png');
             }
 
@@ -173,12 +180,15 @@
                 return;
             }
 
-            img.setAttribute('src', mediaPath + '/images/port_' + iconType + '.png');
+            if (!isPseIcon) {
+                img.setAttribute('src', mediaPath + '/images/port_' + iconType + '.png');
+            }
             img.style.setProperty('display', 'block', 'important');
             img.style.setProperty('width', '24px', 'important');
             img.style.setProperty('height', '24px', 'important');
             img.style.setProperty('padding', '0', 'important');
             img.style.setProperty('margin', '0.05rem auto', 'important');
+            img.style.setProperty('object-fit', 'contain', 'important');
 
             if (img.nextElementSibling && img.nextElementSibling.tagName === 'BR') {
                 img.nextElementSibling.style.setProperty('display', 'none', 'important');
@@ -220,6 +230,7 @@
                 card.style.setProperty('min-width', '76px', 'important');
                 card.style.setProperty('max-width', '108px', 'important');
                 card.style.setProperty('width', 'fit-content', 'important');
+                card.style.setProperty('overflow', 'visible', 'important');
                 card.style.setProperty('text-align', 'center', 'important');
 
                 if (body) {
@@ -249,14 +260,32 @@
             return;
         }
 
-        syncOverviewPortStatus();
+        var pending = false;
+        var running = false;
+        function run() {
+            pending = false;
+            running = true;
+            try {
+                syncOverviewPortStatus();
+            } finally {
+                running = false;
+            }
+        }
+        function schedule() {
+            if (!running && !pending) {
+                pending = true;
+                window.requestAnimationFrame(run);
+            }
+        }
 
-        new MutationObserver(syncOverviewPortStatus).observe(view, {
+        run();
+
+        new MutationObserver(schedule).observe(view, {
             childList: true,
             subtree: true
         });
 
-        window.addEventListener('resize', syncOverviewPortStatus);
+        window.addEventListener('resize', schedule);
     }
 
     function syncNetworkInterfaceIcons() {
@@ -307,9 +336,27 @@
             return;
         }
 
-        syncNetworkInterfaceIcons();
+        var pending = false;
+        var running = false;
+        function run() {
+            pending = false;
+            running = true;
+            try {
+                syncNetworkInterfaceIcons();
+            } finally {
+                running = false;
+            }
+        }
+        function schedule() {
+            if (!running && !pending) {
+                pending = true;
+                window.requestAnimationFrame(run);
+            }
+        }
 
-        new MutationObserver(syncNetworkInterfaceIcons).observe(view, {
+        run();
+
+        new MutationObserver(schedule).observe(view, {
             childList: true,
             subtree: true
         });
@@ -394,13 +441,29 @@
             return;
         }
 
-        syncWirelessIcons();
-        syncWirelessCards();
+        var root = document.getElementById('maincontent') || document.body;
+        var pending = false;
+        var running = false;
+        function run() {
+            pending = false;
+            running = true;
+            try {
+                syncWirelessIcons();
+                syncWirelessCards();
+            } finally {
+                running = false;
+            }
+        }
+        function schedule() {
+            if (!running && !pending) {
+                pending = true;
+                window.requestAnimationFrame(run);
+            }
+        }
 
-        new MutationObserver(function () {
-            syncWirelessIcons();
-            syncWirelessCards();
-        }).observe(document.body, {
+        run();
+
+        new MutationObserver(schedule).observe(root, {
             childList: true,
             subtree: true
         });
@@ -408,68 +471,97 @@
 
     function initResponsiveTables() {
         var pending = false;
+        var running = false;
 
         function sync() {
             pending = false;
+            running = true;
+            try {
+                var macCells = '#status_leases .tr > .td.client-mac, ' +
+                    '#status_leases:not(.client-columns) .tr > .td:nth-child(5), ' +
+                    '#wifi_assoclist_table .tr > .td:nth-child(2)';
+                document.querySelectorAll(macCells).forEach(function (cell) {
+                    var text = cell.firstChild;
+                    var match = text && text.nodeType === Node.TEXT_NODE && text.textContent.match(/^(转发MAC:\s*)?([\da-f]{2}(?::[\da-f]{2}){5})(.*)$/i);
 
-            var macCells = '#status_leases .tr > .td.client-mac, ' +
-                '#status_leases:not(.client-columns) .tr > .td:nth-child(5), ' +
-                '#wifi_assoclist_table .tr > .td:nth-child(2)';
-            document.querySelectorAll(macCells).forEach(function (cell) {
-                var text = cell.firstChild;
-                var match = text && text.nodeType === Node.TEXT_NODE && text.textContent.match(/^(转发MAC:\s*)?([\da-f]{2}(?::[\da-f]{2}){5})(.*)$/i);
-
-                if (match && cell.childNodes.length === 1) {
-                    var address = document.createElement('span');
-                    var mac = document.createElement('span');
-                    mac.className = 'design-client-mac';
-                    mac.textContent = match[2];
-                    if (match[1]) {
-                        address.appendChild(document.createTextNode(match[1]));
+                    if (match && cell.childNodes.length === 1) {
+                        var address = document.createElement('span');
+                        var mac = document.createElement('span');
+                        mac.className = 'design-client-mac';
+                        mac.textContent = match[2];
+                        if (match[1]) {
+                            address.appendChild(document.createTextNode(match[1]));
+                        }
+                        address.appendChild(mac);
+                        address.appendChild(document.createTextNode(match[3]));
+                        cell.replaceChild(address, text);
                     }
-                    address.appendChild(mac);
-                    address.appendChild(document.createTextNode(match[3]));
-                    cell.replaceChild(address, text);
-                }
-            });
+                });
 
-            document.querySelectorAll('#maincontent table, #maincontent .table, #modal_overlay table, #modal_overlay .table').forEach(function (table) {
-                var parent = table.parentElement;
-                if (!parent || table.id === 'wifi_assoclist_table' || table.closest('#cbi-wireless')) {
-                    table.classList.remove('design-table-scroll');
-                    return;
+                var tables = document.querySelectorAll('#maincontent table, #maincontent .table, #modal_overlay table, #modal_overlay .table');
+                var updates = [];
+
+                for (var i = 0; i < tables.length; i++) {
+                    var table = tables[i];
+                    var parent = table.parentElement;
+                    if (!parent || table.id === 'wifi_assoclist_table' || table.closest('#cbi-wireless')) {
+                        if (table.classList.contains('design-table-scroll')) {
+                            updates.push([table, false]);
+                        }
+                        continue;
+                    }
+
+                    var style = window.getComputedStyle(parent);
+                    if (style.overflowX === 'auto' || style.overflowX === 'scroll') {
+                        if (table.classList.contains('design-table-scroll')) {
+                            updates.push([table, false]);
+                        }
+                        continue;
+                    }
+
+                    var available = parent.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+
+                    if (available > 0 && table.getClientRects().length) {
+                        var wasScroll = table.classList.contains('design-table-scroll');
+                        var limit = wasScroll ? available - 4 : available + 1;
+                        var needScroll = table.scrollWidth > limit;
+                        if (needScroll !== wasScroll) {
+                            updates.push([table, needScroll]);
+                        }
+                    }
                 }
 
-                var style = window.getComputedStyle(parent);
-                if (style.overflowX === 'auto' || style.overflowX === 'scroll') {
-                    table.classList.remove('design-table-scroll');
-                    return;
+                for (var j = 0; j < updates.length; j++) {
+                    updates[j][0].classList.toggle('design-table-scroll', updates[j][1]);
                 }
-
-                var available = parent.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-
-                if (available > 0 && table.getClientRects().length) {
-                    var wasScroll = table.classList.contains('design-table-scroll');
-                    var limit = wasScroll ? available - 4 : available + 1;
-                    table.classList.toggle('design-table-scroll', table.scrollWidth > limit);
-                }
-            });
+            } finally {
+                running = false;
+            }
         }
 
         function schedule() {
-            if (!pending) {
+            if (!running && !pending) {
                 pending = true;
                 window.requestAnimationFrame(sync);
             }
         }
 
-        new MutationObserver(schedule).observe(document.body, {
-            childList: true,
-            subtree: true
-        });
+        var obs = new MutationObserver(schedule);
+        var mainContent = document.getElementById('maincontent');
+        var modalOverlay = document.getElementById('modal_overlay');
+        if (mainContent) {
+            obs.observe(mainContent, { childList: true, subtree: true });
+        }
+        if (modalOverlay) {
+            obs.observe(modalOverlay, { childList: true, subtree: true });
+        }
+        if (!mainContent && !modalOverlay) {
+            obs.observe(document.body, { childList: true, subtree: true });
+        }
         window.addEventListener('resize', schedule);
-        document.addEventListener('click', schedule);
-        document.fonts.ready.then(schedule);
+        if (document.fonts && document.fonts.ready) {
+            document.fonts.ready.then(schedule);
+        }
         schedule();
     }
 
@@ -481,7 +573,7 @@
         initWirelessIcons();
         initResponsiveTables();
         setHeaderShadow();
-        $(window).on('resize', setHeaderShadow);
+        window.addEventListener('resize', setHeaderShadow);
     }
 
     if (document.readyState === 'loading') {
@@ -489,4 +581,4 @@
     } else {
         init();
     }
-})(jQuery);
+})();

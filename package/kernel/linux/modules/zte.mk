@@ -37,7 +37,7 @@ $(eval $(call KernelPackage,zte-npu))
 define KernelPackage/zte-zx279201
   SUBMENU:=Network Devices
   TITLE:=ZTE ZX279201 companion switch management interface
-  DEPENDS:=@TARGET_zte
+  DEPENDS:=@TARGET_zte @GPIO_SUPPORT
   KCONFIG:=CONFIG_SPI_ZX279133_SSP=m CONFIG_MFD_ZX279201=m
   FILES:= \
 	$(LINUX_DIR)/drivers/spi/spi-zx279133-ssp.ko \
@@ -67,6 +67,21 @@ define KernelPackage/leds-zx279133-sr/description
 endef
 
 $(eval $(call KernelPackage,leds-zx279133-sr))
+
+define KernelPackage/leds-zx279133-ledboard
+  SUBMENU:=$(LEDS_MENU)
+  TITLE:=ZTE ZX279133 SR7420 front-panel RGB LED MCU
+  DEPENDS:=@TARGET_zte +kmod-i2c-core
+  KCONFIG:=CONFIG_LEDS_ZX279133_LEDBOARD=m
+  FILES:=$(LINUX_DIR)/drivers/leds/leds-zx279133-ledboard.ko
+  AUTOLOAD:=$(call AutoLoad,45,leds-zx279133-ledboard,1)
+endef
+
+define KernelPackage/leds-zx279133-ledboard/description
+ I2C front-panel RGB LED MCU driver for the ZTE ZXSLC SR7420.
+endef
+
+$(eval $(call KernelPackage,leds-zx279133-ledboard))
 
 define KernelPackage/zte-fnoffload
   SUBMENU:=Network Devices
@@ -145,19 +160,14 @@ $(eval $(call KernelPackage,zte-npu-pon))
 
 define KernelPackage/npu-tun
   SUBMENU:=$(NETWORK_SUPPORT_MENU)
-  TITLE:=NPU-accelerated universal TUN/TAP direct-injection driver
-  DEPENDS:=@TARGET_zte +kmod-zte-npu
-  PROVIDES:=kmod-tun
-  KCONFIG:=CONFIG_TUN
-  FILES:=$(LINUX_DIR)/drivers/net/tun.ko
-  AUTOLOAD:=$(call AutoLoad,30,tun)
+  TITLE:=NPU-accelerated TUN/TAP metapackage
+  DEPENDS:=@TARGET_zte +kmod-tun +kmod-zte-npu
 endef
 
 define KernelPackage/npu-tun/description
- NPU-accelerated drop-in replacement for kmod-tun providing zero-sk_buff
- 64-frame batched XDP direct-injection (ndo_xdp_xmit), hardware L4 checksum
- offload propagation, and automatic multi-TUN discovery for Mihomo, EasyTier,
- Tailscale, Sing-box, OpenVPN, and standard /dev/net/tun applications.
+ Compatibility metapackage pulling in kmod-tun (carrying the ZTE NPU
+ ndo_xdp_xmit batched direct-injection fastpath) together with kmod-zte-npu
+ for Mihomo, EasyTier, Tailscale, Sing-box, OpenVPN, and /dev/net/tun apps.
 endef
 
 $(eval $(call KernelPackage,npu-tun))

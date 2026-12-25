@@ -16,9 +16,9 @@ var callSwitch = rpc.declare({
 	expect: { '': {} }
 });
 
-/* ImmortalWrt and OpenWrt images carry their name in the version, the vendor firmware does not. */
+/* ZWRT, ImmortalWrt and OpenWrt images carry their name in the version, the vendor firmware does not. */
 function systemName(version) {
-	var m = /^(\w*Wrt)\b/i.exec(version || '');
+	var m = /^(ZWRT|\w*Wrt)\b/i.exec(version || '');
 
 	return m ? m[1] : _('Vendor firmware');
 }
@@ -35,24 +35,25 @@ return view.extend({
 			E('p', _('The router checks the firmware in slot %d (%s). If it is intact, the router restarts into it. Nothing is erased.')
 				.format(other.slot, other.version)),
 			E('p', _('The web interface of that system may be at a different address.')),
-			E('div', { 'class': 'right' }, [
+			E('div', { 'class': 'button-row' }, [
 				E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-neutral',
 					'click': ui.hideModal
 				}, _('Cancel')),
-				' ',
 				E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-negative important',
 					'click': ui.createHandlerFn(this, 'doSwitch', other)
 				}, _('Switch and reboot'))
 			])
-		]);
+		], 'cbi-modal');
 	},
 
 	doSwitch: function(other) {
 		ui.showModal(_('Switch firmware slot'), [
 			E('p', { 'class': 'spinning' }, _('Checking the firmware…'))
-		]);
+		], 'cbi-modal');
 
 		return callSwitch(true, other.slot, other.serial).then(function(res) {
 			if (res.result !== 0) {
@@ -63,7 +64,7 @@ return view.extend({
 
 			ui.showModal(_('Rebooting…'), [
 				E('p', { 'class': 'spinning' }, _('The router is restarting into slot %d. This page does not reload by itself, because the other system may use a different address.').format(other.slot))
-			]);
+			], 'cbi-modal');
 		}).catch(function(err) {
 			ui.hideModal();
 			ui.addNotification(null, E('p', _('The router did not switch: %s').format(err.message || err)), 'danger');
@@ -88,6 +89,9 @@ return view.extend({
 				: s.slot === info.next ? _('Starts next')
 				: '';
 
+			if (s.valid && s.trial && s.slot === running)
+				state += ' – ' + _('trial boot: a reset falls back');
+
 			return E('tr', { 'class': 'tr' }, [
 				E('td', { 'class': 'td', 'data-title': _('Slot') }, String(s.slot)),
 				E('td', { 'class': 'td', 'data-title': _('System') }, s.valid ? systemName(s.version) : '–'),
@@ -97,6 +101,7 @@ return view.extend({
 			]);
 		});
 
+		var trial = (running >= 0 && slots[running] && slots[running].trial);
 		var action;
 
 		if (running < 0)
@@ -106,6 +111,7 @@ return view.extend({
 		else
 			action = E('div', { 'class': 'cbi-page-actions' }, [
 				E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-action important',
 					'click': ui.createHandlerFn(this, 'handleSwitch', other)
 				}, _('Switch to slot %d (%s) and reboot').format(other.slot, systemName(other.version)))
@@ -114,7 +120,9 @@ return view.extend({
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', _('Firmware Slots')),
 			E('div', { 'class': 'cbi-map-descr' },
-				_('The router has two firmware slots. Each holds a complete system, for example this one and the vendor firmware. The router starts the slot that was installed or selected last. Switching erases nothing.')),
+				_('The router has two firmware slots. Each holds a complete system, for example this one and the vendor firmware. The router starts the slot that was installed or selected last. Switching erases nothing; when a freshly written slot does not come up, the router falls back to the other one on the next reset.')),
+			trial ? E('p', { 'class': 'alert-message warning' },
+				_('This system is still on trial: until the boot is confirmed, a reset starts the other slot.')) : '',
 			E('div', { 'class': 'cbi-section' }, [
 				E('table', { 'class': 'table' }, [
 					E('tr', { 'class': 'tr table-titles' }, [

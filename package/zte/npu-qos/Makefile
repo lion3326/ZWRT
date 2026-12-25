@@ -2,7 +2,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=npu-qos
-PKG_RELEASE:=3
+PKG_RELEASE:=4
+PKG_FILE_DEPENDS:=$(CURDIR)/src
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -15,19 +16,27 @@ define Package/npu-qos
 endef
 
 define Package/npu-qos/description
- Production binary ioctl control client for the ZX279133/ZX279132 managed NPU
- USCH/SSCH shaper API across SR1010 and PON ONUs (STAR SG350H, F7005MV3, G7615).
+ Standalone native C11 ioctl control client (/usr/sbin/npu-qos) for the
+ ZX279133/ZX279132 managed NPU USCH/SSCH shaper API across SR1010 and PON ONUs.
 endef
 
 define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+	$(CP) ./src/* $(PKG_BUILD_DIR)/
 endef
 
 define Build/Compile
+	$(MAKE) -C $(PKG_BUILD_DIR) \
+		CC="$(TARGET_CC)" \
+		LD_CC="$(TARGET_CC)" \
+		CFLAGS="$(TARGET_CFLAGS)" \
+		CPPFLAGS="$(TARGET_CPPFLAGS)" \
+		LDFLAGS="$(TARGET_LDFLAGS)"
 endef
 
 define Package/npu-qos/install
 	$(INSTALL_DIR) $(1)/usr/sbin
-	$(LN) zte-core $(1)/usr/sbin/npu-qos
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/npu-qos $(1)/usr/sbin/npu-qos
 endef
 
 $(eval $(call BuildPackage,npu-qos))

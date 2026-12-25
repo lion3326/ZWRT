@@ -35,7 +35,7 @@ define KernelPackage/fs-afs
   SUBMENU:=$(FS_MENU)
   TITLE:=Andrew FileSystem client
   DEFAULT:=n
-  DEPENDS:=+kmod-rxrpc +kmod-dnsresolver +kmod-fs-netfs
+  DEPENDS:=+kmod-rxrpc +kmod-dnsresolver +kmod-fs-netfs +LINUX_6_18:kmod-crypto-krb5 +LINUX_7_3:kmod-crypto-krb5
   KCONFIG:=\
 	CONFIG_AFS_FS=m \
 	CONFIG_AFS_DEBUG=n \
@@ -423,8 +423,8 @@ define KernelPackage/fs-netfs
 	CONFIG_NETFS_SUPPORT \
 	CONFIG_FSCACHE=y \
 	CONFIG_FSCACHE_STATS=y
-  FILES:=$(if $(K618),,$(LINUX_DIR)/fs/netfs/netfs.ko)
-  AUTOLOAD:=$(if $(K618),,$(call AutoLoad,28,netfs))
+  FILES:=$(LINUX_DIR)/fs/netfs/netfs.ko
+  AUTOLOAD:=$(call AutoLoad,28,netfs)
 endef
 
 $(eval $(call KernelPackage,fs-netfs))
@@ -502,7 +502,8 @@ define KernelPackage/fs-nfs-common-rpcsec
 	+kmod-crypto-sha1 \
 	+kmod-crypto-hmac \
 	+kmod-crypto-ecb \
-	+kmod-crypto-arc4
+	+kmod-crypto-arc4 \
+	$(if $(K618),+kmod-crypto-krb5)
   KCONFIG:= \
 	CONFIG_SUNRPC_GSS \
 	CONFIG_RPCSEC_GSS_KRB5
@@ -602,8 +603,8 @@ define KernelPackage/fs-reiserfs
   SUBMENU:=$(FS_MENU)
   TITLE:=ReiserFS filesystem support
   KCONFIG:=CONFIG_REISERFS_FS
-  FILES:=$(LINUX_DIR)/fs/reiserfs/reiserfs.ko
-  AUTOLOAD:=$(call AutoLoad,30,reiserfs,1)
+  FILES:=$(if $(K618),,$(LINUX_DIR)/fs/reiserfs/reiserfs.ko)
+  AUTOLOAD:=$(if $(K618),,$(call AutoLoad,30,reiserfs,1))
 endef
 
 define KernelPackage/fs-reiserfs/description

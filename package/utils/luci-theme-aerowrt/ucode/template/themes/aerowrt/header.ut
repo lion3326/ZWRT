@@ -3,6 +3,7 @@
 	const boardinfo = ubus.call('system', 'board');
 	const hostname = striptags(boardinfo?.hostname ?? 'OpenWrt');
 	const page_title = striptags(`${hostname}${node?.title ? ` - ${node.title}` : ''}`);
+	const awrt_rev = `${version?.luciversion ?? '25.12'}-awrt4`;
 	http.prepare_content('text/html; charset=UTF-8');
 -%}
 <!DOCTYPE html>
@@ -13,17 +14,16 @@
 	<meta name="color-scheme" content="light dark">
 	<meta name="theme-color" content="#15243b">
 	<title>{{ page_title }} - AeroWRT</title>
-	<link rel="stylesheet" href="{{ resource }}/cbi.css">
-	<link rel="stylesheet" href="{{ media }}/cascade.css">
-	<link rel="stylesheet" href="{{ media }}/mobile.css">
-	<link rel="stylesheet" href="{{ media }}/network-map.css">
+	<link rel="stylesheet" href="{{ media }}/cascade.css?v={{ awrt_rev }}">
+	<link rel="stylesheet" href="{{ media }}/mobile.css?v={{ awrt_rev }}">
+	<link rel="stylesheet" href="{{ media }}/network-map.css?v={{ awrt_rev }}">
 	<link rel="icon" href="{{ media }}/favicon.svg" type="image/svg+xml">
-	{% if (node?.css): %}<link rel="stylesheet" href="{{ resource }}/{{ node.css }}">{% endif %}
+	{% if (node?.css): %}<link rel="stylesheet" href="{{ resource }}/{{ node.css }}?v={{ awrt_rev }}">{% endif %}
 	{% if (css): %}<style title="text/css">{{ css }}</style>{% endif %}
-	<script src="{{ dispatcher.build_url('admin/translations', dispatcher.lang) }}"></script>
-	<script src="{{ resource }}/cbi.js"></script>
-	<script src="{{ media }}/menu-aerowrt.js" defer></script>
-	<script src="{{ media }}/theme.js" defer></script>
+	<script src="{{ dispatcher.build_url('admin/translations', dispatcher.lang) }}?v={{ awrt_rev }}"></script>
+	<script src="{{ resource }}/cbi.js?v={{ awrt_rev }}"></script>
+	<script src="{{ media }}/menu-aerowrt.js?v={{ awrt_rev }}" defer></script>
+	<script src="{{ media }}/theme.js?v={{ awrt_rev }}" defer></script>
 </head>
 <body class="awrt lang_{{ dispatcher.lang }} {{ blank_page ? 'awrt-login' : '' }}" data-page="{{ entityencode(join('-', ctx.path), true) }}" data-hostname="{{ entityencode(hostname, true) }}">
 	<a class="awrt-skip-link" href="#maincontent">{{ _('Skip to content') }}</a>

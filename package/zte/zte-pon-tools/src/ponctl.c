@@ -15,8 +15,10 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <syslog.h>
 #include <unistd.h>
 
 #ifdef __linux__
@@ -53,6 +55,7 @@ struct pon_optical_telemetry {
 	char a2_status[16];
 	char a2_page[16];
 	char apd_lut_head[32];
+	bool calibrated;
 	bool valid_ddm;
 	double temp_c;
 	double vcc_v;
@@ -170,7 +173,6 @@ static void load_sysfs_extra(const char *netdev, struct pon_sysfs_extra *ex)
 	FILE *fp;
 
 	memset(ex, 0, sizeof(*ex));
-	snprintf(ex->init_stage, sizeof(ex->init_stage), "ready");
 	snprintf(ex->serdes_sequence, sizeof(ex->serdes_sequence), "native");
 
 	snprintf(path, sizeof(path), "/sys/class/net/%s/device/pon_status", netdev);
@@ -213,6 +215,53 @@ static void load_sysfs_extra(const char *netdev, struct pon_sysfs_extra *ex)
 	fclose(fp);
 }
 
+static const char *resolve_init_stage(bool have_drv,
+				      const struct zte_pon_info *info,
+				      const struct pon_sysfs_extra *ex)
+{
+	if (ex && ex->init_stage[0])
+		return ex->init_stage;
+	if (!have_drv)
+		return "unloaded";
+	return (info && info->initialized) ? "ready" : "disabled";
+}
+
+static bool pon_driver_is_active(bool have_drv,
+				 const struct zte_pon_info *info,
+				 const char *init_stage)
+{
+	return have_drv && info && info->initialized &&
+	       (!init_stage || strcmp(init_stage, "disabled") != 0);
+}
+
+static void append_diag_json(struct zte_strbuf *sb,
+			     const struct zte_uci_cfg *ucfg,
+			     const struct zte_pon_info *info, bool have_drv)
+{
+	/* PON optical master switch, same rule as zte-pond.init */
+	sb_appendf(sb, ",\"master_switch\":{\"enabled\":%s,\"set\":%s,\"raw\":",
+		   ucfg->enabled ? "true" : "false",
+		   ucfg->enabled_set ? "true" : "false");
+	sb_put_json_str(sb, ucfg->enabled_raw);
+	sb_puts(sb, "}");
+
+	/* Which SN goes where; raw values on purpose (no masking) */
+	sb_puts(sb, ",\"sn_info\":{\"source\":");
+	sb_put_json_str(sb, ucfg->sn_source);
+	sb_puts(sb, ",\"configured\":");
+	sb_put_json_str(sb, ucfg->sn);
+	sb_appendf(sb, ",\"invalid\":%s,\"rejected\":",
+		   ucfg->sn_rejected[0] ? "true" : "false");
+	sb_put_json_str(sb, ucfg->sn_rejected);
+	sb_puts(sb, ",\"rejected_from\":");
+	sb_put_json_str(sb, ucfg->sn_rejected_from);
+	sb_puts(sb, ",\"omci\":");
+	sb_put_json_str(sb, ucfg->sn_omci);
+	sb_puts(sb, ",\"driver\":");
+	sb_put_json_str(sb, have_drv ? info->sn : "");
+	sb_puts(sb, "}");
+}
+
 #ifdef __linux__
 static int i2c_reg_read(int fd, uint8_t addr, uint8_t reg, uint8_t *out, uint16_t len)
 {
@@ -234,6 +283,20 @@ static int i2c_reg_read(int fd, uint8_t addr, uint8_t reg, uint8_t *out, uint16_
 	return ioctl(fd, I2C_RDWR, &rdwr) < 0 ? -errno : 0;
 }
 
+static int i2c_reg_read_bytewise(int fd, uint8_t addr, uint8_t reg,
+				 uint8_t *out, uint16_t len)
+{
+	uint16_t i;
+	int rc;
+
+	for (i = 0; i < len; i++) {
+		rc = i2c_reg_read(fd, addr, (uint8_t)(reg + i), &out[i], 1U);
+		if (rc != 0)
+			return rc;
+	}
+	return 0;
+}
+
 static double mw_to_dbm(double mw)
 {
 	if (mw <= 0.0001)
@@ -242,7 +305,9 @@ static double mw_to_dbm(double mw)
 }
 #endif
 
-static void read_optical_telemetry(int bus_override, double tx_offset_db,
+static void read_optical_telemetry(int bus_override, int mode_hint,
+				   bool pon_active, bool allow_raw,
+				   double tx_offset_db,
 				   double rx_offset_db,
 				   struct pon_optical_telemetry *opt)
 {
@@ -268,6 +333,10 @@ static void read_optical_telemetry(int bus_override, double tx_offset_db,
 	    zte_find_mtd_dev("GN25L95-datas", mtd_dev, sizeof(mtd_dev),
 			     mtd_idx, sizeof(mtd_idx)) == 0 ||
 	    zte_find_mtd_dev("parameter tags", mtd_dev, sizeof(mtd_dev),
+			     mtd_idx, sizeof(mtd_idx)) == 0 ||
+	    zte_find_mtd_dev("wlan", mtd_dev, sizeof(mtd_dev),
+			     mtd_idx, sizeof(mtd_idx)) == 0 ||
+	    zte_find_mtd_dev("wlan_ext", mtd_dev, sizeof(mtd_dev),
 			     mtd_idx, sizeof(mtd_idx)) == 0 ||
 	    zte_find_mtd_dev("usercfg", mtd_dev, sizeof(mtd_dev),
 			     mtd_idx, sizeof(mtd_idx)) == 0) {
@@ -317,14 +386,25 @@ static void read_optical_telemetry(int bus_override, double tx_offset_db,
 	}
 
 	opt->calib_busy = zte_is_calib_lock_active();
-	bus = bus_override >= 0 ? bus_override : zte_find_pon_i2c_bus();
+	bus = bus_override >= 0 ? bus_override :
+	      zte_find_active_pon_i2c_bus(mode_hint);
 	if (bus < 0)
 		return;
+	/* On ZX279511 boards (e.g. CMDC DCMG150) where GPON calibration and
+	 * live A2 DDM sit on the primary I2C bus rather than the aux bus,
+	 * prefer the calibrated bus unless the caller explicitly passed -b. */
+	if (bus_override < 0 && opt->calib_bus >= 0 && opt->calib_bus != bus &&
+	    strstr(opt->calib_chip, "ZX279511"))
+		bus = opt->calib_bus;
 	snprintf(opt->i2c_bus, sizeof(opt->i2c_bus), "%d", bus);
+	opt->calibrated = zte_bosa_calib_status_ok(opt->calib_status) &&
+			  (opt->calib_bus < 0 || opt->calib_bus == bus);
 	if (bus == opt->calib_bus)
 		snprintf(opt->chip, sizeof(opt->chip), "%s", opt->calib_chip);
-	if (opt->calib_busy)
+	if (opt->calib_busy) {
+		snprintf(opt->a2_status, sizeof(opt->a2_status), "busy");
 		return;
+	}
 
 #ifdef __linux__
 	{
@@ -342,7 +422,18 @@ static void read_optical_telemetry(int bus_override, double tx_offset_db,
 		if (i2c_reg_read(fd, 0x51U, 0x7fU, &page, 1U) == 0)
 			snprintf(opt->a2_page, sizeof(opt->a2_page), "0x%02x", page);
 
-		if (i2c_reg_read(fd, 0x51U, 0x60U, a2, 10U) == 0) {
+		if (!allow_raw && (!pon_active || !opt->calibrated)) {
+			snprintf(opt->a2_status, sizeof(opt->a2_status), "%s",
+				 !pon_active ? "disabled" : "uncalibrated");
+			close(fd);
+			return;
+		}
+
+		/* Aux GPON BOSAs and ZX279511 A2 DDM do not auto-increment reliably. */
+		if (((bus == zte_find_gpon_i2c_bus() ||
+		      strstr(opt->chip, "ZX279511")) ?
+		     i2c_reg_read_bytewise(fd, 0x51U, 0x60U, a2, 10U) :
+		     i2c_reg_read(fd, 0x51U, 0x60U, a2, 10U)) == 0) {
 			for (i = 0; i < 10; i++) {
 				if (a2[i] != 0U) {
 					all_zero = false;
@@ -361,7 +452,8 @@ static void read_optical_telemetry(int bus_override, double tx_offset_db,
 				double tx_mw = (double)tx_raw * 0.0001;
 				double rx_mw = (double)rx_raw * 0.0001;
 
-				snprintf(opt->a2_status, sizeof(opt->a2_status), "raw");
+				snprintf(opt->a2_status, sizeof(opt->a2_status), "%s",
+					 (allow_raw && !opt->calibrated) ? "raw-uncal" : "raw");
 				opt->valid_ddm = true;
 				opt->temp_c = (double)temp_raw / 256.0;
 				opt->vcc_v = (double)vcc_raw * 0.0001;
@@ -378,20 +470,89 @@ static void read_optical_telemetry(int bus_override, double tx_offset_db,
 		}
 		close(fd);
 	}
+#else
+	(void)pon_active;
+	(void)allow_raw;
 #endif
+}
+
+static bool json_container_is_complete(const char *s, size_t len)
+{
+	char stack[64];
+	size_t i = 0;
+	int depth = 0;
+	bool in_str = false;
+	bool esc = false;
+
+	if (!s || len < 2U)
+		return false;
+
+	while (i < len && isspace((unsigned char)s[i]))
+		i++;
+	if (i >= len || (s[i] != '{' && s[i] != '['))
+		return false;
+
+	for (; i < len; i++) {
+		char c = s[i];
+
+		if (in_str) {
+			if (esc) {
+				esc = false;
+			} else if (c == '\\') {
+				esc = true;
+			} else if (c == '"') {
+				in_str = false;
+			}
+			continue;
+		}
+
+		if (c == '"') {
+			in_str = true;
+		} else if (c == '{' || c == '[') {
+			if (depth >= (int)sizeof(stack))
+				return false;
+			stack[depth++] = (c == '{') ? '}' : ']';
+		} else if (c == '}' || c == ']') {
+			if (depth <= 0 || stack[depth - 1] != c)
+				return false;
+			depth--;
+			if (depth == 0) {
+				for (i++; i < len; i++) {
+					if (!isspace((unsigned char)s[i]))
+						return false;
+				}
+				return true;
+			}
+		}
+	}
+
+	return false;
 }
 
 static bool query_pond_ipc(const char *sock_path, const char *cmd,
 			   struct zte_strbuf *out)
 {
 	struct sockaddr_un sun;
+	struct timeval tv;
 	char buf[2048];
+	size_t cmd_len, off = 0;
 	int fd;
 	ssize_t n;
+	bool read_err = false;
+
+	if (out->buf) {
+		out->len = 0;
+		out->buf[0] = '\0';
+	}
 
 	fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (fd < 0)
 		return false;
+
+	tv.tv_sec = 2;
+	tv.tv_usec = 0;
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
 	memset(&sun, 0, sizeof(sun));
 	sun.sun_family = AF_UNIX;
@@ -401,20 +562,59 @@ static bool query_pond_ipc(const char *sock_path, const char *cmd,
 		close(fd);
 		return false;
 	}
-	if (write(fd, cmd, strlen(cmd)) < 0) {
-		close(fd);
-		return false;
+
+	cmd_len = strlen(cmd);
+	while (off < cmd_len) {
+		n = write(fd, cmd + off, cmd_len - off);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			return false;
+		}
+		if (n == 0) {
+			close(fd);
+			return false;
+		}
+		off += (size_t)n;
 	}
-	while ((n = read(fd, buf, sizeof(buf) - 1U)) > 0) {
-		buf[n] = '\0';
-		sb_puts(out, buf);
+
+	for (;;) {
+		n = read(fd, buf, sizeof(buf) - 1U);
+		if (n > 0) {
+			buf[n] = '\0';
+			sb_puts(out, buf);
+			continue;
+		}
+		if (n == 0)
+			break;
+		if (errno == EINTR)
+			continue;
+		read_err = true;
+		break;
 	}
 	close(fd);
+
+	if (read_err) {
+		if (out->buf) {
+			out->len = 0;
+			out->buf[0] = '\0';
+		}
+		return false;
+	}
+
 	while (out->len > 0 &&
 	       (out->buf[out->len - 1] == '\n' || out->buf[out->len - 1] == '\r')) {
 		out->buf[--out->len] = '\0';
 	}
-	return out->len > 0 && (out->buf[0] == '{' || out->buf[0] == '[');
+	if (!json_container_is_complete(out->buf, out->len)) {
+		if (out->buf) {
+			out->len = 0;
+			out->buf[0] = '\0';
+		}
+		return false;
+	}
+	return true;
 }
 
 static void append_netdev_json(struct zte_strbuf *sb,
@@ -618,7 +818,7 @@ static void print_l2br_human(const struct zte_pon_l2br_status *l2,
 	unsigned int k;
 
 	if (header)
-		printf("=== ZTE ZX279133 D-13 v2 Optical L2 Bridge Offload ===\n");
+		printf("=== ZWRT ZX279133 zfp-l2b Optical L2 Bridge Offload ===\n");
 	printf("L2 Bridge Offload  : ppu_armed=%u active_bridges=%u fdb_hw=%u/%u wan_port=%u pon_pkts(rx=%u,tx=%u)\n",
 	       (unsigned int)l2->ppu_armed,
 	       (unsigned int)l2->active_count,
@@ -776,7 +976,10 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	}
 
 	load_sysfs_extra(ucfg.netdev, &ex);
-	read_optical_telemetry(ucfg.i2c_bus, ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
+	const char *init_stage = resolve_init_stage(have_drv, &info, &ex);
+	bool pon_active = pon_driver_is_active(have_drv, &info, init_stage);
+	read_optical_telemetry(ucfg.i2c_bus, (int)info.pon_mode, pon_active, false,
+			       ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
 	read_netdev_stat(ucfg.netdev, &pon_nd);
 	nvlan = collect_pon_vlan_stats(ucfg.netdev, vlans, 16U);
 
@@ -810,21 +1013,24 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 			zte_onu_state_str(info.onu_state, info.pon_mode) : "Driver Unloaded");
 	sb_appendf(&sb, ",\"onu_state_num\":%u", (unsigned int)info.onu_state);
 	sb_puts(&sb, ",\"initialized\":");
-	sb_put_json_str(&sb, info.initialized ? "1" : "0");
+	sb_put_json_str(&sb, pon_active ? "1" : "0");
 	sb_puts(&sb, ",\"init_stage\":");
-	sb_put_json_str(&sb, ex.init_stage);
+	sb_put_json_str(&sb, init_stage);
 	sb_puts(&sb, ",\"tx_enabled\":");
 	sb_put_json_str(&sb, info.tx_enabled ? "1" : "0");
 	sb_puts(&sb, ",\"rx_los\":");
-	sb_put_json_str(&sb, (!have_drv || info.rx_los) ? "1" : "0");
+	sb_put_json_str(&sb, (!have_drv || !pon_active || info.rx_los) ? "1" : "0");
 	sb_puts(&sb, ",\"bosa_opsd\":");
-	sb_put_json_str(&sb, info.bosa_opsd ? "1" : "0");
+	if (!have_drv || info.bosa_opsd == 0xffU)
+		sb_put_json_str(&sb, "");
+	else
+		sb_put_json_str(&sb, info.bosa_opsd ? "1" : "0");
 	sb_puts(&sb, ",\"pll_locked\":");
-	sb_put_json_str(&sb, info.pll_locked ? "1" : "0");
+	sb_put_json_str(&sb, (pon_active && info.pll_locked) ? "1" : "0");
 	sb_puts(&sb, ",\"cdr_locked\":");
-	sb_put_json_str(&sb, info.cdr_locked ? "1" : "0");
+	sb_put_json_str(&sb, (pon_active && info.cdr_locked) ? "1" : "0");
 	sb_puts(&sb, ",\"ds_synced\":");
-	sb_put_json_str(&sb, info.ds_synced ? "1" : "0");
+	sb_put_json_str(&sb, (pon_active && info.ds_synced) ? "1" : "0");
 	sb_puts(&sb, ",\"keys_derived\":");
 	sb_put_json_str(&sb, info.keys_derived ? "1" : "0");
 	sb_puts(&sb, ",\"omci_mic_verified\":");
@@ -989,6 +1195,9 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	sb_put_json_str(&sb, opt.a2_page);
 	sb_puts(&sb, ",\"apd_lut_head\":");
 	sb_put_json_str(&sb, opt.apd_lut_head);
+	sb_appendf(&sb, ",\"calibrated\":%s,\"ddm_valid\":%s",
+		   opt.calibrated ? "true" : "false",
+		   opt.valid_ddm ? "true" : "false");
 	sb_appendf(&sb, ",\"ddm_tx_offset\":%.2f,\"ddm_rx_offset\":%.2f",
 		   opt.ddm_tx_offset_db, opt.ddm_rx_offset_db);
 	if (opt.valid_ddm) {
@@ -1021,6 +1230,8 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 		   info.service_ready ? 1U : 0U,
 		   (unsigned int)info.omci_tx_mode,
 		   (unsigned int)info.omci_ik_mode);
+
+	append_diag_json(&sb, &ucfg, &info, have_drv);
 
 	sb_puts(&sb, ",\"pond\":");
 	sb_puts(&sb, have_pond ? pond_sb.buf : "null");
@@ -1076,7 +1287,10 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 	close(fd);
 
 	load_sysfs_extra(ucfg.netdev, &ex);
-	read_optical_telemetry(ucfg.i2c_bus, ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
+	const char *init_stage = resolve_init_stage(true, &info, &ex);
+	bool pon_active = pon_driver_is_active(true, &info, init_stage);
+	read_optical_telemetry(ucfg.i2c_bus, (int)info.pon_mode, pon_active, false,
+			       ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
 	read_netdev_stat(ucfg.netdev, &pon_nd);
 	nvlan = collect_pon_vlan_stats(ucfg.netdev, vlans, 16U);
 
@@ -1086,15 +1300,24 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 	       fac.model[0] ? fac.model : ucfg.equipment_id,
 	       fac.hw_ver[0] ? fac.hw_ver : ucfg.hw_ver,
 	       fac.sn[0] ? fac.sn : "-");
-	printf("PON Mode / State   : %s -> %s (init=%u, tx_laser=%u)\n",
+	printf("PON Mode / State   : %s -> %s (init=%u, stage=%s, tx_laser=%u)\n",
 	       zte_mode_to_str(info.pon_mode),
 	       zte_onu_state_str(info.onu_state, info.pon_mode),
-	       (unsigned int)info.initialized,
+	       pon_active ? 1U : 0U,
+	       init_stage,
 	       (unsigned int)info.tx_enabled);
-	printf("Signal / SerDes    : LOS=%u OPSD=%u PLL=%u CDR=%u SYNC=%u (%s)\n",
-	       (unsigned int)info.rx_los, (unsigned int)info.bosa_opsd,
-	       (unsigned int)info.pll_locked, (unsigned int)info.cdr_locked,
-	       (unsigned int)info.ds_synced, ex.serdes_sequence);
+	if (!pon_active) {
+		printf("Signal / SerDes    : disabled (init_stage=%s, tx_laser=%u)\n",
+		       init_stage, (unsigned int)info.tx_enabled);
+	} else {
+		const char *opsd_str = info.bosa_opsd == 0xffU ? "N/A" :
+				       (info.bosa_opsd ? "1" : "0");
+
+		printf("Signal / SerDes    : LOS=%u OPSD=%s PLL=%u CDR=%u SYNC=%u (%s)\n",
+		       (unsigned int)info.rx_los, opsd_str,
+		       (unsigned int)info.pll_locked, (unsigned int)info.cdr_locked,
+		       (unsigned int)info.ds_synced, ex.serdes_sequence);
+	}
 	if (have_epon) {
 		printf("EPON LLID / Reg    : reg=%u llid_idx=%u assigned_llid=0x%04x mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
 		       (unsigned int)einfo.registered,
@@ -1162,6 +1385,19 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 		       info.loid_auth_status == 0xffU ? "unreported" :
 		       zte_auth_meaning_str((int)info.loid_auth_status));
 	}
+	printf("Master Switch      : %s (pon.main.enabled=%s)\n",
+	       ucfg.enabled ? "on" : "OFF",
+	       ucfg.enabled_set ? ucfg.enabled_raw : "<unset>");
+	printf("SN Source          : %s (configured=%s, omci=%s, driver=%s)\n",
+	       ucfg.sn_source[0] ? ucfg.sn_source : "-",
+	       ucfg.sn[0] ? ucfg.sn : "-",
+	       ucfg.sn_omci[0] ? ucfg.sn_omci : "-",
+	       info.sn[0] ? info.sn : "-");
+	if (ucfg.sn_rejected[0])
+		printf("SN WARNING         : %s SN '%s' does not parse; OMCI uses %s SN %s, driver keeps '%s'\n",
+		       ucfg.sn_rejected_from, ucfg.sn_rejected,
+		       ucfg.sn_source, ucfg.sn_omci,
+		       info.sn[0] ? info.sn : "");
 	printf("IRQ / Recoveries   : irq=%llu fifo_recov=%u o5_recov=%u deact=%u dis_sn=%u\n",
 	       (unsigned long long)ex.irq_cnt,
 	       (unsigned int)info.omci_fifo_recoveries,
@@ -1232,13 +1468,22 @@ static int send_kernel_cfg(const char *dev_path, const struct zte_pon_config *kc
 	int ret = 0;
 
 	if (fd < 0) {
+		int err = errno;
+
 		fprintf(stderr, "zte-ponctl: open %s failed: %s\n",
-			dev_path, strerror(errno));
+			dev_path, strerror(err));
+		syslog(LOG_ERR, "PON config (mode=%s sn='%.19s') not applied: open %s failed: %s",
+		       zte_mode_to_str(kcfg->pon_mode), kcfg->sn, dev_path, strerror(err));
 		return 1;
 	}
 	if (ioctl(fd, ZTE_PON_IOC_SET_CONFIG, kcfg) < 0) {
+		int err = errno;
+
 		fprintf(stderr, "zte-ponctl: ZTE_PON_IOC_SET_CONFIG failed: %s\n",
-			strerror(errno));
+			strerror(err));
+		syslog(LOG_ERR,
+		       "PON config (mode=%s sn='%.19s') rejected by the driver (%s); the driver keeps its previous settings",
+		       zte_mode_to_str(kcfg->pon_mode), kcfg->sn, strerror(err));
 		ret = 1;
 	}
 	close(fd);
@@ -1279,6 +1524,16 @@ static int cmd_apply(const char *dev_path, const char *pon_cfg_path,
 		zte_secure_zero(&fac, sizeof(fac));
 		zte_secure_zero(&ucfg, sizeof(ucfg));
 		return rc;
+	}
+
+	if (ucfg.sn_rejected[0]) {
+		fprintf(stderr,
+			"zte-ponctl: WARNING: %s SN '%s' is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex)\n",
+			ucfg.sn_rejected_from, ucfg.sn_rejected);
+		syslog(LOG_WARNING,
+		       "%s SN '%s' is not a valid PON SN (4 letters/digits + 8 hex, or 16 hex); OMCI serial falls back to %s SN %s",
+		       ucfg.sn_rejected_from, ucfg.sn_rejected,
+		       ucfg.sn_source, ucfg.sn_omci);
 	}
 
 	if (require_sn && !zte_parse_sn_8b(ucfg.sn, ucfg.sn_bytes)) {
@@ -1329,7 +1584,392 @@ static int cmd_apply(const char *dev_path, const char *pon_cfg_path,
 	return rc;
 }
 
-static int cmd_omci_dump(const char *dev_path, bool as_json)
+static const char *epon_oam_code_name(uint8_t code)
+{
+	switch (code) {
+	case 0x00U: return "Information";
+	case 0x01U: return "EventNotification";
+	case 0x02U: return "VariableRequest";
+	case 0x03U: return "VariableResponse";
+	case 0x04U: return "LoopbackControl";
+	case 0xfeU: return "OrgSpecific";
+	default:    return "Unknown";
+	}
+}
+
+static const char *ctc_ext_opcode_name(uint8_t op)
+{
+	switch (op) {
+	case 0x01U: return "ExtVarRequest";
+	case 0x02U: return "ExtVarResponse";
+	case 0x03U: return "ExtSetRequest";
+	case 0x04U: return "ExtSetResponse";
+	case 0x05U: return "OnuAuth";
+	case 0x06U: return "SwUpgrade";
+	case 0x09U: return "Churning";
+	case 0x0aU: return "DBA";
+	case 0xffU: return "Event";
+	default:    return "Unknown";
+	}
+}
+
+static const char *ctc_leaf_name(uint8_t branch, uint16_t leaf)
+{
+	if (branch == 0x07U) {
+		switch (leaf) {
+		case 0x0025U: return "aPhyAdminState";
+		case 0x004fU: return "aAutoNegAdminState";
+		case 0x0139U: return "aFECAbility";
+		case 0x013aU: return "aFECmode";
+		default:      return "IEEEAttr";
+		}
+	}
+	if (branch == 0x09U) {
+		switch (leaf) {
+		case 0x0005U: return "acPhyAdminControl";
+		case 0x000bU: return "acAutoNegRestart";
+		case 0x000cU: return "acAutoNegAdminControl";
+		default:      return "IEEEAction";
+		}
+	}
+	if (branch == 0xc7U) {
+		switch (leaf) {
+		case 0x0001U: return "OnuSN";
+		case 0x0002U: return "FirmwareVersion";
+		case 0x0003U: return "ChipsetID";
+		case 0x0004U: return "OnuCapabilities1";
+		case 0x0005U: return "OpticalDiag";
+		case 0x0006U: return "ServiceSLA";
+		case 0x0007U: return "OnuCapabilities2";
+		case 0x0008U: return "HoldoverConfig";
+		case 0x000bU: return "ActivePONIF";
+		case 0x000cU: return "OnuCapabilities3";
+		case 0x000dU: return "PowerSavingCap";
+		case 0x000eU: return "PowerSavingCfg";
+		case 0x000fU: return "OnuProtectParams";
+		case 0x0011U: return "EthPortLinkState";
+		case 0x0012U: return "EthPortPause";
+		case 0x0013U: return "EthPortPolicing";
+		case 0x0016U: return "EthPortDSRateLimit";
+		case 0x0017U: return "PortLoopDetect";
+		case 0x0021U: return "PortVLAN";
+		case 0x0031U: return "ClassAndMarking";
+		case 0x0041U: return "MulticastVLAN";
+		case 0x0042U: return "MulticastTagOper";
+		case 0x0043U: return "MulticastSwitch";
+		case 0x0044U: return "MulticastControl";
+		case 0x0045U: return "GroupNumMax";
+		case 0x0046U: return "FastLeaveAbility";
+		case 0x0047U: return "FastLeaveAdminState";
+		default:      return "CtcAttr";
+		}
+	}
+	if (branch == 0xc9U) {
+		switch (leaf) {
+		case 0x0001U: return "ResetONU";
+		case 0x0002U: return "SleepControl";
+		case 0x0048U: return "FastLeaveAdminControl";
+		default:      return "CtcAction";
+		}
+	}
+	if (branch == 0x36U || branch == 0x37U)
+		return "ObjectContext";
+	return "Unknown";
+}
+
+struct decoded_epon_oam {
+	uint8_t dst_mac[6];
+	uint8_t src_mac[6];
+	uint16_t flags;
+	uint8_t code;
+	bool has_oui;
+	uint8_t oui[3];
+	bool is_ctc;
+	bool has_ext_opcode;
+	uint8_t ext_opcode;
+	char summary[160];
+};
+
+static bool decode_epon_oam_frame(const uint8_t *pdu, size_t len,
+				  struct decoded_epon_oam *out)
+{
+	static const uint8_t slow_mac[6] = { 0x01, 0x80, 0xc2, 0x00, 0x00, 0x02 };
+	size_t off = 18U;
+	int n;
+
+	if (!pdu || !out || len < 18U)
+		return false;
+	if (memcmp(pdu, slow_mac, 6U) != 0 ||
+	    pdu[12] != 0x88U || pdu[13] != 0x09U || pdu[14] != 0x03U)
+		return false;
+
+	memset(out, 0, sizeof(*out));
+	memcpy(out->dst_mac, &pdu[0], 6U);
+	memcpy(out->src_mac, &pdu[6], 6U);
+	out->flags = (uint16_t)(((uint16_t)pdu[15] << 8) | pdu[16]);
+	out->code = pdu[17];
+
+	if (out->code == 0xfeU && len >= 21U) {
+		out->has_oui = true;
+		memcpy(out->oui, &pdu[18], 3U);
+		out->is_ctc = (pdu[18] == 0x11U && pdu[19] == 0x11U &&
+			       pdu[20] == 0x11U);
+		if (out->is_ctc && len >= 22U) {
+			out->has_ext_opcode = true;
+			out->ext_opcode = pdu[21];
+			n = snprintf(out->summary, sizeof(out->summary),
+				     "CTC %s(0x%02x)",
+				     ctc_ext_opcode_name(out->ext_opcode),
+				     (unsigned int)out->ext_opcode);
+			if (n < 0)
+				n = 0;
+			else if ((size_t)n >= sizeof(out->summary))
+				n = (int)(sizeof(out->summary) - 1U);
+			if ((out->ext_opcode == 0x01U || out->ext_opcode == 0x02U ||
+			     out->ext_opcode == 0x03U || out->ext_opcode == 0x04U) &&
+			    len >= 25U && (size_t)n < sizeof(out->summary)) {
+				size_t p = 22U;
+				unsigned int shown = 0;
+
+				while (p + 3U <= len && shown < 3U &&
+				       (size_t)n + 24U < sizeof(out->summary)) {
+					uint8_t br = pdu[p];
+					uint16_t lf;
+					size_t rem;
+					int w;
+
+					if (br == 0x00U)
+						break;
+					lf = (uint16_t)(((uint16_t)pdu[p + 1U] << 8) |
+							pdu[p + 2U]);
+					if (br == 0x36U || br == 0x37U) {
+						if (p + 4U <= len && pdu[p + 3U] < 0x80U &&
+						    p + 4U + pdu[p + 3U] <= len) {
+							p += 4U + pdu[p + 3U];
+							continue;
+						}
+						break;
+					}
+					rem = sizeof(out->summary) - (size_t)n;
+					w = snprintf(out->summary + n, rem,
+						     " 0x%02x/0x%04x(%s)",
+						     (unsigned int)br,
+						     (unsigned int)lf,
+						     ctc_leaf_name(br, lf));
+					if (w > 0) {
+						if ((size_t)w >= rem)
+							n = (int)(sizeof(out->summary) - 1U);
+						else
+							n += w;
+					}
+					shown++;
+					if (out->ext_opcode == 0x01U) {
+						p += 3U;
+					} else {
+						if (p + 4U > len)
+							break;
+						if (pdu[p + 3U] >= 0x80U)
+							p += 4U;
+						else if (p + 4U + pdu[p + 3U] <= len)
+							p += 4U + pdu[p + 3U];
+						else
+							break;
+					}
+				}
+			} else if (out->ext_opcode == 0x05U && len >= 23U &&
+				   (size_t)n + 16U < sizeof(out->summary)) {
+				const char *sub = "Unknown";
+
+				switch (pdu[22]) {
+				case 0x01U: sub = "Request"; break;
+				case 0x02U: sub = "Response"; break;
+				case 0x03U: sub = "Success"; break;
+				case 0x04U: sub = "Failure"; break;
+				default: break;
+				}
+				snprintf(out->summary + n,
+					 sizeof(out->summary) - (size_t)n,
+					 " %s(0x%02x)", sub,
+					 (unsigned int)pdu[22]);
+			} else if (out->ext_opcode == 0x09U && len >= 24U &&
+				   (size_t)n + 24U < sizeof(out->summary)) {
+				const char *sub = (pdu[22] == 0x00U) ? "KeyReq" :
+						  (pdu[22] == 0x01U) ? "NewKey" : "Other";
+				snprintf(out->summary + n,
+					 sizeof(out->summary) - (size_t)n,
+					 " %s idx=%u", sub,
+					 (unsigned int)pdu[23]);
+			}
+		} else {
+			snprintf(out->summary, sizeof(out->summary),
+				 "OrgSpecific OUI=%02x:%02x:%02x",
+				 out->oui[0], out->oui[1], out->oui[2]);
+		}
+	} else if (out->code == 0x00U) {
+		bool has_loc = false, has_rem = false, has_ctc_tlv = false;
+		uint8_t ctc_ver = 0;
+
+		while (off + 2U <= len) {
+			uint8_t t = pdu[off];
+			uint8_t l = pdu[off + 1U];
+
+			if (t == 0x00U || l < 2U)
+				break;
+			if (t == 0xfeU && l >= 7U && off + 7U <= len &&
+			    pdu[off + 2U] == 0x11U &&
+			    pdu[off + 3U] == 0x11U &&
+			    pdu[off + 4U] == 0x11U) {
+				has_ctc_tlv = true;
+				ctc_ver = pdu[off + 6U];
+			}
+			if (off + l > len)
+				break;
+			if (t == 0x01U)
+				has_loc = true;
+			else if (t == 0x02U)
+				has_rem = true;
+			off += l;
+		}
+		if (has_ctc_tlv)
+			snprintf(out->summary, sizeof(out->summary),
+				 "Info%s%s CTC-ExtTLV(ver=0x%02x)",
+				 has_loc ? " Local" : "",
+				 has_rem ? " Remote" : "",
+				 (unsigned int)ctc_ver);
+		else
+			snprintf(out->summary, sizeof(out->summary),
+				 "Info%s%s",
+				 has_loc ? " Local" : "",
+				 has_rem ? " Remote" : "");
+	} else {
+		snprintf(out->summary, sizeof(out->summary), "%s(0x%02x)",
+			 epon_oam_code_name(out->code),
+			 (unsigned int)out->code);
+	}
+	return true;
+}
+
+static void append_epon_oam_json(struct zte_strbuf *sb,
+				 const struct decoded_epon_oam *oam)
+{
+	char dmac[20], smac[20];
+
+	snprintf(dmac, sizeof(dmac), "%02x:%02x:%02x:%02x:%02x:%02x",
+		 oam->dst_mac[0], oam->dst_mac[1], oam->dst_mac[2],
+		 oam->dst_mac[3], oam->dst_mac[4], oam->dst_mac[5]);
+	snprintf(smac, sizeof(smac), "%02x:%02x:%02x:%02x:%02x:%02x",
+		 oam->src_mac[0], oam->src_mac[1], oam->src_mac[2],
+		 oam->src_mac[3], oam->src_mac[4], oam->src_mac[5]);
+	sb_appendf(sb,
+		   ",\"protocol\":\"epon_oam\",\"ethertype\":\"0x8809\","
+		   "\"dst_mac\":\"%s\",\"src_mac\":\"%s\",\"subtype\":3,"
+		   "\"flags\":\"0x%04x\",\"flags_num\":%u,"
+		   "\"oam_code\":\"0x%02x\",\"oam_code_num\":%u,"
+		   "\"oam_code_name\":",
+		   dmac, smac,
+		   (unsigned int)oam->flags, (unsigned int)oam->flags,
+		   (unsigned int)oam->code, (unsigned int)oam->code);
+	sb_put_json_str(sb, epon_oam_code_name(oam->code));
+	if (oam->has_oui) {
+		sb_appendf(sb, ",\"oui\":\"%02x:%02x:%02x\",\"vendor\":\"%s\"",
+			   oam->oui[0], oam->oui[1], oam->oui[2],
+			   oam->is_ctc ? "CTC" : "unknown");
+	}
+	if (oam->has_ext_opcode) {
+		sb_appendf(sb, ",\"ext_opcode\":\"0x%02x\",\"ext_opcode_num\":%u,"
+			   "\"ext_opcode_name\":",
+			   (unsigned int)oam->ext_opcode,
+			   (unsigned int)oam->ext_opcode);
+		sb_put_json_str(sb, ctc_ext_opcode_name(oam->ext_opcode));
+	}
+	sb_puts(sb, ",\"summary\":");
+	sb_put_json_str(sb, oam->summary);
+}
+
+/* Mask bit of the LOID password in the MEs that have one, else 0 */
+static uint16_t omci_loid_pw_bit(uint16_t class_id)
+{
+	switch (class_id) {
+	case 256U:	return 0x0020U;	/* ONU-G attribute 11 */
+	case 65529U:
+	case 65530U:	return 0x2000U;	/* CTC, attribute 3 */
+	default:	return 0U;
+	}
+}
+
+static uint16_t pdu_be16(const uint8_t *p)
+{
+	return (uint16_t)((uint16_t)p[0] << 8 | p[1]);
+}
+
+/*
+ * Where the attribute values start in a captured frame that carries the LOID
+ * password, len for any other frame. Everything from there on has to go, the
+ * MIC too: with the rest of the frame known, a short password can be found
+ * from it.
+ */
+static size_t pdu_secret_off(const uint8_t *p, size_t len)
+{
+	size_t mask_at, val_at;
+	bool ak, ext;
+
+	/* CTC OAM authentication response: LOID, then the password */
+	if (len > 50U && p[0] == 0x01U && p[1] == 0x80U && p[2] == 0xc2U &&
+	    p[12] == 0x88U && p[13] == 0x09U && p[17] == 0xfeU &&
+	    p[21] == 0x05U && p[22] == 0x02U && p[25] == 0x01U)
+		return 50U;
+	if (len < 14U)
+		return len;
+
+	ak = (p[2] & 0x20U) != 0U;
+	ext = p[3] == 0x0bU;
+	switch (p[2] & 0x1fU) {
+	case 14U:	/* MIB upload next: the ME is in the contents */
+		if (!ak)
+			return len;
+		if (!ext)
+			return pdu_be16(&p[12]) & omci_loid_pw_bit(pdu_be16(&p[8])) ?
+			       14U : len;
+		for (size_t o = 10U; o + 8U < len; o += 8U + pdu_be16(&p[o]))
+			if (pdu_be16(&p[o + 6U]) & omci_loid_pw_bit(pdu_be16(&p[o + 2U])))
+				return o + 8U;
+		return len;
+	case 9U:	/* Get response */
+		if (!ak)
+			return len;
+		mask_at = ext ? 11U : 9U;
+		val_at = ext ? 17U : 11U;
+		break;
+	case 8U:	/* Set request */
+	case 17U:	/* attribute value change */
+		if (ak)
+			return len;
+		mask_at = ext ? 10U : 8U;
+		val_at = mask_at + 2U;
+		break;
+	default:
+		return len;
+	}
+	return val_at < len && (pdu_be16(&p[mask_at]) & omci_loid_pw_bit(pdu_be16(&p[4]))) ?
+	       val_at : len;
+}
+
+#define PDU_REDACTED	"***REDACTED***"
+
+/* The first max bytes in hex; out has 2 * max + sizeof(PDU_REDACTED) bytes */
+static void pdu_hex(const struct zte_pon_omci_cap_entry *e, size_t max,
+		    bool redact, char *out)
+{
+	size_t len = e->len < sizeof(e->pdu) ? e->len : sizeof(e->pdu);
+	size_t n = len < max ? len : max;
+	size_t off = redact ? pdu_secret_off(e->pdu, len) : n;
+
+	zte_bytes_to_hex(e->pdu, off < n ? off : n, out, false);
+	if (off < n)
+		memcpy(&out[2U * off], PDU_REDACTED, sizeof(PDU_REDACTED));
+}
+
+static int cmd_omci_dump(const char *dev_path, bool as_json, bool redact)
 {
 	struct zte_pon_omci_cap cap;
 	struct zte_strbuf sb;
@@ -1359,37 +1999,46 @@ static int cmd_omci_dump(const char *dev_path, bool as_json)
 		for (i = 0; i < cap.count && i < ZTE_PON_OMCI_CAP_RING_SIZE; i++) {
 			const struct zte_pon_omci_cap_entry *e = &cap.entries[i];
 			size_t hex_len = e->len < 64U ? e->len : 64U;
-			char hex[132];
-			uint16_t tci = 0, cid = 0, eid = 0;
-			uint8_t mt = 0, act = 0, dev_id = 0;
+			char hex[2U * 64U + sizeof(PDU_REDACTED)];
+			struct decoded_epon_oam oam;
 
-			if (hex_len >= 8U) {
-				tci = (uint16_t)(((uint16_t)e->pdu[0] << 8) | e->pdu[1]);
-				mt = e->pdu[2];
-				act = mt & 0x1fU;
-				dev_id = e->pdu[3];
-				cid = (uint16_t)(((uint16_t)e->pdu[4] << 8) | e->pdu[5]);
-				eid = (uint16_t)(((uint16_t)e->pdu[6] << 8) | e->pdu[7]);
-			}
-			zte_bytes_to_hex(e->pdu, hex_len, hex, false);
+			pdu_hex(e, 64U, redact, hex);
 			if (i > 0)
 				sb_puts(&sb, ",");
 			sb_appendf(&sb,
-				   "{\"mono_ns\":%llu,\"dir\":\"%s\",\"len\":%u,\"mic_ok\":%s,"
-				   "\"tci\":%u,\"dev_id\":\"0x%02x\",\"class_id\":%u,\"me_name\":",
+				   "{\"mono_ns\":%llu,\"dir\":\"%s\",\"len\":%u",
 				   (unsigned long long)e->mono_ns,
 				   e->dir == 1U ? "RX" : "TX",
-				   (unsigned int)e->len,
-				   e->mic_ok ? "true" : "false",
-				   (unsigned int)tci,
-				   (unsigned int)dev_id,
-				   (unsigned int)cid);
-			sb_put_json_str(&sb, zte_omci_me_name(cid));
-			sb_appendf(&sb, ",\"entity_id\":%u,\"action\":%u,\"action_name\":",
-				   (unsigned int)eid, (unsigned int)act);
-			sb_put_json_str(&sb, zte_omci_action_name(act));
-			sb_appendf(&sb, ",\"ak\":%s,\"hex\":",
-				   (mt & 0x20U) ? "true" : "false");
+				   (unsigned int)e->len);
+			if (decode_epon_oam_frame(e->pdu, hex_len, &oam)) {
+				append_epon_oam_json(&sb, &oam);
+			} else {
+				uint16_t tci = 0, cid = 0, eid = 0;
+				uint8_t mt = 0, act = 0, dev_id = 0;
+
+				if (hex_len >= 8U) {
+					tci = (uint16_t)(((uint16_t)e->pdu[0] << 8) | e->pdu[1]);
+					mt = e->pdu[2];
+					act = mt & 0x1fU;
+					dev_id = e->pdu[3];
+					cid = (uint16_t)(((uint16_t)e->pdu[4] << 8) | e->pdu[5]);
+					eid = (uint16_t)(((uint16_t)e->pdu[6] << 8) | e->pdu[7]);
+				}
+				sb_appendf(&sb,
+					   ",\"mic_ok\":%s,\"tci\":%u,"
+					   "\"dev_id\":\"0x%02x\",\"class_id\":%u,\"me_name\":",
+					   e->mic_ok ? "true" : "false",
+					   (unsigned int)tci,
+					   (unsigned int)dev_id,
+					   (unsigned int)cid);
+				sb_put_json_str(&sb, zte_omci_me_name(cid));
+				sb_appendf(&sb, ",\"entity_id\":%u,\"action\":%u,\"action_name\":",
+					   (unsigned int)eid, (unsigned int)act);
+				sb_put_json_str(&sb, zte_omci_action_name(act));
+				sb_appendf(&sb, ",\"ak\":%s",
+					   (mt & 0x20U) ? "true" : "false");
+			}
+			sb_puts(&sb, ",\"hex\":");
 			sb_put_json_str(&sb, hex);
 			sb_puts(&sb, "}");
 		}
@@ -1400,38 +2049,51 @@ static int cmd_omci_dump(const char *dev_path, bool as_json)
 		return 0;
 	}
 
-	printf("=== OMCI Ring Snapshot (captured=%u, showing=%u) ===\n",
+	printf("=== OMCI / EPON OAM Ring Snapshot (captured=%u, showing=%u) ===\n",
 	       (unsigned int)cap.total_captured, (unsigned int)cap.count);
 	for (i = 0; i < cap.count && i < ZTE_PON_OMCI_CAP_RING_SIZE; i++) {
 		const struct zte_pon_omci_cap_entry *e = &cap.entries[i];
-		size_t hex_len = e->len < 24U ? e->len : 24U;
-		char hex[56];
-		uint16_t tci = 0, cid = 0, eid = 0;
-		uint8_t mt = 0, act = 0, dev_id = 0;
+		size_t cap_len = e->len < 64U ? e->len : 64U;
+		char hex[2U * 24U + sizeof(PDU_REDACTED)];
+		struct decoded_epon_oam oam;
 
-		if (e->len >= 8U) {
-			tci = (uint16_t)(((uint16_t)e->pdu[0] << 8) | e->pdu[1]);
-			mt = e->pdu[2];
-			act = mt & 0x1fU;
-			dev_id = e->pdu[3];
-			cid = (uint16_t)(((uint16_t)e->pdu[4] << 8) | e->pdu[5]);
-			eid = (uint16_t)(((uint16_t)e->pdu[6] << 8) | e->pdu[7]);
+		pdu_hex(e, 24U, redact, hex);
+		if (decode_epon_oam_frame(e->pdu, cap_len, &oam)) {
+			printf("[%02u] %9.3fs %-2s len=%-3u OAM 0x8809 flags=%#06x %s %s\n",
+			       (unsigned int)i,
+			       (double)e->mono_ns / 1e9,
+			       e->dir == 1U ? "RX" : "TX",
+			       (unsigned int)e->len,
+			       (unsigned int)oam.flags,
+			       oam.summary,
+			       hex);
+		} else {
+			uint16_t tci = 0, cid = 0, eid = 0;
+			uint8_t mt = 0, act = 0, dev_id = 0;
+
+			if (e->len >= 8U) {
+				tci = (uint16_t)(((uint16_t)e->pdu[0] << 8) | e->pdu[1]);
+				mt = e->pdu[2];
+				act = mt & 0x1fU;
+				dev_id = e->pdu[3];
+				cid = (uint16_t)(((uint16_t)e->pdu[4] << 8) | e->pdu[5]);
+				eid = (uint16_t)(((uint16_t)e->pdu[6] << 8) | e->pdu[7]);
+			}
+			printf("[%02u] %9.3fs %-2s len=%-3u mic=%u TCI=%#06x dev=%#04x %s%s %s(%u):%#06x %s\n",
+			       (unsigned int)i,
+			       (double)e->mono_ns / 1e9,
+			       e->dir == 1U ? "RX" : "TX",
+			       (unsigned int)e->len,
+			       (unsigned int)e->mic_ok,
+			       (unsigned int)tci,
+			       (unsigned int)dev_id,
+			       zte_omci_action_name(act),
+			       (mt & 0x20U) ? "Resp" : "",
+			       zte_omci_me_name(cid),
+			       (unsigned int)cid,
+			       (unsigned int)eid,
+			       hex);
 		}
-		zte_bytes_to_hex(e->pdu, hex_len, hex, false);
-		printf("[%02u] %9.3fs %-2s len=%-3u mic=%u TCI=%#06x dev=%#04x %s%s %s(%u):%#06x %s\n",
-		       (unsigned int)i,
-		       (double)e->mono_ns / 1e9,
-		       e->dir == 1U ? "RX" : "TX",
-		       (unsigned int)e->len,
-		       (unsigned int)e->mic_ok,
-		       (unsigned int)tci,
-		       (unsigned int)dev_id,
-		       zte_omci_action_name(act),
-		       (mt & 0x20U) ? "Resp" : "",
-		       zte_omci_me_name(cid),
-		       (unsigned int)cid,
-		       (unsigned int)eid,
-		       hex);
 	}
 	return 0;
 }
@@ -1466,13 +2128,29 @@ static int cmd_diag_snap(const char *dev_path, const char *out_path)
 	return wr == sizeof(snap) ? 0 : 1;
 }
 
-static int cmd_ddm(const char *pon_cfg_path)
+static int cmd_ddm(const char *dev_path, const char *pon_cfg_path, bool raw_flag)
 {
 	struct zte_uci_cfg ucfg;
+	struct zte_pon_info info;
+	struct pon_sysfs_extra ex;
 	struct pon_optical_telemetry opt;
+	bool have_drv = false, pon_active = false;
+	const char *init_stage;
+	int fd, mode_hint;
 
 	(void)zte_load_uci_cfg(pon_cfg_path, "/etc/config/zte-pon", NULL, &ucfg);
-	read_optical_telemetry(ucfg.i2c_bus, ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
+	memset(&info, 0, sizeof(info));
+	fd = open_pon_rdonly(dev_path, &info);
+	if (fd >= 0) {
+		have_drv = true;
+		close(fd);
+	}
+	load_sysfs_extra(ucfg.netdev, &ex);
+	init_stage = resolve_init_stage(have_drv, &info, &ex);
+	pon_active = pon_driver_is_active(have_drv, &info, init_stage);
+	mode_hint = have_drv ? (int)info.pon_mode : zte_detect_active_pon_mode(pon_cfg_path);
+	read_optical_telemetry(ucfg.i2c_bus, mode_hint, pon_active, raw_flag,
+			       ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
 	zte_secure_zero(&ucfg, sizeof(ucfg));
 	printf("chip=%s\ni2c_bus=%s\na2_page=%s\na2_status=%s\n",
 	       opt.chip, opt.i2c_bus, opt.a2_page, opt.a2_status);
@@ -1483,13 +2161,16 @@ static int cmd_ddm(const char *pon_cfg_path)
 	printf("calib_chip=%s\ncalib_partition=%s\ncalib_status=%s\n"
 	       "calib_source=%s\ncalib_requested_mode=%s\ncalib_mode_fallback=%u\n"
 	       "calib_bytes=%u\ncalib_busy=%u\napd_lut_head=%s\n"
+	       "calibrated=%u\nddm_valid=%u\n"
 	       "ddm_tx_offset=%.2f\nddm_rx_offset=%.2f\n",
 	       opt.calib_chip, opt.calib_part, opt.calib_status,
 	       opt.calib_source,
 	       opt.calib_req_mode[0] ? opt.calib_req_mode : "unknown",
 	       opt.calib_mode_fallback ? 1U : 0U,
 	       (unsigned int)opt.calib_bytes, opt.calib_busy ? 1U : 0U,
-	       opt.apd_lut_head, opt.ddm_tx_offset_db, opt.ddm_rx_offset_db);
+	       opt.apd_lut_head,
+	       opt.calibrated ? 1U : 0U, opt.valid_ddm ? 1U : 0U,
+	       opt.ddm_tx_offset_db, opt.ddm_rx_offset_db);
 	if (opt.valid_ddm) {
 		printf("temp_c=%.2f\nvcc_v=%.3f\ntx_bias_ma=%.2f\n"
 		       "tx_power_dbm=%.2f\nrx_power_dbm=%.2f\n"
@@ -1721,7 +2402,7 @@ static bool mac_in_list(const uint8_t cand[6], const uint8_t list[][6],
 static int cmd_apply_mac(const char *pon_cfg_path, bool refresh, bool boot_only)
 {
 	static const char * const lan_drvs[] = {
-		"zx279133-eth", "zx279133-sg351-ge"
+		"zx279133-eth", "zx279133-ge", "zx279133-sg351-ge"
 	};
 	struct zte_factory_info fac;
 	struct zte_uci_cfg ucfg;
@@ -1734,6 +2415,9 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh, bool boot_only)
 	size_t used_cnt = 0;
 	bool has_base;
 	bool has_miniolt = false;
+	bool has_fttr = false;
+	bool has_companion_lan = false;
+	char companion_conduit[32] = "eth0";
 	char pon_name[32] = { 0 };
 	char lan_names[16][32];
 	char extra_names[8][32];
@@ -1742,6 +2426,29 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh, bool boot_only)
 	int ret, sock, idx, max_lan_idx = 0, extra_cnt = 0, applied = 0, errors = 0;
 	DIR *net_dir;
 	struct dirent *ent;
+
+	{
+		struct stat sb;
+
+		if (stat("/proc/device-tree/soc/ethernet@19000000/zte,companion-lan",
+			 &sb) == 0) {
+			FILE *fp = fopen("/proc/device-tree/soc/ethernet@19000000/label",
+					 "rb");
+
+			has_companion_lan = true;
+			if (fp) {
+				size_t n = fread(companion_conduit, 1,
+						 sizeof(companion_conduit) - 1U, fp);
+
+				fclose(fp);
+				if (n > 0)
+					companion_conduit[n] = '\0';
+				else
+					snprintf(companion_conduit,
+						 sizeof(companion_conduit), "eth0");
+			}
+		}
+	}
 
 	ret = zte_load_factory_info(&fac, refresh);
 	has_base = (ret == 0 && zte_parse_mac_str(fac.mac, base));
@@ -1822,6 +2529,13 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh, bool boot_only)
 					has_miniolt = true;
 					continue;
 				}
+				if (strcmp(ent->d_name, "fttr0") == 0) {
+					has_fttr = true;
+					continue;
+				}
+				if (has_companion_lan &&
+				    strcmp(ent->d_name, companion_conduit) == 0)
+					continue;
 				idx = parse_lan_index(ent->d_name);
 				if (idx >= 1 && idx < 16) {
 					snprintf(lan_names[idx],
@@ -1951,6 +2665,8 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh, bool boot_only)
 				mac[0] = (uint8_t)((mac[0] | 0x02U) & 0xfeU);
 			} while (mac_in_list(mac, used_macs, used_cnt) ||
 				 memcmp(mac, br_mac, sizeof(mac)) == 0);
+			if (used_cnt < sizeof(used_macs) / sizeof(used_macs[0]))
+				memcpy(used_macs[used_cnt++], mac, 6U);
 			ret = set_iface_mac(sock, "mini-olt", mac, &chg);
 			if (ret == 0) {
 				printf(" mini-olt=%02x:%02x:%02x:%02x:%02x:%02x",
@@ -1958,6 +2674,26 @@ static int cmd_apply_mac(const char *pon_cfg_path, bool refresh, bool boot_only)
 				applied++;
 			} else {
 				fprintf(stderr, "\nzte-ponctl: set mini-olt MAC failed: %s\n",
+					strerror(-ret));
+			}
+		}
+		if (has_fttr) {
+			bool chg = false;
+
+			do {
+				mac_add_offset(base, br_off++, mac);
+				mac[0] = (uint8_t)((mac[0] | 0x02U) & 0xfeU);
+			} while (mac_in_list(mac, used_macs, used_cnt) ||
+				 memcmp(mac, br_mac, sizeof(mac)) == 0);
+			if (used_cnt < sizeof(used_macs) / sizeof(used_macs[0]))
+				memcpy(used_macs[used_cnt++], mac, 6U);
+			ret = set_iface_mac(sock, "fttr0", mac, &chg);
+			if (ret == 0) {
+				printf(" fttr0=%02x:%02x:%02x:%02x:%02x:%02x",
+				       mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+				applied++;
+			} else {
+				fprintf(stderr, "\nzte-ponctl: set fttr0 MAC failed: %s\n",
 					strerror(-ret));
 			}
 		}
@@ -2096,8 +2832,8 @@ static void persist_uci_netdev_mac(const char *ifname, const char *norm_mac)
 					else if (!strcmp(cur_type, "interface") &&
 						 !strcmp(cur_dev, ifname) && nif < 8U)
 						snprintf(if_secs[nif++], sizeof(if_secs[0]), "%s", cur_sec);
-					snprintf(cur_sec, sizeof(cur_sec), "%s", lhs);
-					snprintf(cur_type, sizeof(cur_type), "%s", rhs);
+					snprintf(cur_sec, sizeof(cur_sec), "%.63s", lhs);
+					snprintf(cur_type, sizeof(cur_type), "%.31s", rhs);
 					cur_name[0] = '\0';
 					cur_dev[0] = '\0';
 				} else if (cur_sec[0] != '\0') {
@@ -2106,7 +2842,7 @@ static void persist_uci_netdev_mac(const char *ifname, const char *norm_mac)
 					*dot = '\0';
 					if (!strcmp(lhs, cur_sec)) {
 						if (!strcmp(opt, "name"))
-							snprintf(cur_name, sizeof(cur_name), "%s", rhs);
+							snprintf(cur_name, sizeof(cur_name), "%.63s", rhs);
 						else if (!strcmp(opt, "device") ||
 							 (!strcmp(opt, "ifname") && !cur_dev[0])) {
 							size_t ti = 0;
@@ -2137,13 +2873,13 @@ static void persist_uci_netdev_mac(const char *ifname, const char *norm_mac)
 			for (i = 0; i + 1U < ndev; i++) {
 				char *del_argv[] = { "uci", "-q", "delete", expr, NULL };
 
-				snprintf(expr, sizeof(expr), "network.%s.macaddr", dev_secs[i]);
+				snprintf(expr, sizeof(expr), "network.%.63s.macaddr", dev_secs[i]);
 				(void)run_uci_cmd(del_argv);
 			}
 			{
 				char *set_argv[] = { "uci", "-q", "set", expr, NULL };
 
-				snprintf(expr, sizeof(expr), "network.%s.macaddr=%s",
+				snprintf(expr, sizeof(expr), "network.%.63s.macaddr=%.31s",
 					 dev_secs[ndev - 1U], norm_mac);
 				(void)run_uci_cmd(set_argv);
 			}
@@ -2162,7 +2898,7 @@ static void persist_uci_netdev_mac(const char *ifname, const char *norm_mac)
 		for (i = 0; i < ndev; i++) {
 			char *del_argv[] = { "uci", "-q", "delete", expr, NULL };
 
-			snprintf(expr, sizeof(expr), "network.%s.macaddr", dev_secs[i]);
+			snprintf(expr, sizeof(expr), "network.%.63s.macaddr", dev_secs[i]);
 			(void)run_uci_cmd(del_argv);
 		}
 	}
@@ -2170,7 +2906,7 @@ static void persist_uci_netdev_mac(const char *ifname, const char *norm_mac)
 	for (i = 0; i < nif; i++) {
 		char *del_argv[] = { "uci", "-q", "delete", expr, NULL };
 
-		snprintf(expr, sizeof(expr), "network.%s.macaddr", if_secs[i]);
+		snprintf(expr, sizeof(expr), "network.%.63s.macaddr", if_secs[i]);
 		(void)run_uci_cmd(del_argv);
 	}
 
@@ -2380,6 +3116,38 @@ static int cmd_cred_update(const char *dev_path, const char *pon_cfg_path,
 	return rc;
 }
 
+static int cmd_peers(const char *dev_path, const char *action, bool as_json)
+{
+	const char *why;
+	int fd, err;
+
+	if (action && strcmp(action, "clear") != 0) {
+		fprintf(stderr, "zte-ponctl: unknown peers action '%s'\n", action);
+		return 1;
+	}
+	fd = open_pon_rdonly(dev_path, NULL);
+	err = fd;
+	if (fd >= 0) {
+		err = action ? zte_peers_clear(fd) : zte_peers_show(fd, as_json);
+		close(fd);
+	}
+	if (err >= 0)
+		return 0;
+
+	if (err == -ENOTTY)
+		why = "not supported by the running kernel driver";
+	else if (err == -EOPNOTSUPP)
+		why = "not available in EPON modes";
+	else
+		why = strerror(-err);
+	if (as_json && !action) {
+		printf("{\"supported\":false,\"error\":\"%s\"}\n", why);
+		return 0;
+	}
+	fprintf(stderr, "zte-ponctl: ONU list: %s\n", why);
+	return 1;
+}
+
 static int cmd_watch(const char *dev_path, int secs)
 {
 	int s;
@@ -2410,945 +3178,39 @@ static int cmd_watch(const char *dev_path, int secs)
 	return 0;
 }
 
-static uint32_t ieee_crc32_le(const uint8_t *buf, size_t len)
+static int cmd_calibrate_bin(const char *blob_path, int bus, bool force)
 {
-	uint32_t crc = 0xffffffffU;
-	size_t i;
-	int b;
-
-	for (i = 0; i < len; i++) {
-		crc ^= (uint32_t)buf[i];
-		for (b = 0; b < 8; b++)
-			crc = (crc & 1U) ? ((crc >> 1) ^ 0xedb88320U) : (crc >> 1);
-	}
-	return ~crc;
-}
-
-/*
- * Exact GN28L96.ko (f7005mv3/rootfs/kmodule/GN28L96.ko .rodata+0x010..0x390)
- * per-page write predicates (true = write byte, false = skip read-only/live):
- *  - A2_lower_mask   (Page 0x00, 0x00..0x7f): 104 B
- *  - A2_upper_mask   (Page 0x00, 0x80..0xff): 124 B
- *  - A2_table80_mask (Page 0x80, 0x80..0xff): 128 B (+ 0xa1 = 0x00)
- *  - A2_table81_mask (Page 0x81, 0x80..0xff): 113 B
- *  - A2_table82_mask (Page 0x82, 0x80..0xff): 128 B
- *  - A2_table83_mask (Page 0x83, 0x80..0xff):  96 B (odd 0x81..0xbf + 0xc0..0xff)
- *  - A2_table84_mask (Page 0x84, 0x80..0xff):  64 B (even 0x80..0xfe, >> 2)
- *  - A2_table85_mask (Page 0x85, 0x80..0xff):  64 B (even 0x80..0xbe, even 0xc0..0xfe >> 1)
- *  - A2_table86_mask (Page 0x86, 0x80..0xff):  32 B (even 0x80..0xbe, >> 5)
- */
-static bool gn28l96_lower_writable(uint8_t reg)
-{
-	if (reg >= 0x80U)
-		return false;
-	if ((reg >= 0x5cU && reg <= 0x5eU) ||
-	    (reg >= 0x60U && reg <= 0x6dU) ||
-	    reg == 0x72U || reg == 0x77U || reg >= 0x7bU)
-		return false;
-	return true;
-}
-
-static bool gn28l96_upper_writable(uint8_t reg)
-{
-	return reg >= 0x80U &&
-	       reg != 0xfaU && reg != 0xfbU &&
-	       reg != 0xfeU && reg != 0xffU;
-}
-
-static bool gn28l96_page81_writable(uint8_t reg)
-{
-	if (reg < 0x84U)
-		return false;
-	if (reg == 0x88U ||
-	    (reg >= 0x95U && reg <= 0x97U) ||
-	    reg == 0xb8U ||
-	    reg == 0xf6U || reg == 0xf7U ||
-	    reg == 0xfaU || reg == 0xfbU ||
-	    reg == 0xfeU || reg == 0xffU)
-		return false;
-	return true;
-}
-
-static unsigned int gn28l96_count_a2_writes(void)
-{
-	unsigned int n = 128U + 96U + 64U + 64U + 32U + 128U + 1U;
-	int r;
-
-	for (r = 0x00; r <= 0x7f; r++)
-		if (gn28l96_lower_writable((uint8_t)r))
-			n++;
-	for (r = 0x80; r <= 0xff; r++) {
-		if (gn28l96_page81_writable((uint8_t)r))
-			n++;
-		if (gn28l96_upper_writable((uint8_t)r))
-			n++;
-	}
-	return n;
-}
-
-/*
- * Exact GN28L95.ko (g7615-ct/kmodule/GN28L95.ko .rodata+0x1c8 & +0x2d8)
- * non-zero write masks for init_GN25L95() @ 0x24f8:
- *  - Tables 4, 5, 6 (128 B each), 7 (64 odd B), 8 (64 odd B), 9 (6 B),
- *    10 (32 odd B at 0xc1..0xff)
- *  - A2 Lower (Page 0x02, 0x00..0x7f, 104 B; saves/clears/restores 0xc4,
- *    masks reg 0x6e with 0x40)
- *  - A2 Table 2 (Page 0x02, 0x80..0xff, 102 B)
- *  - Commit: 0x51:0x94 = 0x45, 200 ms 0x6e BIT(6) pulse, Page 0x02 0x88 = 0x6a.
- * Total A2 writes (excluding optional A0 EEPROM): 756 B.
- */
-static const uint8_t gn28l95_a2_lower_mask[128] = {
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0xff,
-	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x6b,
-	0xff, 0xc0, 0xf0, 0xff, 0xff, 0xc0, 0x00, 0x00,
-	0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00,
-};
-
-static const uint8_t gn28l95_table2_mask[128] = {
-	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0x00, 0xff, 0x1f, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xc0,
-	0xff, 0xc0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0xff,
-	0xff, 0xff, 0x0f, 0xff, 0xff, 0xff, 0xff, 0x7f,
-	0xff, 0xff, 0xff, 0xff, 0x80, 0xff, 0x0f, 0x0f,
-	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0xff, 0x00, 0x8d, 0xff, 0xff, 0xff, 0xff, 0xe7,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff,
-};
-
-static bool str_contains_ci(const char *hay, const char *needle)
-{
-	size_t nlen;
-
-	if (!hay || !needle || !*needle)
-		return false;
-	nlen = strlen(needle);
-	for (; *hay; hay++) {
-		size_t i;
-
-		for (i = 0; i < nlen; i++) {
-			unsigned char a = (unsigned char)hay[i];
-			unsigned char b = (unsigned char)needle[i];
-
-			if (!a || tolower(a) != tolower(b))
-				break;
-		}
-		if (i == nlen)
-			return true;
-	}
-	return false;
-}
-
-static bool is_gn28l95_blob(const char *blob_path, const uint8_t blob[1024])
-{
-	const char *base = strrchr(blob_path, '/');
-
-	base = base ? (base + 1) : blob_path;
-	if (str_contains_ci(base, "gn28l95") ||
-	    str_contains_ci(base, "gn25l95"))
-		return true;
-	if (memcmp(&blob[0x28], "GN28L95", 7U) == 0 ||
-	    memcmp(&blob[0x28], "GN25L95", 7U) == 0)
-		return true;
-	return false;
-}
-
-static unsigned int gn28l95_count_a2_writes(void)
-{
-	unsigned int n = 128U + 128U + 128U + 64U + 64U + 6U + 32U;
-	int i;
-
-	for (i = 0; i < 128; i++) {
-		if (gn28l95_a2_lower_mask[i])
-			n++;
-		if (gn28l95_table2_mask[i])
-			n++;
-	}
-	return n;
-}
-
-#ifdef __linux__
-static int i2c_write_delay(int fd, uint16_t addr, uint8_t *buf, uint16_t len,
-			   useconds_t delay_us)
-{
-	struct i2c_msg msg = {
-		.addr = addr,
-		.flags = 0,
-		.len = len,
-		.buf = buf,
-	};
-	struct i2c_rdwr_ioctl_data rdwr = {
-		.msgs = &msg,
-		.nmsgs = 1,
-	};
-	int attempt;
-
-	for (attempt = 0; attempt < 3; attempt++) {
-		if (ioctl(fd, I2C_RDWR, &rdwr) >= 0) {
-			if (delay_us > 0)
-				usleep(delay_us);
-			return 0;
-		}
-		usleep(1000);
-	}
-	return -errno;
-}
-
-static int i2c_write_reg_delay(int fd, uint16_t addr, uint8_t reg,
-			       uint8_t val, useconds_t delay_us)
-{
-	uint8_t buf[] = { reg, val };
-
-	return i2c_write_delay(fd, addr, buf, sizeof(buf), delay_us);
-}
-
-static int gn28l96_select_page(int fd, uint8_t page, useconds_t settle_us)
-{
-	return i2c_write_reg_delay(fd, 0x51U, 0x7fU, page, settle_us);
-}
-
-static bool gn28l96_detect_chip_name(int fd, char *out, size_t out_sz,
-				    uint8_t *saved_page)
-{
-	uint8_t raw[8] = { 0 };
-	size_t i, pos = 0;
-	int ret, restore_ret;
-
-	snprintf(out, out_sz, "GN28L96");
-	if (i2c_reg_read(fd, 0x51U, 0x7fU, saved_page, 1U) != 0)
-		return false;
-	ret = gn28l96_select_page(fd, 0xffU, 5000U);
-	if (!ret)
-		ret = i2c_reg_read(fd, 0x51U, 0x80U, raw, 7U);
-	restore_ret = gn28l96_select_page(fd, *saved_page, 5000U);
-	if (ret || restore_ret)
-		return false;
-
-	for (i = 0; i < 7U && pos + 1U < out_sz; i++) {
-		if (raw[i] >= 0x21U && raw[i] <= 0x7eU)
-			out[pos++] = (char)raw[i];
-	}
-	if (pos != 7U) {
-		snprintf(out, out_sz, "GN28L96");
-		return false;
-	}
-	out[pos] = '\0';
-	return true;
-}
-
-static bool gn28l97_luts_match(int fd, const uint8_t blob[1024])
-{
-	uint8_t bias[8], apd[4];
-
-	return gn28l96_select_page(fd, 0x82U, 5000U) == 0 &&
-	       i2c_reg_read(fd, 0x51U, 0x80U, bias, sizeof(bias)) == 0 &&
-	       memcmp(bias, blob + 0x300, sizeof(bias)) == 0 &&
-	       gn28l96_select_page(fd, 0x83U, 5000U) == 0 &&
-	       i2c_reg_read(fd, 0x51U, 0xc0U, apd, sizeof(apd)) == 0 &&
-	       memcmp(apd, blob + 0x3c0, sizeof(apd)) == 0;
-}
-
-static bool gn28l96_blob_matches(int fd, const uint8_t blob[1024])
-{
-	uint8_t p80[48], p81[9], a2_60[10];
-
-	if (!gn28l97_luts_match(fd, blob))
-		return false;
-	/*
-	 * On GN28L97, Page 0x80 0x8e..0x99 hold live closed-loop DAC values
-	 * (e.g. 0x92..0x93), 0xa1 is forced to 0x00 by OEM init_GN25L95, and
-	 * 0xa6 reports live RX_LOS status (0x00 lit vs 0x01 dark). Compare
-	 * only the static configuration slices so calibrated chips do not
-	 * falsely mismatch and re-flash on every check.
-	 */
-	if (gn28l96_select_page(fd, 0x80U, 5000U) != 0 ||
-	    i2c_reg_read(fd, 0x51U, 0x80U, p80, sizeof(p80)) != 0 ||
-	    memcmp(p80 + 0x00, blob + 0x200, 14U) != 0 ||
-	    memcmp(p80 + 0x1a, blob + 0x21a, 7U) != 0 ||
-	    memcmp(p80 + 0x22, blob + 0x222, 4U) != 0 ||
-	    memcmp(p80 + 0x27, blob + 0x227, 9U) != 0)
-		return false;
-	if (gn28l96_select_page(fd, 0x81U, 5000U) != 0 ||
-	    i2c_reg_read(fd, 0x51U, 0x8cU, p81, sizeof(p81)) != 0 ||
-	    memcmp(p81, blob + 0x28c, sizeof(p81)) != 0)
-		return false;
-	if (gn28l96_select_page(fd, 0x00U, 5000U) != 0 ||
-	    i2c_reg_read(fd, 0x51U, 0x60U, a2_60, sizeof(a2_60)) != 0)
-		return false;
-	/* Reject dark-TX (-40 dBm / 0x0000) or dead Temp/Vcc even if marker==0x6a */
-	if ((a2_60[0] | a2_60[1] | a2_60[2] | a2_60[3]) == 0U ||
-	    (a2_60[6] | a2_60[7]) == 0U)
-		return false;
-	return true;
-}
-#endif
-
-/*
- * Program F7005MV3 / homologous Semtech GN28L96 / GN28L97 / GN25L95 binary
- * BOSA calibration image per OEM GN28L96.ko (init_GN25L95 @ 0x149c):
- *  - Accepts 1,028 B (1,024 B payload + IEEE 802.3 CRC32_LE) or 1,024 B
- *    default fallback (bobdefault_*.bin / BOB_GN28L96_*.bin).
- *  - Tolerates 0x50 NACK on EEPROM-less GN28L96/GN28L97 BOSAs.
- *  - Unpacks Pages 0x82..0x86 LUTs, A2 Lower, Page 0x81, Page 0x80 (+0xa1=0),
- *    and Page 0x00 Upper in exact OEM sequence with 200 ms 0x6e BIT(6) pulse,
- *    0x81:0x88=0x6a calibration marker, and 0x81:0x8d=0x01 MCU enable.
- */
-static void fill_bin_calib_res(struct zte_pon_bin_calib_res *res,
-			       const char *chip, bool already, uint32_t wrote,
-			       const uint8_t apd_head[4],
-			       const uint8_t a2_60[10])
-{
-	if (!res)
-		return;
-	memset(res, 0, sizeof(*res));
-	snprintf(res->chip, sizeof(res->chip), "%s",
-		 chip && *chip ? chip : "GN28L96");
-	res->already_calibrated = already;
-	res->wrote = wrote;
-	if (apd_head)
-		memcpy(res->apd_head, apd_head, 4U);
-	if (a2_60)
-		memcpy(res->a2_60, a2_60, 10U);
-}
-
-static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
-				struct zte_pon_bin_calib_res *res_out)
-{
-	uint8_t blob[1029];
-	uint32_t expected_crc = 0, actual_crc;
-	bool gn28l97_blob;
-	FILE *fp;
-	size_t nread;
-
-	if (res_out)
-		memset(res_out, 0, sizeof(*res_out));
+	char bus_buf[16];
+	char *argv[7];
+	int n = 0;
+	pid_t pid;
+	int st = 0;
 
 	if (!blob_path || !*blob_path) {
 		fprintf(stderr, "zte-ponctl: calibrate-bin requires <blob_path> [bus]\n");
 		return 1;
 	}
-	if (bus < 0)
-		bus = zte_find_pon_i2c_bus();
-	if (bus < 0)
-		bus = 0;
+	argv[n++] = "zte-pon-calibrate";
+	argv[n++] = "--bin";
+	if (force)
+		argv[n++] = "--force";
+	argv[n++] = (char *)blob_path;
+	if (bus >= 0) {
+		snprintf(bus_buf, sizeof(bus_buf), "%d", bus);
+		argv[n++] = bus_buf;
+	}
+	argv[n] = NULL;
 
-	fp = fopen(blob_path, "rb");
-	if (!fp) {
-		fprintf(stderr, "zte-ponctl: cannot open %s: %s\n",
-			blob_path, strerror(errno));
+	pid = fork();
+	if (pid < 0)
 		return 1;
+	if (pid == 0) {
+		execv("/usr/sbin/zte-pon-calibrate", argv);
+		_exit(127);
 	}
-	nread = fread(blob, 1, sizeof(blob), fp);
-	fclose(fp);
-	if (nread != 1028U && nread != 1024U) {
-		fprintf(stderr,
-			"zte-ponctl: invalid BOSA blob size %zu (expected 1028 or 1024)\n",
-			nread);
+	if (waitpid(pid, &st, 0) < 0)
 		return 1;
-	}
-
-	actual_crc = ieee_crc32_le(blob, 1024U);
-	gn28l97_blob = memcmp(blob + 0x28, "GN28L97", 7U) == 0;
-	if (nread == 1028U) {
-		expected_crc = (uint32_t)blob[1024] |
-			       ((uint32_t)blob[1025] << 8) |
-			       ((uint32_t)blob[1026] << 16) |
-			       ((uint32_t)blob[1027] << 24);
-		if (actual_crc != expected_crc) {
-			fprintf(stderr,
-				"zte-ponctl: BOSA blob CRC32 mismatch (got 0x%08x, expected 0x%08x)\n",
-				actual_crc, expected_crc);
-			return 1;
-		}
-	}
-	if (gn28l97_blob && res_out)
-		snprintf(res_out->chip, sizeof(res_out->chip), "GN28L97");
-
-	if (!gn28l97_blob && is_gn28l95_blob(blob_path, blob)) {
-#ifdef __linux__
-		char i2c_dev[32];
-		int fd, ret = 0, r;
-		unsigned int wrote = 0;
-		bool a0_present = false;
-		uint8_t marker = 0, probe_a0 = 0, saved_c4 = 0;
-		uint8_t a2_60[10] = { 0 };
-		uint8_t apd_head[4] = { 0 };
-
-		snprintf(i2c_dev, sizeof(i2c_dev), "/dev/i2c-%d", bus);
-		fd = open(i2c_dev, O_RDWR | O_CLOEXEC);
-		if (fd < 0) {
-			fprintf(stderr, "zte-ponctl: open %s failed: %s\n",
-				i2c_dev, strerror(errno));
-			return 1;
-		}
-
-		/* Unlock GN28L95 password registers (0x7b..0x7e = 0xff) */
-		for (r = 0x7b; r <= 0x7e && !ret; r++)
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)r,
-						  0xffU, 3000U);
-
-		/*
-		 * Mode-aware idempotency guard: Page 0x02 reg 0x88 == 0x6a AND
-		 * burst-mode driver regs 0x8c..0x99 match the target GPON/EPON blob
-		 * (all GN28L95 GPON vs EPON factory pairs differ across 0x8c..0x99).
-		 */
-		if (!ret && !force &&
-		    gn28l96_select_page(fd, 0x02U, 5000U) == 0 &&
-		    i2c_reg_read(fd, 0x51U, 0x88U, &marker, 1U) == 0 &&
-		    marker == 0x6aU) {
-			uint8_t mode_sig[14] = { 0 };
-			bool mode_matches = false;
-
-			if (i2c_reg_read(fd, 0x51U, 0x8cU, mode_sig,
-					 sizeof(mode_sig)) == 0) {
-				mode_matches = true;
-				for (r = 0x0c; r <= 0x19; r++) {
-					uint8_t m = gn28l95_table2_mask[r];
-
-					if (m && ((mode_sig[r - 0x0c] & m) !=
-						  (blob[0x200 + r] & m))) {
-						mode_matches = false;
-						break;
-					}
-				}
-			}
-			if (mode_matches) {
-				if (gn28l96_select_page(fd, 0x06U, 5000U) == 0)
-					(void)i2c_reg_read(fd, 0x51U, 0xc0U,
-							   apd_head, sizeof(apd_head));
-				(void)gn28l96_select_page(fd, 0x02U, 5000U);
-				(void)i2c_reg_read(fd, 0x51U, 0x60U, a2_60, sizeof(a2_60));
-				close(fd);
-				fill_bin_calib_res(res_out, "GN28L95", true,
-						   gn28l95_count_a2_writes(),
-						   apd_head, a2_60);
-				printf("calib_status=already_calibrated\ncalib_bus=%d\n"
-				       "calib_chip=GN28L95\ncalib_crc32=0x%08x\ncalib_bytes=%u\n"
-				       "apd_lut_head=0x%02x 0x%02x 0x%02x 0x%02x\n"
-				       "calib_a2_60=0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x\n",
-				       bus, actual_crc, gn28l95_count_a2_writes(),
-				       apd_head[0], apd_head[1], apd_head[2], apd_head[3],
-				       a2_60[0], a2_60[1], a2_60[2], a2_60[3], a2_60[4],
-				       a2_60[5], a2_60[6], a2_60[7], a2_60[8], a2_60[9]);
-				return 0;
-			}
-		}
-
-		/* 1. Optional A0h (0x50:0x00..0xff); skip NACK on EEPROM-less BOSA */
-		if (!ret && i2c_reg_read(fd, 0x50U, 0x00U, &probe_a0, 1U) == 0) {
-			a0_present = true;
-			for (r = 0; r < 256 && !ret; r++) {
-				ret = i2c_write_reg_delay(fd, 0x50U, (uint8_t)r,
-							  blob[r], 10000U);
-				if (!ret)
-					wrote++;
-			}
-		}
-
-		/* 2. Table 0x04 (128 B <- blob[0x280..0x2ff], all 0xff) */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x04U, 5000U);
-		for (r = 0; r < 128 && !ret; r++) {
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)(0x80 + r),
-						  blob[0x280 + r], 3000U);
-			if (!ret)
-				wrote++;
-		}
-
-		/* 3. Table 0x05 (128 B <- blob[0x300..0x37f], mask {ff,c0} all non-zero) */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x05U, 5000U);
-		for (r = 0; r < 128 && !ret; r++) {
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)(0x80 + r),
-						  blob[0x300 + r], 3000U);
-			if (!ret)
-				wrote++;
-		}
-
-		/* 4. Table 0x06 (128 B <- blob[0x380..0x3ff], all non-zero) */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x06U, 5000U);
-		for (r = 0; r < 128 && !ret; r++) {
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)(0x80 + r),
-						  blob[0x380 + r], 3000U);
-			if (!ret)
-				wrote++;
-		}
-		if (!ret)
-			(void)i2c_reg_read(fd, 0x51U, 0xc0U,
-					   apd_head, sizeof(apd_head));
-
-		/* 5. Table 0x07 (64 odd B <- blob[0x300 + r], mask {00,3f}) */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x07U, 5000U);
-		for (r = 1; r < 128 && !ret; r += 2) {
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)(0x80 + r),
-						  blob[0x300 + r], 3000U);
-			if (!ret)
-				wrote++;
-		}
-
-		/* 6. Table 0x08 (64 odd B <- blob[0x280 + r], mask {00,3f}) */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x08U, 5000U);
-		for (r = 1; r < 128 && !ret; r += 2) {
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)(0x80 + r),
-						  blob[0x280 + r], 3000U);
-			if (!ret)
-				wrote++;
-		}
-
-		/* 7. Table 0x09 (6 B <- blob[0x238..0x23d]) */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x09U, 5000U);
-		for (r = 0; r < 6 && !ret; r++) {
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)(0x80 + r),
-						  blob[0x238 + r], 3000U);
-			if (!ret)
-				wrote++;
-		}
-
-		/* 8. Table 0x0a (32 odd B at 0xc1..0xff <- blob[0x380 + r]) */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x0aU, 5000U);
-		for (r = 65; r < 128 && !ret; r += 2) {
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)(0x80 + r),
-						  blob[0x380 + r], 3000U);
-			if (!ret)
-				wrote++;
-		}
-
-		/* 9. A2 Lower (Page 0x02, save/clear/restore 0xc4, 104 B) */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x02U, 5000U);
-		if (!ret) {
-			(void)i2c_reg_read(fd, 0x51U, 0xc4U, &saved_c4, 1U);
-			usleep(5000U);
-			ret = i2c_write_reg_delay(fd, 0x51U, 0xc4U, 0x00U, 3000U);
-		}
-		for (r = 0x00; r <= 0x7f && !ret; r++) {
-			uint8_t v = blob[0x100 + r];
-
-			if (!gn28l95_a2_lower_mask[r])
-				continue;
-			if (r == 0x6e)
-				v &= 0x40U;
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)r, v, 3000U);
-			if (!ret)
-				wrote++;
-		}
-		if (!ret)
-			ret = i2c_write_reg_delay(fd, 0x51U, 0xc4U, saved_c4, 3000U);
-
-		/* 10. Table 0x02 (Page 0x02, 0x80..0xff <- blob[0x200..0x27f], 102 B) */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x02U, 5000U);
-		for (r = 0; r < 128 && !ret; r++) {
-			if (!gn28l95_table2_mask[r])
-				continue;
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)(0x80 + r),
-						  blob[0x200 + r], 3000U);
-			if (!ret)
-				wrote++;
-		}
-
-		/* 11. OEM post-calibration commit: 0x94=0x45, 200 ms 0x6e BIT(6), 0x02:0x88=0x6a */
-		if (!ret)
-			ret = i2c_write_reg_delay(fd, 0x51U, 0x94U, 0x45U, 3000U);
-		if (!ret) {
-			uint8_t cur6e = 0;
-
-			(void)i2c_reg_read(fd, 0x51U, 0x6eU, &cur6e, 1U);
-			ret = i2c_write_reg_delay(fd, 0x51U, 0x6eU,
-						  (uint8_t)(cur6e | 0x40U), 3000U);
-			if (!ret) {
-				usleep(200000U);
-				ret = i2c_write_reg_delay(fd, 0x51U, 0x6eU,
-							  (uint8_t)(cur6e & ~0x40U),
-							  3000U);
-			}
-		}
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x02U, 5000U);
-		if (!ret)
-			ret = i2c_write_reg_delay(fd, 0x51U, 0x88U, 0x6aU, 50000U);
-		if (!ret)
-			(void)i2c_reg_read(fd, 0x51U, 0x60U, a2_60, sizeof(a2_60));
-
-		close(fd);
-		if (ret) {
-			fprintf(stderr, "zte-ponctl: GN28L95 binary I2C write failed: %s\n",
-				strerror(-ret));
-			return 1;
-		}
-
-		fill_bin_calib_res(res_out, "GN28L95", false, wrote,
-				   apd_head, a2_60);
-		printf("calib_status=applied\ncalib_bus=%d\ncalib_chip=GN28L95\n"
-		       "calib_a0_eeprom=%u\ncalib_crc32=0x%08x\ncalib_bytes=%u\n"
-		       "apd_lut_head=0x%02x 0x%02x 0x%02x 0x%02x\n"
-		       "calib_a2_60=0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x\n",
-		       bus, a0_present ? 1U : 0U, actual_crc, wrote,
-		       apd_head[0], apd_head[1], apd_head[2], apd_head[3],
-		       a2_60[0], a2_60[1], a2_60[2], a2_60[3], a2_60[4],
-		       a2_60[5], a2_60[6], a2_60[7], a2_60[8], a2_60[9]);
-		return 0;
-#else
-		(void)force;
-		fill_bin_calib_res(res_out, "GN28L95", false,
-				   gn28l95_count_a2_writes(),
-				   &blob[0x3c0], NULL);
-		printf("calib_status=verified-host\ncalib_bus=%d\ncalib_chip=GN28L95\n"
-		       "calib_crc32=0x%08x\ncalib_bytes=%u\n"
-		       "apd_lut_head=0x%02x 0x%02x 0x%02x 0x%02x\n",
-		       bus, actual_crc, gn28l95_count_a2_writes(),
-		       blob[0x3c0], blob[0x3c1], blob[0x3c2], blob[0x3c3]);
-		return 0;
-#endif
-	}
-
-#ifdef __linux__
-	{
-		static const uint8_t unlock_seq[5] = {
-			0x5dU, 0x2cU, 0x6aU, 0xc9U, 0x8bU,
-		};
-		char i2c_dev[32], chip_name[16];
-		int fd, ret = 0, r;
-		unsigned int wrote = 0;
-		bool a0_present = false;
-		uint8_t marker = 0, probe_a0 = 0;
-		uint8_t saved_page;
-		uint8_t a2_60[10] = { 0 };
-		uint8_t apd_head[4] = { 0 };
-
-		snprintf(i2c_dev, sizeof(i2c_dev), "/dev/i2c-%d", bus);
-		fd = open(i2c_dev, O_RDWR | O_CLOEXEC);
-		if (fd < 0) {
-			fprintf(stderr, "zte-ponctl: open %s failed: %s\n",
-				i2c_dev, strerror(errno));
-			return 1;
-		}
-
-		bool chip_detected = gn28l96_detect_chip_name(fd, chip_name,
-							   sizeof(chip_name),
-							   &saved_page);
-		bool is_gn28l97 = gn28l97_blob ||
-				  (chip_detected && strcmp(chip_name, "GN28L97") == 0);
-		if (gn28l97_blob && (!chip_detected || strcmp(chip_name, "GN28L97"))) {
-			fprintf(stderr, "zte-ponctl: cannot verify GN28L97 optical chip on %s\n",
-				i2c_dev);
-			close(fd);
-			return 1;
-		}
-		/*
-		 * Mode- & dark-TX-aware idempotency guard for GN28L96 & GN28L97:
-		 * Require Page 0x81 reg 0x88 == 0x6a AND matching Bias/APD/Page80/Page81
-		 * target GPON/EPON parameters AND non-zero TX power (A2h 0x66..0x67).
-		 */
-		if (!force &&
-		    gn28l96_select_page(fd, 0x81U, 5000U) == 0 &&
-		    i2c_reg_read(fd, 0x51U, 0x88U, &marker, 1U) == 0 &&
-		    marker == 0x6aU && gn28l96_blob_matches(fd, blob) &&
-		    gn28l96_select_page(fd, 0x81U, 5000U) == 0 &&
-		    i2c_write_reg_delay(fd, 0x51U, 0x8dU, 0x01U, 10000U) == 0) {
-			if (gn28l96_select_page(fd, 0x83U, 5000U) == 0)
-				(void)i2c_reg_read(fd, 0x51U, 0xc0U,
-						   apd_head, sizeof(apd_head));
-			(void)gn28l96_select_page(fd, 0x00U, 5000U);
-			(void)i2c_reg_read(fd, 0x51U, 0x60U, a2_60, sizeof(a2_60));
-			close(fd);
-			fill_bin_calib_res(res_out, chip_name, true,
-					   gn28l96_count_a2_writes(),
-					   apd_head, a2_60);
-			printf("calib_status=already_calibrated\ncalib_bus=%d\n"
-			       "calib_chip=%s\ncalib_crc32=0x%08x\ncalib_bytes=%u\n"
-			       "apd_lut_head=0x%02x 0x%02x 0x%02x 0x%02x\n"
-			       "calib_a2_60=0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x\n",
-			       bus, chip_name, actual_crc,
-			       gn28l96_count_a2_writes(),
-			       apd_head[0], apd_head[1], apd_head[2], apd_head[3],
-			       a2_60[0], a2_60[1], a2_60[2], a2_60[3], a2_60[4],
-			       a2_60[5], a2_60[6], a2_60[7], a2_60[8], a2_60[9]);
-			return 0;
-		}
-
-		/* 1. GN28L97 accepts the four password bytes in a single write. */
-		if (is_gn28l97) {
-			uint8_t password[] = { 0x7bU, 0xffU, 0xffU, 0xffU, 0xffU };
-
-			ret = i2c_write_delay(fd, 0x51U, password, sizeof(password), 200000U);
-		} else {
-			for (r = 0; r < 5 && !ret; r++)
-				ret = i2c_write_reg_delay(fd, 0x51U,
-							  (uint8_t)(0x7bU + r),
-							  unlock_seq[r], 3000U);
-			if (!ret)
-				usleep(200000U);
-		}
-		/*
-		 * OEM GN28L96.ko:bob_init clears Page 0x81 reg 0x8d (EEPROM_CTRL_1)
-		 * to 0 before modifying calibrated pages and re-enables 0x8d=0x01
-		 * only at final commit. Ensure warm --force re-calibration starts
-		 * with 0x8d=0x00.
-		 */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x81U, 5000U);
-		if (!ret)
-			ret = i2c_write_reg_delay(fd, 0x51U, 0x8dU, 0x00U, 10000U);
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x00U, 5000U);
-
-		/* 2. A0h (0x50:0x00..0xff): probe first; skip NACK on EEPROM-less BOSA */
-		if (!ret && i2c_reg_read(fd, 0x50U, 0x00U, &probe_a0, 1U) == 0) {
-			a0_present = true;
-			for (r = 0; r < 256 && !ret; r++) {
-				ret = i2c_write_reg_delay(fd, 0x50U, (uint8_t)r,
-							  blob[r], 10000U);
-				if (!ret)
-					wrote++;
-			}
-		}
-
-		/* 3. Page 0x82: Bias + Modulation LUTs (128 B <- blob[0x300..0x37f]) */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x82U, 5000U);
-		for (r = 0x80; r <= 0xff && !ret; r++) {
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)r,
-						  blob[0x300 + (r - 0x80)], 3000U);
-			if (!ret)
-				wrote++;
-		}
-
-		/* 4. Page 0x83: odd 0x81..0xbf + all 0xc0..0xff (96 B <- blob[0x380..0x3ff]) */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x83U, 5000U);
-		for (r = 0x80; r <= 0xff && !ret; r++) {
-			if (r < 0xc0 && ((r & 1) == 0))
-				continue;
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)r,
-						  blob[0x380 + (r - 0x80)], 3000U);
-			if (!ret)
-				wrote++;
-		}
-		if (!ret)
-			(void)i2c_reg_read(fd, 0x51U, 0xc0U,
-					   apd_head, sizeof(apd_head));
-
-		/* 5. Page 0x84: even 0x80..0xfe (64 B <- blob[0x300 + off] >> 2) */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x84U, 5000U);
-		for (r = 0x80; r <= 0xfe && !ret; r += 2) {
-			uint8_t v = (uint8_t)(blob[0x300 + (r - 0x80)] >> 2);
-
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)r, v, 3000U);
-			if (!ret)
-				wrote++;
-		}
-
-		/* 6. Page 0x85: even 0x80..0xbe + even 0xc0..0xfe >> 1 (64 B) */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x85U, 5000U);
-		for (r = 0x80; r <= 0xfe && !ret; r += 2) {
-			uint8_t v = blob[0x380 + (r - 0x80)];
-
-			if (r >= 0xc0)
-				v >>= 1;
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)r, v, 3000U);
-			if (!ret)
-				wrote++;
-		}
-
-		/* 7. Page 0x86: even 0x80..0xbe (32 B <- blob[0x380 + off] >> 5) */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x86U, 5000U);
-		for (r = 0x80; r <= 0xbe && !ret; r += 2) {
-			uint8_t v = (uint8_t)(blob[0x380 + (r - 0x80)] >> 5);
-
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)r, v, 3000U);
-			if (!ret)
-				wrote++;
-		}
-
-		/* 8. A2 Lower (Page 0x00, 0x00..0x7f <- blob[0x100..0x17f], 104 B) */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x00U, 5000U);
-		for (r = 0x00; r <= 0x7f && !ret; r++) {
-			uint8_t v = blob[0x100 + r];
-
-			if (!gn28l96_lower_writable((uint8_t)r))
-				continue;
-			if (r == 0x6e)
-				v &= 0x40U;
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)r, v, 3000U);
-			if (!ret)
-				wrote++;
-		}
-
-		/* 9. Page 0x81 (0x80..0xff <- blob[0x280..0x2ff], 113 B) */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x81U, 5000U);
-		for (r = 0x80; r <= 0xff && !ret; r++) {
-			uint8_t v = blob[0x280 + (r - 0x80)];
-
-			if (!gn28l96_page81_writable((uint8_t)r))
-				continue;
-			/* Hold EEPROM_CTRL_1 (0x8d) at 0 until Step 12 final commit. */
-			if (r == 0x8d)
-				v = 0x00U;
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)r, v, 3000U);
-			if (!ret)
-				wrote++;
-		}
-
-		/* 10. Page 0x80 (0x80..0xff <- blob[0x200..0x27f], 128 B) + 0xa1 = 0x00 */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x80U, 5000U);
-		for (r = 0x80; r <= 0xff && !ret; r++) {
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)r,
-						  blob[0x200 + (r - 0x80)], 3000U);
-			if (!ret)
-				wrote++;
-		}
-		if (!ret) {
-			ret = i2c_write_reg_delay(fd, 0x51U, 0xa1U, 0x00U, 3000U);
-			if (!ret)
-				wrote++;
-		}
-
-		/* 11. Page 0x00 Upper (0x80..0xff <- blob[0x180..0x1ff], 124 B) */
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x00U, 5000U);
-		for (r = 0x80; r <= 0xff && !ret; r++) {
-			if (!gn28l96_upper_writable((uint8_t)r))
-				continue;
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)r,
-						  blob[0x180 + (r - 0x80)], 3000U);
-			if (!ret)
-				wrote++;
-		}
-
-		/* 12. 200 ms soft-reset pulse (0x6e BIT(6)) + 0x81:0x88=0x6a + lock + I2c_mod=1 */
-		if (!ret) {
-			uint8_t cur6e = 0;
-
-			(void)i2c_reg_read(fd, 0x51U, 0x6eU, &cur6e, 1U);
-			ret = i2c_write_reg_delay(fd, 0x51U, 0x6eU,
-						  (uint8_t)(cur6e | 0x40U), 3000U);
-			if (!ret) {
-				usleep(200000U);
-				ret = i2c_write_reg_delay(fd, 0x51U, 0x6eU,
-							  (uint8_t)(cur6e & ~0x40U),
-							  3000U);
-			}
-		}
-		if (!ret && is_gn28l97 && !gn28l97_luts_match(fd, blob)) {
-			fprintf(stderr, "zte-ponctl: GN28L97 Bias/APD LUT readback mismatch\n");
-			ret = -EIO;
-		}
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x81U, 5000U);
-		if (!ret)
-			ret = i2c_write_reg_delay(fd, 0x51U, 0x88U, 0x6aU, 3000U);
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x02U, 5000U);
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x00U, 5000U);
-		if (!ret) {
-			if (is_gn28l97) {
-				uint8_t password[] = { 0x7bU, 0xffU, 0xffU, 0xffU, 0xffU };
-
-				ret = i2c_write_delay(fd, 0x51U, password,
-						      sizeof(password), 3000U);
-			} else {
-				for (r = 0x7b; r <= 0x7e && !ret; r++)
-					ret = i2c_write_reg_delay(fd, 0x51U,
-								  (uint8_t)r,
-								  0xffU, 3000U);
-			}
-		}
-		if (!ret)
-			ret = gn28l96_select_page(fd, 0x81U, 10000U);
-		if (!ret)
-			ret = i2c_write_reg_delay(fd, 0x51U, 0x8dU, 0x01U, 10000U);
-		if (!ret) {
-			uint8_t cur6e = 0;
-
-			(void)gn28l96_select_page(fd, 0x00U, 10000U);
-			/* OEM GN28L96.ko:bob_init @ 0x2cc8..0x2ce8 final soft-TX clear */
-			if (i2c_reg_read(fd, 0x51U, 0x6eU, &cur6e, 1U) == 0 &&
-			    (cur6e & 0x40U))
-				(void)i2c_write_reg_delay(fd, 0x51U, 0x6eU,
-							  (uint8_t)(cur6e & ~0x40U),
-							  3000U);
-			usleep(50000U);
-			(void)i2c_reg_read(fd, 0x51U, 0x60U, a2_60, sizeof(a2_60));
-		}
-
-		if (ret && is_gn28l97 && gn28l96_select_page(fd, saved_page, 5000U))
-			fprintf(stderr, "zte-ponctl: cannot restore GN28L97 page 0x%02x\n",
-				saved_page);
-		close(fd);
-		if (ret) {
-			fprintf(stderr, "zte-ponctl: BOSA binary I2C write failed: %s\n",
-				strerror(-ret));
-			return 1;
-		}
-
-		fill_bin_calib_res(res_out, chip_name, false, wrote,
-				   apd_head, a2_60);
-		printf("calib_status=applied\ncalib_bus=%d\ncalib_chip=%s\n"
-		       "calib_a0_eeprom=%u\ncalib_crc32=0x%08x\ncalib_bytes=%u\n"
-		       "apd_lut_head=0x%02x 0x%02x 0x%02x 0x%02x\n"
-		       "calib_a2_60=0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x\n",
-		       bus, chip_name, a0_present ? 1U : 0U, actual_crc, wrote,
-		       apd_head[0], apd_head[1], apd_head[2], apd_head[3],
-		       a2_60[0], a2_60[1], a2_60[2], a2_60[3], a2_60[4],
-		       a2_60[5], a2_60[6], a2_60[7], a2_60[8], a2_60[9]);
-		return 0;
-	}
-#else
-	(void)force;
-	const char *chip_name = gn28l97_blob ? "GN28L97" : "GN28L96";
-	fill_bin_calib_res(res_out, chip_name, false,
-			   gn28l96_count_a2_writes(),
-			   &blob[0x3c0], NULL);
-	printf("calib_status=verified-host\ncalib_bus=%d\ncalib_chip=%s\n"
-	       "calib_crc32=0x%08x\ncalib_bytes=%u\n"
-	       "apd_lut_head=0x%02x 0x%02x 0x%02x 0x%02x\n",
-	       bus, chip_name, actual_crc, gn28l96_count_a2_writes(),
-	       blob[0x3c0], blob[0x3c1], blob[0x3c2], blob[0x3c3]);
-	return 0;
-#endif
-}
-
-static int cmd_calibrate_bin(const char *blob_path, int bus, bool force)
-{
-	return cmd_calibrate_bin_ex(blob_path, bus, force, NULL);
-}
-
-int zte_ponctl_calibrate_bin_run(const char *blob_path, int bus, bool force,
-				 struct zte_pon_bin_calib_res *res_out)
-{
-	return cmd_calibrate_bin_ex(blob_path, bus, force, res_out);
+	return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 }
 
 static int run_calib_script(bool force)
@@ -3391,15 +3253,18 @@ static void print_usage(void)
 		"  reregister               Trigger PLOAM / LOID re-registration\n"
 		"  init | reinit [mode]     Initialize or force-reinit PON MAC/SerDes\n"
 		"  laser <on|off> | stop    Enable or shut down BOSA TX laser\n"
-		"  omci-dump [--json|-j]    Dump last 32 OMCI PDUs from /dev/zte-pon\n"
+		"  omci-dump [--json|-j] [--redact]  Dump last 32 OMCI / EPON 0x8809 OAM PDUs from /dev/zte-pon\n"
+		"                           (--redact leaves out LOID passwords, for sharing)\n"
 		"  diag-snap [out.bin]      Dump opaque binary hardware diagnostic snapshot\n"
-		"  ddm | i2c                Read Semtech GN28L96/GN28L97 optical DDM telemetry\n"
+		"  ddm [--raw] | i2c        Read BOSA optical DDM telemetry (--raw forces uncalibrated read)\n"
 		"  factory [--refresh]      Read parameter tags TAGH0201 factory identity\n"
 		"  apply-mac [--boot] [--refresh]  Apply PON MAC (+0), lan1..lanN (+1..+N), extra GE (+N+1), br-lan LA\n"
 		"  calibrate | recalibrate  Program GN28L96/GN28L97 BOSA LUTs\n"
 		"  calibrate-bin [--force] <blob> [bus]  Program 1028B/1024B binary BOSA image\n"
 		"  datapath | gemport       Show active OMCI T-CONT/GEM/VLAN flows\n"
-		"  l2br [--json|-j]         Show D-13 v2 pure-L2 optical bridge offload status\n"
+		"  l2br [--json|-j]         Show zfp-l2b pure-L2 optical bridge offload status\n"
+		"  peers [--json|-j]        List the ONUs seen on this PON port (deduplicated)\n"
+		"  peers clear              Forget the ONUs recorded so far\n"
 		"  sn|mac|loid|loid-password|regid [val]  Get or set credential\n"
 		"  watch [secs]             Monitor live PON counters (default 15s)\n");
 }
@@ -3421,7 +3286,12 @@ int main(int argc, char **argv)
 	bool refresh_flag = false;
 	bool require_sn = false;
 	bool boot_flag = false;
+	bool raw_flag = false;
+	bool redact_flag = false;
 	int i, pos = 0;
+
+	/* Tag for the syslog lines of any command (send_kernel_cfg, apply) */
+	openlog("zte-ponctl", LOG_PID, LOG_DAEMON);
 
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-j") || !strcmp(argv[i], "--json")) {
@@ -3435,7 +3305,9 @@ int main(int argc, char **argv)
 		} else if (!strcmp(argv[i], "--boot")) {
 			boot_flag = true;
 		} else if (!strcmp(argv[i], "--raw")) {
-			/* Binary raw output is default for diag-snap */
+			raw_flag = true;
+		} else if (!strcmp(argv[i], "--redact")) {
+			redact_flag = true;
 		} else if ((!strcmp(argv[i], "-d") || !strcmp(argv[i], "--dev")) && i + 1 < argc) {
 			dev_path = argv[++i];
 		} else if ((!strcmp(argv[i], "-c") || !strcmp(argv[i], "--config")) && i + 1 < argc) {
@@ -3492,12 +3364,12 @@ int main(int argc, char **argv)
 		return cmd_apply(dev_path, pon_cfg_path, sock_path, false, NULL, require_sn);
 	}
 	if (!strcmp(sub, "omci-dump"))
-		return cmd_omci_dump(dev_path, json_flag);
+		return cmd_omci_dump(dev_path, json_flag, redact_flag);
 	if (!strcmp(sub, "diag-snap"))
 		return cmd_diag_snap(dev_path, arg1);
 	if (!strcmp(sub, "ddm") || !strcmp(sub, "i2c") || !strcmp(sub, "optical") ||
 	    !strcmp(sub, "unlock"))
-		return cmd_ddm(pon_cfg_path);
+		return cmd_ddm(dev_path, pon_cfg_path, raw_flag);
 	if (!strcmp(sub, "factory"))
 		return cmd_factory(refresh_flag);
 	if (!strcmp(sub, "apply-mac") || !strcmp(sub, "apply_mac"))
@@ -3533,13 +3405,15 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(sub, "dump")) {
 		(void)cmd_status_human(dev_path, pon_cfg_path, sock_path);
-		return cmd_omci_dump(dev_path, false);
+		return cmd_omci_dump(dev_path, false, redact_flag);
 	}
 	if (!strcmp(sub, "sn") || !strcmp(sub, "mac") ||
 	    !strcmp(sub, "pon-mac") || !strcmp(sub, "macaddr") ||
 	    !strcmp(sub, "loid") || !strcmp(sub, "loid-password") ||
 	    !strcmp(sub, "regid"))
 		return cmd_cred_update(dev_path, pon_cfg_path, sock_path, sub, arg1);
+	if (!strcmp(sub, "peers"))
+		return cmd_peers(dev_path, arg1, json_flag);
 	if (!strcmp(sub, "watch"))
 		return cmd_watch(dev_path, arg1 ? atoi(arg1) : 15);
 

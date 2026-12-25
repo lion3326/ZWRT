@@ -1,0 +1,22 @@
+--- a/src/netio.c
++++ b/src/netio.c
+@@ -634,6 +634,19 @@ int dropbear_listen(const char* address, const char* port,
+ 			}
+ 		}
+ #endif
++#if defined(IPPROTO_IPV6) && defined(IPV6_FREEBIND)
++		/* A new IPv6 address is tentative until duplicate address
++		 * detection is over, and bind() fails for it with
++		 * EADDRNOTAVAIL. Listen on the address anyway. */
++		if (address && res->ai_family == AF_INET6) {
++			int on = 1;
++			if (setsockopt(sock, IPPROTO_IPV6, IPV6_FREEBIND,
++						&on, sizeof(on)) == -1) {
++				TRACE(("Couldn't set IPV6_FREEBIND: %s",
++							strerror(errno)))
++			}
++		}
++#endif
+ 		set_sock_nodelay(sock);
+ 
+ 		if (bind(sock, res->ai_addr, res->ai_addrlen) < 0) {

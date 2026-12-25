@@ -78,7 +78,7 @@ return view.extend({
 			var targetLabel = coreTypeDisplay(targetCt);
 			var statusLine = E('p', { 'class': 'spinning', 'style': 'line-height:1.6;' },
 				_('正在查询 ') + targetLabel + _(' 版本清单并建立下载连接…'));
-			ui.showModal(_('在线下载核心组件 (') + targetLabel + ')', [ statusLine ]);
+			ui.showModal(_('在线下载核心组件 (') + targetLabel + ')', [ statusLine ], 'cbi-modal');
 
 			var stageLabels = {
 				checking: _('正在查询远端构建版本清单…'),
@@ -169,10 +169,6 @@ return view.extend({
 
 		var renderMaintTable = function(st) {
 			st = st || {};
-			var hw = st.hw || {};
-			var seddr = hw.seddr || {};
-			var fakeSlot = seddr.fake || {};
-			var vaultSlot = seddr.vault || {};
 			var activeCt = getActiveCoreType(st);
 			var mhBin = st.mihomo_bin || uci.get('prism', 'config', 'core_path') || '/etc/prism/core/mihomo';
 			var mhVer = st.mihomo_version || ((activeCt === 'mihomo') ? st.core_version : '') || '';
@@ -236,22 +232,33 @@ return view.extend({
 						])
 					]),
 					E('tr', { 'class': 'tr' }, [
-						E('td', { 'class': 'td left' }, E('strong', {}, _('预留内存持久化 (SE-DDR)'))),
-						E('td', { 'class': 'td left' }, seddr.available ? [
-							api.badge('success', seddr.phys_base || '0x91000000'),
-							api.badge(fakeSlot.crc_ok ? 'info' : 'neutral',
-								_('映射缓存：') + api.formatBytes(fakeSlot.stored_bytes || 0)),
-							api.badge(vaultSlot.crc_ok ? 'info' : 'neutral',
-								_('双核配置归档：') + api.formatBytes(vaultSlot.stored_bytes || 0))
-						] : [
-							api.badge('neutral', _('当前机型未启用独立预留内存段'))
-						])
+						E('td', { 'class': 'td left' }, E('strong', {}, _('ZFP4 NPU & SEC 硬件状态'))),
+						E('td', { 'class': 'td left' }, (function() {
+							var hw = st.hw || {};
+							var tv2 = hw.tun_v2 || {};
+							var sec = hw.sec || {};
+							return [
+								tv2.active
+									? api.badge('success', (tv2.soc || 'ZX279133') + ' TUN v2 (0x0e)')
+									: api.badge('neutral', _('TUN v2 未激活')),
+								tv2.ppu_dport_armed
+									? api.badge('info', 'SDT 0x4e (16KiB)')
+									: api.badge('neutral', 'DPORT Off'),
+								sec.available
+									? api.badge('success', 'BTTL SEC Q' + (sec.queue_id != null ? sec.queue_id : 0))
+									: api.badge('neutral', _('SEC 软件栈')),
+								E('span', {}, _('绕行区间 IPv4/v6: ') + (tv2.bypass_v4_ranges || 0) + ' / ' + (tv2.bypass_v6_ranges || 0) +
+									_(' ｜ Direct-HT: ') + (tv2.direct_ht_entries || 0))
+							];
+						})())
 					]),
+
 					E('tr', { 'class': 'tr' }, [
 						E('td', { 'class': 'td left' }, E('strong', {}, _('维护与更新动作'))),
 						E('td', { 'class': 'td left' }, E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;' }, [
 							targetSelect,
 							E('button', {
+								'type': 'button',
 								'class': 'btn cbi-button cbi-button-neutral',
 								'click': function(ev) {
 									ev.preventDefault();
@@ -285,6 +292,7 @@ return view.extend({
 								}
 							}, _('检测目标核心更新')),
 							E('button', {
+								'type': 'button',
 								'class': 'btn cbi-button cbi-button-action',
 								'click': function(ev) {
 									ev.preventDefault();
@@ -312,6 +320,7 @@ return view.extend({
 								}
 							}, _('在线下载目标核心')),
 							E('button', {
+								'type': 'button',
 								'class': 'btn cbi-button cbi-button-neutral',
 								'click': function(ev) {
 									ev.preventDefault();
@@ -320,6 +329,7 @@ return view.extend({
 								}
 							}, _('上传本地核心 (自动识别双核)')),
 							E('button', {
+								'type': 'button',
 								'class': 'btn cbi-button cbi-button-neutral',
 								'click': function(ev) {
 									ev.preventDefault();
@@ -345,34 +355,16 @@ return view.extend({
 								}
 							}, _('更新控制面板 UI')),
 							E('button', {
-								'class': 'btn cbi-button cbi-button-neutral',
-								'click': function(ev) {
-									ev.preventDefault();
-									api.showBusyModal(_('同步预留内存'), _('正在将当前配置与映射状态写入保留内存段…'));
-									api.action('flush_mem', '', '').then(function(r) {
-										return refreshMaintStatus().then(function() {
-											var ok = !!(r && r.ok !== false);
-											api.showResultModal(
-												ok ? _('内存快照已同步') : _('内存同步失败'),
-												ok,
-												ok ? _('保留物理内存中的映射缓存与双核配置归档已完成刷新。') : ((r && r.error) || _('写入保留内存未成功。'))
-											);
-										});
-									}).catch(function(err) {
-										api.showResultModal(_('同步异常'), false, String(err && err.message || err));
-									});
-								}
-							}, _('同步预留内存')),
-							E('button', {
+								'type': 'button',
 								'class': 'btn cbi-button cbi-button-negative',
 								'click': function(ev) {
 									ev.preventDefault();
 									api.showConfirmModal(
 										_('清空虚拟映射缓存'),
-										_('确认清空 Mihomo 与 sing-box 的 Fake-IP 域名映射缓存并擦除对应预留内存槽位吗？'),
+										_('确认清空 Mihomo 与 sing-box 的 Fake-IP 域名映射缓存吗？'),
 										_('确认清空'),
 										function() {
-											api.showBusyModal(_('正在清理缓存'), _('正在清理域名映射表并重置预留内存槽…'));
+											api.showBusyModal(_('正在清理缓存'), _('正在清理域名映射表与持久化缓存…'));
 											api.action('wipe_fakeip', '', '').then(function(r) {
 												return refreshMaintStatus().then(function() {
 													var ok = !!(r && r.ok !== false);
@@ -478,6 +470,7 @@ return view.extend({
 				]),
 				E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
 					E('button', {
+						'type': 'button',
 						'class': 'btn cbi-button cbi-button-neutral',
 						'click': function(ev) {
 							ev.preventDefault();
@@ -491,6 +484,7 @@ return view.extend({
 						}
 					}, _('刷新日志')),
 					E('button', {
+						'type': 'button',
 						'class': 'btn cbi-button cbi-button-negative',
 						'click': function(ev) {
 							ev.preventDefault();
@@ -517,6 +511,7 @@ return view.extend({
 				E('span', {}, _('汇总进程、策略路由表、nftables 集合、黑白名单计数及 NPU / SEC 硬件加速状态。')),
 				E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
 					E('button', {
+						'type': 'button',
 						'class': 'btn cbi-button cbi-button-action',
 						'click': function(ev) {
 							ev.preventDefault();
@@ -530,6 +525,7 @@ return view.extend({
 						}
 					}, _('重新采集诊断快照')),
 					E('button', {
+						'type': 'button',
 						'class': 'btn cbi-button cbi-button-neutral',
 						'click': function(ev) {
 							ev.preventDefault();

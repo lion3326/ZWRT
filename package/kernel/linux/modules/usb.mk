@@ -495,8 +495,8 @@ define KernelPackage/usb-cdns
 	   +kmod-usb-roles
   KCONFIG:= \
 	CONFIG_USB_CDNS_SUPPORT
-  FILES:= $(LINUX_DIR)/drivers/usb/cdns3/cdns-usb-common.ko
-  AUTOLOAD:=$(call AutoLoad,50,cdns-usb-common,1)
+  FILES:=$(if $(call kernel_patchver_ge,7.3),,$(LINUX_DIR)/drivers/usb/cdns3/cdns-usb-common.ko)
+  AUTOLOAD:=$(if $(call kernel_patchver_ge,7.3),,$(call AutoLoad,50,cdns-usb-common,1))
 endef
 
 define KernelPackage/usb-cdns/description
@@ -515,8 +515,8 @@ define KernelPackage/usb-cdns3
 	CONFIG_USB_CDNS3 \
 	CONFIG_USB_CDNS3_GADGET=$(if $(CONFIG_USB_GADGET_SUPPORT),y,n) \
 	CONFIG_USB_CDNS3_HOST=$(if $(CONFIG_USB_SUPPORT),y,n)
-  FILES:= $(LINUX_DIR)/drivers/usb/cdns3/cdns3.ko
-  AUTOLOAD:=$(call AutoLoad,54,cdns3,1)
+  FILES:=$(LINUX_DIR)/drivers/usb/cdns3/$(if $(call kernel_patchver_ge,7.3),cdns,cdns3).ko
+  AUTOLOAD:=$(call AutoLoad,54,$(if $(call kernel_patchver_ge,7.3),cdns,cdns3),1)
 endef
 
 define KernelPackage/usb-cdns3/description
@@ -1338,7 +1338,7 @@ $(eval $(call KernelPackage,usb-net-kaweth))
 
 define KernelPackage/usb-net-lan78xx
   TITLE:=USB-To-Ethernet Microchip LAN78XX convertors
-  DEPENDS:=+kmod-fixed-phy +kmod-phy-microchip +PACKAGE_kmod-of-mdio:kmod-of-mdio
+  DEPENDS:=+kmod-fixed-phy +kmod-phy-microchip +kmod-phylink +kmod-net-selftests +PACKAGE_kmod-of-mdio:kmod-of-mdio
   KCONFIG:=CONFIG_USB_LAN78XX
   FILES:=$(LINUX_DIR)/drivers/$(USBNET_DIR)/lan78xx.ko
   AUTOLOAD:=$(call AutoProbe,lan78xx)

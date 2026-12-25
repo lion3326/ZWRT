@@ -9,7 +9,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 ---
 --- a/drivers/net/wireless/ath/ath12k/Kconfig
 +++ b/drivers/net/wireless/ath/ath12k/Kconfig
-@@ -3,7 +3,6 @@
+@@ -3,7 +3,6 @@ config ATH12K
  	tristate "Qualcomm Technologies Wi-Fi 7 support (ath12k)"
  	depends on m
  	depends on MAC80211 && HAS_DMA && PCI
@@ -19,7 +19,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	select QRTR
 --- a/drivers/net/wireless/ath/ath12k/ce.c
 +++ b/drivers/net/wireless/ath/ath12k/ce.c
-@@ -734,6 +734,9 @@
+@@ -734,6 +734,9 @@ int ath12k_ce_send(struct ath12k_base *a
  	u8 byte_swap_data = 0;
  	int num_used;
  
@@ -29,19 +29,19 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	/* Check if some entries could be regained by handling tx completion if
  	 * the CE has interrupts disabled and the used entries is more than the
  	 * defined usage threshold.
-@@ -755,9 +758,6 @@
- 		if (num_used > ATH12K_CE_USAGE_THRESHOLD)
+@@ -756,9 +759,6 @@ int ath12k_ce_send(struct ath12k_base *a
  			ath12k_ce_poll_send_completed(ab, pipe->pipe_num);
  	}
--
+ 
 -	if (test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
 -		return -ESHUTDOWN;
- 
+-
  	spin_lock_bh(&ab->ce.ce_lock);
  
+ 	write_index = pipe->src_ring->write_index;
 --- a/drivers/net/wireless/ath/ath12k/core.c
 +++ b/drivers/net/wireless/ath/ath12k/core.c
-@@ -929,6 +929,7 @@
+@@ -929,6 +929,7 @@ static int ath12k_core_start(struct ath1
  		goto err_reo_cleanup;
  	}
  
@@ -49,7 +49,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	/* put hardware to DBS mode */
  	if (ab->hw_params->single_pdev_only) {
  		ret = ath12k_wmi_set_hw_mode(ab, WMI_HOST_HW_MODE_DBS);
-@@ -1099,8 +1100,12 @@
+@@ -1099,8 +1100,12 @@ static int ath12k_core_hw_group_start(st
  
  	lockdep_assert_held(&ag->mutex);
  
@@ -63,7 +63,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  	ret = ath12k_mac_allocate(ag);
  	if (WARN_ON(ret))
-@@ -1280,6 +1285,7 @@
+@@ -1280,6 +1285,7 @@ int ath12k_core_qmi_firmware_ready(struc
  		goto err_firmware_stop;
  	}
  
@@ -71,7 +71,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	mutex_lock(&ag->mutex);
  	mutex_lock(&ab->core_lock);
  
-@@ -1352,8 +1358,6 @@
+@@ -1352,8 +1358,6 @@ static int ath12k_core_reconfigure_on_cr
  	if (ret)
  		return ret;
  
@@ -80,7 +80,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	ret = ath12k_core_qmi_firmware_ready(ab);
  	if (ret)
  		goto err_hal_srng_deinit;
-@@ -1435,6 +1439,7 @@
+@@ -1435,6 +1439,7 @@ static void ath12k_core_pre_reconfigure_
  	struct ath12k_hw *ah;
  	int i, j;
  
@@ -90,7 +90,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	spin_unlock_bh(&ab->base_lock);
 --- a/drivers/net/wireless/ath/ath12k/core.h
 +++ b/drivers/net/wireless/ath/ath12k/core.h
-@@ -135,6 +135,7 @@
+@@ -134,6 +134,7 @@ struct ath12k_skb_cb {
  
  struct ath12k_skb_rxcb {
  	dma_addr_t paddr;
@@ -98,7 +98,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	bool is_first_msdu;
  	bool is_last_msdu;
  	bool is_continuation;
-@@ -279,6 +280,7 @@
+@@ -278,6 +279,7 @@ enum ath12k_dev_flags {
  	ATH12K_FLAG_QMI_FW_READY_COMPLETE,
  	ATH12K_FLAG_FTM_SEGMENTED,
  	ATH12K_FLAG_FIXED_MEM_REGION,
@@ -116,7 +116,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  static ssize_t ath12k_write_simulate_radar(struct file *file,
  					   const char __user *user_buf,
-@@ -39,7 +40,8 @@
+@@ -39,7 +40,8 @@ static ssize_t ath12k_read_simulate_fw_c
  {
  	const char buf[] =
  		"To simulate firmware crash write one of the keywords to this file:\n"
@@ -126,7 +126,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  	return simple_read_from_buffer(user_buf, count, ppos, buf, strlen(buf));
  }
-@@ -78,6 +80,13 @@
+@@ -78,6 +80,13 @@ ath12k_write_simulate_fw_crash(struct fi
  	if (!ar)
  		return -ENETDOWN;
  
@@ -150,7 +150,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  #include "core.h"
  #include "dp_tx.h"
  #include "hal_tx.h"
-@@ -47,7 +46,6 @@
+@@ -47,7 +46,6 @@ void ath12k_dp_peer_cleanup(struct ath12
  	}
  
  	ath12k_dp_rx_peer_tid_cleanup(ar, peer);
@@ -158,7 +158,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	peer->dp_setup_done = false;
  	spin_unlock_bh(&ab->base_lock);
  }
-@@ -1176,14 +1174,10 @@
+@@ -1176,15 +1174,10 @@ static void ath12k_dp_cc_cleanup(struct
  					continue;
  				}
  
@@ -167,10 +167,11 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  				if (!skb)
  					continue;
  
--				dma_unmap_single(ab->dev,
--						 ATH12K_SKB_RXCB(skb)->paddr,
--						 skb->len + skb_tailroom(skb),
--						 DMA_FROM_DEVICE);
+-				if (!ATH12K_SKB_RXCB(skb)->unmapped)
+-					dma_unmap_single(ab->dev,
+-							 ATH12K_SKB_RXCB(skb)->paddr,
+-							 skb->len + skb_tailroom(skb),
+-							 DMA_FROM_DEVICE);
  				dev_kfree_skb_any(skb);
  			}
  
@@ -188,7 +189,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  #include "core.h"
  #include "debug.h"
  #include "hal_desc.h"
-@@ -304,6 +304,20 @@
+@@ -304,6 +304,23 @@ static void ath12k_dp_rx_enqueue_free(st
  	spin_unlock_bh(&dp->rx_desc_lock);
  }
  
@@ -201,15 +202,18 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	if (!skb)
 +		return NULL;
 +	rxcb = ATH12K_SKB_RXCB(skb);
-+	dma_unmap_single(ab->dev, rxcb->paddr, skb->len + skb_tailroom(skb),
-+			 rxcb->reinjected ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
++	if (!rxcb->unmapped) {
++		dma_unmap_single(ab->dev, rxcb->paddr, skb->len + skb_tailroom(skb),
++				 rxcb->reinjected ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
++		rxcb->unmapped = 1;
++	}
 +	return skb;
 +}
 +
  /* Returns number of Rx buffers replenished */
  int ath12k_dp_rx_bufs_replenish(struct ath12k_base *ab,
  				struct dp_rxdma_ring *rx_ring,
-@@ -357,9 +371,9 @@
+@@ -357,9 +374,9 @@ int ath12k_dp_rx_bufs_replenish(struct a
  
  		if (!IS_ALIGNED((unsigned long)skb->data,
  				DP_RX_BUFFER_ALIGN_SIZE)) {
@@ -222,7 +226,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		}
  
  		paddr = dma_map_single(ab->dev, skb->data,
-@@ -374,7 +388,6 @@
+@@ -374,7 +391,6 @@ int ath12k_dp_rx_bufs_replenish(struct a
  		if (!rx_desc)
  			goto fail_dma_unmap;
  
@@ -230,7 +234,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		cookie = rx_desc->cookie;
  
  		desc = ath12k_hal_srng_src_get_next_entry(ab, srng);
-@@ -383,6 +396,8 @@
+@@ -383,6 +399,8 @@ int ath12k_dp_rx_bufs_replenish(struct a
  
  		list_del(&rx_desc->list);
  		ATH12K_SKB_RXCB(skb)->paddr = paddr;
@@ -239,7 +243,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  		num_remain--;
  
-@@ -2977,14 +2992,9 @@
+@@ -2977,14 +2995,9 @@ try_again:
  
  		device_id = hw_links[hw_link_id].device_id;
  		partner_ab = ath12k_ag_to_ab(ag, device_id);
@@ -256,7 +260,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  		/* retry manual desc retrieval */
  		if (!desc_info) {
-@@ -2999,15 +3009,13 @@
+@@ -2999,15 +3012,13 @@ try_again:
  		if (desc_info->magic != ATH12K_DP_RX_DESC_MAGIC)
  			ath12k_warn(ab, "Check HW CC implementation");
  
@@ -275,7 +279,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  		num_buffs_reaped[device_id]++;
  		ab->device_stats.reo_rx[ring_id][ab->device_id]++;
-@@ -3104,28 +3112,26 @@
+@@ -3104,28 +3115,26 @@ static void ath12k_dp_rx_frag_timer(stru
  int ath12k_dp_rx_peer_frag_setup(struct ath12k *ar, const u8 *peer_mac, int vdev_id)
  {
  	struct ath12k_base *ab = ar->ab;
@@ -308,7 +312,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		return 0;
  	}
  
-@@ -3136,52 +3142,10 @@
+@@ -3136,54 +3145,12 @@ int ath12k_dp_rx_peer_frag_setup(struct
  		skb_queue_head_init(&rx_tid->rx_frags);
  	}
  
@@ -317,8 +321,8 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	spin_unlock_bh(&ab->base_lock);
  
  	return 0;
--}
--
+ }
+ 
 -static int ath12k_dp_rx_h_michael_mic(struct crypto_shash *tfm, u8 *key,
 -				      struct ieee80211_hdr *hdr, u8 *data,
 -				      size_t data_len, u8 *mic)
@@ -358,10 +362,12 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 -out:
 -	shash_desc_zero(desc);
 -	return ret;
- }
- 
+-}
+-
  static int ath12k_dp_rx_h_verify_tkip_mic(struct ath12k *ar, struct ath12k_peer *peer,
-@@ -3194,7 +3158,7 @@
+ 					  struct sk_buff *msdu)
+ {
+@@ -3194,7 +3161,7 @@ static int ath12k_dp_rx_h_verify_tkip_mi
  	struct ieee80211_hdr *hdr;
  	struct ath12k_dp_rx_info rx_info;
  	u8 mic[IEEE80211_CCMP_MIC_LEN];
@@ -370,7 +376,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	size_t data_len;
  	u32 hdr_len, hal_rx_desc_sz = ar->ab->hal.hal_desc_sz;
  	u8 *key, *data;
-@@ -3222,8 +3186,8 @@
+@@ -3222,8 +3189,8 @@ static int ath12k_dp_rx_h_verify_tkip_mi
  	data_len = msdu->len - head_len - tail_len;
  	key = &key_conf->key[NL80211_TKIP_DATA_OFFSET_RX_MIC_KEY];
  
@@ -381,7 +387,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		goto mic_fail;
  
  	return 0;
-@@ -3415,13 +3379,13 @@
+@@ -3417,14 +3384,14 @@ static int ath12k_dp_rx_h_defrag_reo_rei
  		goto err_unmap_dma;
  	}
  
@@ -392,12 +398,13 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  	list_del(&desc_info->list);
  	spin_unlock_bh(&dp->rx_desc_lock);
--
--	ATH12K_SKB_RXCB(defrag_skb)->paddr = buf_paddr;
  
+-	ATH12K_SKB_RXCB(defrag_skb)->paddr = buf_paddr;
+-
  	ath12k_hal_rx_buf_addr_info_set(&msdu0->buf_addr_info, buf_paddr,
  					desc_info->cookie,
-@@ -3709,7 +3673,6 @@
+ 					HAL_RX_BUF_RBM_SW3_BM);
+@@ -3711,7 +3678,6 @@ ath12k_dp_process_rx_err_buf(struct ath1
  {
  	struct ath12k_base *ab = ar->ab;
  	struct sk_buff *msdu;
@@ -405,7 +412,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	struct hal_rx_desc *rx_desc;
  	u16 msdu_len;
  	u32 hal_rx_desc_sz = ab->hal.hal_desc_sz;
-@@ -3733,15 +3696,11 @@
+@@ -3735,16 +3701,12 @@ ath12k_dp_process_rx_err_buf(struct ath1
  	if (desc_info->magic != ATH12K_DP_RX_DESC_MAGIC)
  		ath12k_warn(ab, " RX Exception, Check HW CC implementation");
  
@@ -416,15 +423,16 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +		return -ENOENT;
  
  	list_add_tail(&desc_info->list, used_list);
--
+ 
 -	rxcb = ATH12K_SKB_RXCB(msdu);
 -	dma_unmap_single(ar->ab->dev, rxcb->paddr,
 -			 msdu->len + skb_tailroom(msdu),
 -			 DMA_FROM_DEVICE);
- 
+-
  	if (drop) {
  		dev_kfree_skb_any(msdu);
-@@ -3786,7 +3745,6 @@
+ 		return 0;
+@@ -3788,7 +3750,6 @@ static int ath12k_dp_h_msdu_buffer_type(
  					struct hal_reo_dest_ring *desc)
  {
  	struct ath12k_rx_desc_info *desc_info;
@@ -432,7 +440,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	struct sk_buff *msdu;
  	u64 desc_va;
  
-@@ -3812,12 +3770,10 @@
+@@ -3814,12 +3775,10 @@ static int ath12k_dp_h_msdu_buffer_type(
  		return -EINVAL;
  	}
  
@@ -448,7 +456,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	dev_kfree_skb_any(msdu);
  
  	return 0;
-@@ -4267,14 +4223,9 @@
+@@ -4269,14 +4228,9 @@ int ath12k_dp_rx_process_wbm_err(struct
  		if (desc_info->magic != ATH12K_DP_RX_DESC_MAGIC)
  			ath12k_warn(ab, "WBM RX err, Check HW CC implementation");
  
@@ -463,7 +471,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  			/* In any case continuation bit is set
  			 * in the previous record, cleanup scatter_msdu_list
  			 */
-@@ -4282,12 +4233,11 @@
+@@ -4284,12 +4238,11 @@ int ath12k_dp_rx_process_wbm_err(struct
  			continue;
  		}
  
@@ -481,16 +489,16 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		total_num_buffs_reaped++;
 --- a/drivers/net/wireless/ath/ath12k/dp_rx.h
 +++ b/drivers/net/wireless/ath/ath12k/dp_rx.h
-@@ -11,6 +11,9 @@
- #include "debug.h"
+@@ -12,6 +12,9 @@
  
  #define DP_MAX_NWIFI_HDR_LEN	30
-+
+ 
 +struct sk_buff *ath12k_dp_rx_take_buffer(struct ath12k_base *ab,
 +					struct ath12k_rx_desc_info *desc);
- 
++
  struct ath12k_dp_rx_tid {
  	u8 tid;
+ 	u32 ba_win_sz;
 --- a/drivers/net/wireless/ath/ath12k/mac.c
 +++ b/drivers/net/wireless/ath/ath12k/mac.c
 @@ -7,6 +7,7 @@
@@ -501,7 +509,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  #include "mac.h"
  #include "core.h"
-@@ -9102,6 +9103,28 @@
+@@ -9277,6 +9278,28 @@ static int ath12k_mac_start(struct ath12
  		goto err;
  	}
  
@@ -530,7 +538,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	ar->num_started_vdevs = 0;
  	ar->num_created_vdevs = 0;
  	ar->num_peers = 0;
-@@ -10628,9 +10651,16 @@
+@@ -10801,9 +10824,16 @@ ath12k_mac_vdev_start_restart(struct ath
  	}
  
  	if (ahvif->vdev_type == WMI_VDEV_TYPE_AP) {
@@ -550,7 +558,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  		/* For now allow DFS for AP mode */
  		arg.chan_radar = !!(chandef->chan->flags & IEEE80211_CHAN_RADAR);
-@@ -14448,7 +14478,6 @@
+@@ -14702,7 +14732,6 @@ int ath12k_mac_allocate(struct ath12k_hw
  		if (!ab)
  			continue;
  
@@ -568,7 +576,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  #include <linux/pci.h>
  #include <linux/firmware.h>
  
-@@ -337,6 +338,15 @@
+@@ -337,6 +338,15 @@ int ath12k_mhi_register(struct ath12k_pc
  		if (!board_id || (board_id == OTP_INVALID_BOARD_ID)) {
  			ath12k_dbg(ab, ATH12K_DBG_BOOT,
  				   "failed to read board id\n");
@@ -584,7 +592,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		} else if (board_id & OTP_VALID_DUALMAC_BOARD_ID_MASK) {
  			dualmac = true;
  			ath12k_dbg(ab, ATH12K_DBG_BOOT,
-@@ -631,6 +641,8 @@
+@@ -633,6 +643,8 @@ void ath12k_mhi_stop(struct ath12k_pci *
  	 */
  	if (is_suspend)
  		ath12k_mhi_set_state(ab_pci, ATH12K_MHI_POWER_OFF_KEEP_DEV);
@@ -595,7 +603,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
 --- a/drivers/net/wireless/ath/ath12k/peer.h
 +++ b/drivers/net/wireless/ath/ath12k/peer.h
-@@ -38,7 +38,6 @@
+@@ -38,7 +38,6 @@ struct ath12k_peer {
  	/* Info used in MMIC verification of
  	 * RX fragments
  	 */
@@ -605,19 +613,19 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	u16 sec_type;
 --- a/drivers/net/wireless/ath/ath12k/wmi.c
 +++ b/drivers/net/wireless/ath/ath12k/wmi.c
-@@ -409,6 +409,11 @@
- 	struct ath12k_base *ab = wmi->wmi_ab->ab;
+@@ -419,6 +419,11 @@ static int ath12k_wmi_cmd_send_nowait(st
  	struct wmi_cmd_hdr *cmd_hdr;
  	int ret;
-+
+ 
 +	if (test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) ||
 +	    (cmd_id != WMI_INIT_CMDID &&
 +	     !test_bit(ATH12K_FLAG_WMI_READY, &ab->dev_flags)))
 +		return -ESHUTDOWN;
- 
++
  	if (!skb_push(skb, sizeof(struct wmi_cmd_hdr)))
  		return -ENOMEM;
-@@ -10166,6 +10171,7 @@
+ 
+@@ -10225,6 +10230,7 @@ void ath12k_wmi_detach(struct ath12k_bas
  {
  	int i;
  

@@ -24,7 +24,10 @@ fail() {
 
 . /usr/share/flowproxy/service_ips.sh
 for vendor in apple microsoft; do
-	fp_service_validate "$work/service-ips/$vendor.cidr" >/dev/null || fail 'Invalid service IP ranges; configuration unchanged'
+	fp_service_validate "$work/service-ips/$vendor.cidr" v4 >/dev/null || fail 'Invalid service IP ranges; configuration unchanged'
+	if [ -s "$work/service-ips/${vendor}6.cidr" ]; then
+		fp_service_validate "$work/service-ips/${vendor}6.cidr" v6 >/dev/null || fail 'Invalid IPv6 service IP ranges; configuration unchanged'
+	fi
 done
 
 mkdir "$work/bin"
@@ -54,6 +57,7 @@ cp -p /etc/config/flowproxy "$work/old.config"
 cp -p /etc/config/dhcp "$work/old.dhcp"
 [ ! -f /etc/flowproxy/dns_backup.state ] || cp -p /etc/flowproxy/dns_backup.state "$work/old.dns_backup"
 [ ! -f /usr/share/flowproxy/chnroute.txt ] || cp -p /usr/share/flowproxy/chnroute.txt "$work/old.chnroute.txt"
+[ ! -f /etc/flowproxy/chnroute6.txt ] || cp -p /etc/flowproxy/chnroute6.txt "$work/old.chnroute6.txt"
 
 old_running=0
 [ ! -f /var/run/flowproxy.running ] || old_running=1
@@ -76,6 +80,11 @@ rollback() {
 		cp -p "$work/old.chnroute.txt" /usr/share/flowproxy/chnroute.txt.rb
 		mv -f /usr/share/flowproxy/chnroute.txt.rb /usr/share/flowproxy/chnroute.txt
 	fi
+	if [ -f "$work/old.chnroute6.txt" ]; then
+		mkdir -p /etc/flowproxy
+		cp -p "$work/old.chnroute6.txt" /etc/flowproxy/chnroute6.txt.rb
+		mv -f /etc/flowproxy/chnroute6.txt.rb /etc/flowproxy/chnroute6.txt
+	fi
 	if [ -f "$work/old.dns_backup" ]; then
 		mkdir -p /etc/flowproxy
 		cp -p "$work/old.dns_backup" /etc/flowproxy/dns_backup.state
@@ -86,7 +95,7 @@ rollback() {
 		mkdir -p /etc/flowproxy/service-ips
 		cp -a "$work/old.service-ips/." /etc/flowproxy/service-ips/
 	else
-		rm -f /etc/flowproxy/service-ips/apple.cidr /etc/flowproxy/service-ips/microsoft.cidr
+		rm -f /etc/flowproxy/service-ips/apple*.cidr /etc/flowproxy/service-ips/microsoft*.cidr
 		rm -f /etc/flowproxy/service-ips/apple.json /etc/flowproxy/service-ips/microsoft.json
 	fi
 	rm -f /tmp/flowproxy/guard-paused
@@ -113,15 +122,32 @@ if [ -f "$work/files/chnroute_dst_ip_v4.txt" ] &&
 	mv -f /usr/share/flowproxy/chnroute.txt.import /usr/share/flowproxy/chnroute.txt
 fi
 
+if [ -f "$work/files/chnroute_dst_ip_v6.txt" ] &&
+   [ "$(uci -c "$work/final" -q get flowproxy.chnroute_dst_ip_v6.file_path || true)" = "/etc/flowproxy/chnroute6.txt" ]; then
+	cp "$work/files/chnroute_dst_ip_v6.txt" /etc/flowproxy/chnroute6.txt.import
+	chmod 0644 /etc/flowproxy/chnroute6.txt.import
+	mv -f /etc/flowproxy/chnroute6.txt.import /etc/flowproxy/chnroute6.txt
+fi
+
 for vendor in apple microsoft; do
 	cp "$work/service-ips/$vendor.cidr" "/etc/flowproxy/service-ips/$vendor.cidr.next"
 	mv -f "/etc/flowproxy/service-ips/$vendor.cidr.next" "/etc/flowproxy/service-ips/$vendor.cidr"
+	if [ -s "$work/service-ips/${vendor}6.cidr" ]; then
+		cp "$work/service-ips/${vendor}6.cidr" "/etc/flowproxy/service-ips/${vendor}6.cidr.next"
+		mv -f "/etc/flowproxy/service-ips/${vendor}6.cidr.next" "/etc/flowproxy/service-ips/${vendor}6.cidr"
+	fi
 	printf '{"result":"imported","last_success":0}\n' > "/etc/flowproxy/service-ips/$vendor.json"
 done
 
 cp "$work/final/flowproxy" /etc/config/flowproxy.import
 chmod 600 /etc/config/flowproxy.import
 mv -f /etc/config/flowproxy.import /etc/config/flowproxy
+
+# Apply v2 uci-defaults migration on imported v1 backups so missing v2 sets exist
+if [ -f /etc/uci-defaults/97-flowproxy-v2-npu ]; then
+	sh /etc/uci-defaults/97-flowproxy-v2-npu >/dev/null 2>&1 || true
+fi
+
 rm -f /tmp/flowproxy/guard-paused /var/run/flowproxy.degraded
 
 /etc/init.d/flowproxy enable >/dev/null 2>&1 9>&- || true

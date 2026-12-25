@@ -202,7 +202,7 @@ function buildDashboardUrl(ctrlPort, ctrlSecret) {
 function showBusyModal(title, text) {
 	ui.showModal(title || _('正在处理'), [
 		E('p', { 'class': 'spinning' }, text || _('正在执行操作，请稍候…'))
-	]);
+	], 'cbi-modal');
 }
 
 function showResultModal(title, isOk, detail, onClose) {
@@ -216,8 +216,9 @@ function showResultModal(title, isOk, detail, onClose) {
 	} else if (detail) {
 		bodyNodes.push(detail);
 	}
-	bodyNodes.push(E('div', { 'class': 'right', 'style': 'margin-top:14px;' }, [
+	bodyNodes.push(E('div', { 'class': 'button-row' }, [
 		E('button', {
+			'type': 'button',
 			'class': 'btn cbi-button ' + (isOk ? 'cbi-button-positive' : 'cbi-button-neutral'),
 			'click': function() {
 				ui.hideModal();
@@ -226,19 +227,20 @@ function showResultModal(title, isOk, detail, onClose) {
 			}
 		}, _('确定'))
 	]));
-	ui.showModal(title || (isOk ? _('操作成功') : _('操作失败')), bodyNodes);
+	ui.showModal(title || (isOk ? _('操作成功') : _('操作失败')), bodyNodes, 'cbi-modal');
 }
 
 function showConfirmModal(title, message, confirmText, onConfirm) {
-	ui.showModal(title, [
+	ui.showModal(title || _('操作确认'), [
 		E('p', { 'style': 'line-height:1.6;' }, message),
-		E('div', { 'class': 'right', 'style': 'margin-top:14px;' }, [
+		E('div', { 'class': 'button-row' }, [
 			E('button', {
+				'type': 'button',
 				'class': 'btn cbi-button cbi-button-neutral',
-				'style': 'margin-right:8px;',
 				'click': ui.hideModal
 			}, _('取消')),
 			E('button', {
+				'type': 'button',
 				'class': 'btn cbi-button cbi-button-negative',
 				'click': function() {
 					ui.hideModal();
@@ -247,7 +249,7 @@ function showConfirmModal(title, message, confirmText, onConfirm) {
 				}
 			}, confirmText || _('确认'))
 		])
-	]);
+	], 'cbi-modal');
 }
 
 function savePendingFormToUci(mapObj) {

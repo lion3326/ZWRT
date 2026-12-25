@@ -46,6 +46,164 @@ function is_ip_literal(host) {
 	return is_ipv4_literal(host) || is_ipv6_literal(host);
 }
 
+function parse_ipv4_u32(host) {
+	if (!is_ipv4_literal(host))
+		return -1;
+	let m = split(host, '.');
+	return (((int(m[0]) * 256) + int(m[1])) * 256 + int(m[2])) * 256 + int(m[3]);
+}
+
+function mask_ipv4_u32(ipn, plen) {
+	if (plen <= 0)
+		return 0;
+	if (plen >= 32)
+		return ipn;
+	let step = 1 << (32 - plen);
+	return int(ipn / step) * step;
+}
+
+function parse_ipv4_cidr(s, min_bits, max_bits) {
+	if (type(s) != 'string')
+		return null;
+	let p = split(trim_str(s), '/');
+	if (length(p) != 2 || !match(p[1], /^[0-9]+$/))
+		return null;
+	let ipn = parse_ipv4_u32(p[0]);
+	let bits = int(p[1]);
+	if (ipn < 0 || bits < min_bits || bits > max_bits)
+		return null;
+	return { raw: p[0] + '/' + bits, ipn: ipn, bits: bits };
+}
+
+function ipv4_cidr_overlaps(c1, c2) {
+	let a = parse_ipv4_cidr(c1, 1, 32);
+	let b = parse_ipv4_cidr(c2, 1, 32);
+	if (!a || !b)
+		return false;
+	let m = (a.bits < b.bits) ? a.bits : b.bits;
+	return mask_ipv4_u32(a.ipn, m) == mask_ipv4_u32(b.ipn, m);
+}
+
+function parse_hex16(s) {
+	if (type(s) != 'string' || s == '' || length(s) > 4 || !match(s, /^[0-9A-Fa-f]+$/))
+		return -1;
+	return int(s, 16);
+}
+
+function parse_ipv6_words(ip) {
+	if (type(ip) != 'string' || ip == '' || index(ip, ':::') >= 0)
+		return null;
+	if (match(ip, /^:[^:]/) || match(ip, /[^:]:$/))
+		return null;
+	let words = [ 0, 0, 0, 0, 0, 0, 0, 0 ];
+	let dc = index(ip, '::');
+	if (dc >= 0) {
+		let left = substr(ip, 0, dc);
+		let right = substr(ip, dc + 2);
+		if (index(right, '::') >= 0)
+			return null;
+		let la = (left == '') ? [] : split(left, ':');
+		let ra = (right == '') ? [] : split(right, ':');
+		if (length(la) + length(ra) > 7)
+			return null;
+		let pos = 0;
+		for (let seg in la) {
+			let v = parse_hex16(seg);
+			if (v < 0)
+				return null;
+			words[pos++] = v;
+		}
+		pos += 8 - (length(la) + length(ra));
+		for (let seg in ra) {
+			let v = parse_hex16(seg);
+			if (v < 0)
+				return null;
+			words[pos++] = v;
+		}
+	} else {
+		let la = split(ip, ':');
+		if (length(la) != 8)
+			return null;
+		for (let i = 0; i < 8; i++) {
+			let v = parse_hex16(la[i]);
+			if (v < 0)
+				return null;
+			words[i] = v;
+		}
+	}
+	return words;
+}
+
+function parse_ipv6_cidr(s, min_bits, max_bits) {
+	if (type(s) != 'string')
+		return null;
+	let p = split(trim_str(s), '/');
+	if (length(p) != 2 || !match(p[1], /^[0-9]+$/))
+		return null;
+	let w = parse_ipv6_words(p[0]);
+	let bits = int(p[1]);
+	if (!w || bits < min_bits || bits > max_bits)
+		return null;
+	return { raw: p[0] + '/' + bits, words: w, bits: bits };
+}
+
+function ipv6_cidr_overlaps(c1, c2) {
+	let a = parse_ipv6_cidr(c1, 1, 128);
+	let b = parse_ipv6_cidr(c2, 1, 128);
+	if (!a || !b)
+		return false;
+	let m = (a.bits < b.bits) ? a.bits : b.bits;
+	for (let i = 0; i < 8; i++) {
+		if (i * 16 >= m)
+			return true;
+		if ((i + 1) * 16 <= m) {
+			if (a.words[i] != b.words[i])
+				return false;
+		} else {
+			let shift = 16 - (m - i * 16);
+			if ((a.words[i] >> shift) != (b.words[i] >> shift))
+				return false;
+		}
+	}
+	return true;
+}
+
+function select_safe_tun_addr4(preferred, fake_cidr) {
+	let cands = [
+		'172.19.0.1/30',
+		'172.31.255.253/30',
+		'10.255.255.253/30',
+		'192.168.255.253/30',
+		'100.127.255.253/30',
+		'172.29.255.253/30'
+	];
+	let pref = parse_ipv4_cidr(preferred, 8, 30);
+	if (pref && !ipv4_cidr_overlaps(pref.raw, fake_cidr))
+		return pref.raw;
+	for (let c in cands) {
+		if (!ipv4_cidr_overlaps(c, fake_cidr))
+			return c;
+	}
+	return '172.19.0.1/30';
+}
+
+function select_safe_tun_addr6(preferred, fake_cidr) {
+	let cands = [
+		'fdfe:dcba:9876::1/126',
+		'fdff:7072:6973:6d00::1/126',
+		'fd70:7269:736d::1/126',
+		'fcff:7072:6973:6d00::1/126'
+	];
+	let pref = parse_ipv6_cidr(preferred, 8, 126);
+	if (pref && !ipv6_cidr_overlaps(pref.raw, fake_cidr))
+		return pref.raw;
+	for (let c in cands) {
+		if (!ipv6_cidr_overlaps(c, fake_cidr))
+			return c;
+	}
+	return 'fdfe:dcba:9876::1/126';
+}
+
 function parse_host_port(addr, default_port) {
 	let host = addr;
 	let port = default_port;
@@ -454,7 +612,13 @@ let sniffer_en = (getenv('PRISM_SNIFFER') || '1') == '1';
 let bypass_cn = (getenv('PRISM_BYPASS_CN') || '1') == '1';
 let fake4 = trim_str(getenv('PRISM_FAKE4') || '198.18.0.0/15');
 let fake6 = trim_str(getenv('PRISM_FAKE6') || 'fc00::/18');
+let tun_addr4 = select_safe_tun_addr4(getenv('PRISM_TUN_ADDR4') || '', fake4);
+let tun_addr6 = select_safe_tun_addr6(getenv('PRISM_TUN_ADDR6') || '', fake6);
 let cache_db = trim_str(getenv('PRISM_CACHE_DB') || getenv('PRISM_CACHE_FILE') || (runtime_dir + '/cache-singbox.db'));
+let local_dns_lines = split_lines(getenv('PRISM_LOCAL_DNS_NAMES') || '');
+let xfrmi_dev = trim_str(getenv('PRISM_XFRMI_DEV') || '');
+if (xfrmi_dev != '' && match(xfrmi_dev, /^[A-Za-z0-9._-]{1,15}$/) == null)
+	xfrmi_dev = '';
 
 // 1. Outbounds & Endpoints Normalization
 let removed_dns_tags = [];
@@ -532,6 +696,20 @@ if (direct_tag == null) {
 }
 tag_map_lc['direct'] = direct_tag;
 
+let xfrmi_tag = '';
+if (xfrmi_dev != '') {
+	xfrmi_tag = 'XFRMI-DIRECT';
+	if (!exists(seen_tags, xfrmi_tag)) {
+		seen_tags[xfrmi_tag] = true;
+		tag_map_lc['xfrmi-direct'] = xfrmi_tag;
+		push(outbounds, {
+			type: 'direct',
+			tag: xfrmi_tag,
+			bind_interface: xfrmi_dev
+		});
+	}
+}
+
 function resolve_non_direct_detour(raw_det) {
 	if (type(raw_det) != 'string')
 		return '';
@@ -561,6 +739,8 @@ for (let ob in outbounds) {
 			else if (lc(m) == 'direct')
 				add_unique_str(valid_members, direct_tag);
 		}
+		if (otype == 'selector' && xfrmi_tag != '' && !(xfrmi_tag in valid_members))
+			push(valid_members, xfrmi_tag);
 		if (length(valid_members) == 0)
 			push(valid_members, direct_tag);
 		ob.outbounds = valid_members;
@@ -615,9 +795,9 @@ if (primary_proxy_tag == null) {
 
 // 2. Inbounds (TUN + optional TPROXY in hybrid mode + Mixed + DNS listener)
 let listen_addr = ipv6_en ? '::' : '0.0.0.0';
-let tun_addrs = [ '198.18.0.1/30' ];
+let tun_addrs = [ tun_addr4 ];
 if (ipv6_en)
-	push(tun_addrs, 'fdfe:dcba:9876::1/126');
+	push(tun_addrs, tun_addr6);
 
 let inbounds = [
 	{
@@ -724,6 +904,23 @@ if (ipv6_en && fake6 != '')
 	fakeip_srv.inet6_range = fake6;
 valid_dns_tags['dns-fakeip'] = true;
 push(dns_servers, fakeip_srv);
+
+let local_dhcp_dns_tag = null;
+let local_fip_domains = [];
+let local_fip_suffixes = [];
+let local_fip_regexes = [];
+for (let pat in local_dns_lines)
+	classify_fakeip_pattern(pat, local_fip_domains, local_fip_suffixes, local_fip_regexes);
+if (length(local_fip_domains) > 0 || length(local_fip_suffixes) > 0 || length(local_fip_regexes) > 0) {
+	local_dhcp_dns_tag = 'dns-local-dhcp';
+	valid_dns_tags[local_dhcp_dns_tag] = true;
+	push(dns_servers, {
+		type: 'udp',
+		tag: local_dhcp_dns_tag,
+		server: '127.0.0.1',
+		server_port: 53
+	});
+}
 
 function sanitize_dialer_fields(obj) {
 	if (type(obj) != 'object')
@@ -1019,10 +1216,29 @@ if (type(src.route) == 'object' && type(src.route.rules) == 'array') {
 	}
 }
 
-function has_direct_ruleset_rule(rules_arr, rs_name, d_tag) {
+function has_direct_ruleset_rule(rules_arr, rs_name, d_tag, d_tags) {
 	for (let item in rules_arr) {
-		if (type(item) == 'object' && item.outbound == d_tag && length(keys(item)) == 2 &&
-		    type(item.rule_set) == 'array' && length(item.rule_set) == 1 && item.rule_set[0] == rs_name)
+		if (type(item) != 'object' || item.type == 'logical' || item.invert === true)
+			continue;
+		if (item.action && item.action != 'route')
+			continue;
+		let is_dir = (item.outbound == d_tag) ||
+		             (type(d_tags) == 'object' && type(item.outbound) == 'string' && exists(d_tags, item.outbound));
+		if (!is_dir)
+			continue;
+		let only_rs = true;
+		for (let k, v in item) {
+			if (k == 'rule_set' || k == 'outbound' || k == 'action')
+				continue;
+			if (k == 'invert' && v === false)
+				continue;
+			only_rs = false;
+			break;
+		}
+		if (!only_rs)
+			continue;
+		if ((type(item.rule_set) == 'array' && (rs_name in item.rule_set)) ||
+		    (type(item.rule_set) == 'string' && item.rule_set == rs_name))
 			return true;
 	}
 	return false;
@@ -1033,13 +1249,13 @@ if (bypass_cn && cfg_mode != 'global' && acl_wan_mode != 'whitelist') {
 		domain_suffix: [ 'cn', 'china' ],
 		outbound: direct_tag
 	});
-	if (('geosite-cn' in ruleset_tags) && !has_direct_ruleset_rule(route_rules, 'geosite-cn', direct_tag)) {
+	if (('geosite-cn' in ruleset_tags) && !has_direct_ruleset_rule(route_rules, 'geosite-cn', direct_tag, direct_tags)) {
 		push(route_rules, {
 			rule_set: [ 'geosite-cn' ],
 			outbound: direct_tag
 		});
 	}
-	if (('geoip-cn' in ruleset_tags) && !has_direct_ruleset_rule(route_rules, 'geoip-cn', direct_tag)) {
+	if (('geoip-cn' in ruleset_tags) && !has_direct_ruleset_rule(route_rules, 'geoip-cn', direct_tag, direct_tags)) {
 		push(route_rules, {
 			rule_set: [ 'geoip-cn' ],
 			outbound: direct_tag
@@ -1203,6 +1419,17 @@ let dns_rules = [
 	{ clash_mode: 'direct', server: direct_dns_tag }
 ];
 
+if (local_dhcp_dns_tag != null) {
+	let local_dhcp_rule = { server: local_dhcp_dns_tag };
+	if (length(local_fip_domains) > 0)
+		local_dhcp_rule.domain = local_fip_domains;
+	if (length(local_fip_suffixes) > 0)
+		local_dhcp_rule.domain_suffix = local_fip_suffixes;
+	if (length(local_fip_regexes) > 0)
+		local_dhcp_rule.domain_regex = local_fip_regexes;
+	push(dns_rules, local_dhcp_rule);
+}
+
 if (length(fip_domains) > 0 || length(fip_suffixes) > 0 || length(fip_regexes) > 0) {
 	let fip_bypass_rule = { server: direct_dns_tag };
 	if (length(fip_domains) > 0)
@@ -1231,14 +1458,41 @@ push(dns_rules, {
 	server: remote_dns_tag
 });
 
+function dns_mirror_key(dm) {
+	let canon = {};
+	for (let k in [ 'domain', 'domain_suffix', 'domain_keyword', 'domain_regex', 'rule_set' ]) {
+		if (!exists(dm, k) || type(dm[k]) != 'array')
+			continue;
+		let vals = [];
+		for (let v in dm[k]) {
+			if (type(v) == 'string')
+				add_unique_str(vals, v);
+		}
+		sort(vals);
+		canon[k] = vals;
+	}
+	return sprintf('%J', canon);
+}
+
 if (cfg_mode != 'direct') {
+	let seen_dns_mirrors = {};
 	for (let rr in route_rules) {
 		let dm = extract_dns_mirror_match(rr);
 		if (!dm)
 			continue;
 
-		if (rr.action == 'reject' ||
-		    (type(rr.outbound) == 'string' && (rr.outbound in removed_block_tags))) {
+		let is_rej = (rr.action == 'reject' ||
+		              (type(rr.outbound) == 'string' && (rr.outbound in removed_block_tags)));
+		let is_route = (!rr.action || rr.action == 'route') && type(rr.outbound) == 'string';
+		if (!is_rej && !is_route)
+			continue;
+
+		let dm_key = dns_mirror_key(dm);
+		if (exists(seen_dns_mirrors, dm_key))
+			continue;
+		seen_dns_mirrors[dm_key] = true;
+
+		if (is_rej) {
 			let dr_rej = shallow_clone_obj(dm);
 			dr_rej.action = 'reject';
 			if (rr.method == 'drop')
@@ -1247,7 +1501,7 @@ if (cfg_mode != 'direct') {
 			continue;
 		}
 
-		if ((!rr.action || rr.action == 'route') && type(rr.outbound) == 'string') {
+		if (is_route) {
 			if (exists(direct_tags, rr.outbound)) {
 				let dr_dir = shallow_clone_obj(dm);
 				dr_dir.server = direct_dns_tag;

@@ -1,16 +1,23 @@
 #!/bin/sh
-# FlowProxy unified runtime library (merging upstream lifecycle/ARP probe + local domain/policy features)
+# FlowProxy v2.0 unified runtime library:
+# - ZTE NPU (fnoffload / 16 MiB SE-HASH) coordination
+# - ICMP Redirect & strict RPF trap suppression with exact sysctl backup/restore
+# - Dual-stack (IPv4 + IPv6) policy routing & L2/L3 watchdog probing
+# - Deduplicated fallback plane & self-healing DNS backup/restore
 
 UCI_CONFIG="flowproxy"
 LOG_FILE="/var/log/flowproxy.log"
 NFT_CONF="/tmp/flowproxy/nft.conf"
 GENERATE_SCRIPT="/usr/share/flowproxy/generate_nft.sh"
+FP_ENGINE_BIN="${FP_ENGINE_BIN:-/usr/sbin/flowproxy-engine}"
 STATE_FILE="/var/run/flowproxy.running"
 DEGRADED_FILE="/var/run/flowproxy.degraded"
 PAUSE_REASON_FILE="/tmp/flowproxy/guard-paused"
 HEALTH_JSON_FILE="/tmp/flowproxy/health.json"
+ADBLOCK_SIG_FILE="/tmp/flowproxy/adblock.sig"
 GEN_FILE="/var/run/flowproxy.gen"
 MARK_FILE="/var/run/flowproxy.mark"
+SYSCTL_STATE_FILE="/var/run/flowproxy.sysctl.state"
 TARGET_FILE="/var/run/flowproxy.target"
 WD_CFG_FILE="/var/run/flowproxy.wd_cfg"
 WD_PID_FILE="/var/run/flowproxy.wd_pid"
@@ -53,6 +60,7 @@ log_msg() {
 	[ "$max_count" -lt 1 ] && max_count=1
 	[ "$max_count" -gt 10 ] && max_count=10
 
+	mkdir -p "$(dirname "$LOG_FILE")"
 	current_size=$(du -k "$LOG_FILE" 2>/dev/null | cut -f1 || true)
 	if [ "${current_size:-0}" -gt "$max_size" ]; then
 		rm -f "$LOG_FILE.old"
@@ -69,7 +77,153 @@ log_msg() {
 }
 
 _exec_clean_fd() {
-	"$@" 8>&- 9>&-
+	(
+		exec 8>&- 9>&- 1000>&- 2>/dev/null || true
+		"$@"
+	)
+}
+
+normalize_mark() {
+	local raw="${1:-0x666}"
+	case "$raw" in
+		0x*[!0-9a-fA-F]*|0X*[!0-9a-fA-F]*)
+			echo "0x666"
+			;;
+		0x*|0X*)
+			printf '0x%x\n' "$((raw))" 2>/dev/null || echo "0x666"
+			;;
+		''|*[!0-9]*)
+			echo "0x666"
+			;;
+		*)
+			printf '0x%x\n' "$raw" 2>/dev/null || echo "0x666"
+			;;
+	esac
+}
+
+is_reserved_routing_table() {
+	local t="${1:-}"
+	case "$t" in
+		''|*[!0-9]*|0|253|254|255) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+apply_github_proxy() {
+	local url="${1:-}"
+	local proxy="${2:-}"
+	[ -z "$proxy" ] && proxy=$(uci -q get "$UCI_CONFIG.global.github_proxy" || true)
+	proxy=$(printf '%s' "$proxy" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s#/*$##')
+	[ -n "$proxy" ] || { printf '%s\n' "$url"; return 0; }
+
+	case "$proxy" in
+		http://*|https://*) ;;
+		*) printf '%s\n' "$url"; return 0 ;;
+	esac
+
+	# Never double-prefix an already proxied URL
+	case "$url" in
+		"${proxy}/"*) printf '%s\n' "$url"; return 0 ;;
+	esac
+
+	# Strictly scope rewriting to GitHub raw/web domains (never api.github.com or Office365)
+	case "$url" in
+		https://github.com/*|https://raw.githubusercontent.com/*|https://gist.githubusercontent.com/*)
+			printf '%s/%s\n' "$proxy" "$url"
+			;;
+		*)
+			printf '%s\n' "$url"
+			;;
+	esac
+}
+
+fp_sanitize_elements() {
+	local stype="$1"
+	shift
+	if [ -x "$FP_ENGINE_BIN" ]; then
+		"$FP_ENGINE_BIN" sanitize-set "$stype" "$@"
+		return $?
+	fi
+
+	# Architecture-independent POSIX awk fallback for offline cross-arch validation
+	local strict=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--strict) strict=1; shift ;;
+			--public-only) shift ;;
+			*) break ;;
+		esac
+	done
+
+	LC_ALL=C awk -v stype="$stype" -v strict="$strict" '
+		function valid_v4_cidr(tok,   p, n, ip, plen, o, m, i) {
+			n = split(tok, p, "/")
+			if (n > 2) return 0
+			ip = p[1]
+			if (n == 2) {
+				if (p[2] !~ /^[0-9]+$/) return 0
+				plen = p[2] + 0
+				if (plen < 0 || plen > 32) return 0
+			}
+			m = split(ip, o, ".")
+			if (m != 4) return 0
+			for (i = 1; i <= 4; i++) {
+				if (o[i] !~ /^[0-9]+$/ || (length(o[i]) > 1 && substr(o[i], 1, 1) == "0")) return 0
+				if (o[i] + 0 > 255) return 0
+			}
+			return 1
+		}
+		function valid_v4_range(tok,   r, k) {
+			k = split(tok, r, "-")
+			if (k == 1) return valid_v4_cidr(tok)
+			if (k == 2) return valid_v4_cidr(r[1]) && valid_v4_cidr(r[2]) && index(r[1], "/") == 0 && index(r[2], "/") == 0
+			return 0
+		}
+		function valid_v6(tok,   p, n, plen) {
+			n = split(tok, p, "/")
+			if (n > 2) return 0
+			if (n == 2) {
+				if (p[2] !~ /^[0-9]+$/) return 0
+				plen = p[2] + 0
+				if (plen < 0 || plen > 128) return 0
+			}
+			return (p[1] ~ /^[0-9a-fA-F:]+$/ && index(p[1], ":") > 0)
+		}
+		function valid_port(tok,   r, k, lo, hi) {
+			k = split(tok, r, "-")
+			if (k == 1) {
+				if (tok !~ /^[0-9]+$/) return 0
+				lo = tok + 0
+				return (lo >= 1 && lo <= 65535)
+			}
+			if (k == 2 && r[1] ~ /^[0-9]+$/ && r[2] ~ /^[0-9]+$/) {
+				lo = r[1] + 0; hi = r[2] + 0
+				return (lo >= 1 && hi <= 65535 && lo <= hi)
+			}
+			return 0
+		}
+		function valid_mac(tok) {
+			return (tok ~ /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/)
+		}
+		{
+			sub(/\r/, "")
+			sub(/#.*/, "")
+			gsub(/[,;\t]+/, " ")
+			for (f = 1; f <= NF; f++) {
+				tok = $f
+				ok = 0
+				if (stype == "ipv4_addr") ok = valid_v4_range(tok)
+				else if (stype == "ipv6_addr") ok = valid_v6(tok)
+				else if (stype == "inet_service") ok = valid_port(tok)
+				else if (stype == "ether_addr") ok = valid_mac(tok)
+				if (!ok) {
+					if (strict == 1) exit 1
+					continue
+				}
+				print tolower(tok)
+			}
+		}
+	' "$@" | LC_ALL=C sort -u
 }
 
 acquire_lock() {
@@ -153,17 +307,43 @@ _is_router_own_ip() {
 	'
 }
 
+_is_router_own_ipv6() {
+	local tip
+	tip=$(fp_strip_v6_zone "$1" | tr 'A-F' 'a-f')
+	[ -n "$tip" ] || return 1
+	case "$tip" in ::1|::) return 0 ;; esac
+	ip -o -6 addr show 2>/dev/null | awk -v tip="$tip" '
+		{
+			for (i = 3; i <= NF; i++) {
+				if ($i == "inet6" && (i + 1) <= NF) {
+					split(tolower($(i + 1)), a, "/")
+					if (a[1] == tip) { found = 1; exit 0 }
+				}
+			}
+		}
+		END { exit(found ? 0 : 1) }
+	'
+}
+
 check_config() {
-	local proxy_server_ip_addr
-	proxy_server_ip_addr=$(uci -q get "$UCI_CONFIG.global.proxy_server_ip_addr" || true)
-	if [ -z "$proxy_server_ip_addr" ]; then
+	local proxy_ip proxy_ip6 routing_table
+	proxy_ip=$(uci -q get "$UCI_CONFIG.global.proxy_server_ip_addr" || true)
+	if [ -z "$proxy_ip" ]; then
 		log_msg error "proxy_server_ip_addr not configured"
 		return 1
 	fi
-	if _is_router_own_ip "$proxy_server_ip_addr"; then
-		log_msg error "proxy_server_ip_addr ($proxy_server_ip_addr) cannot be loopback or the router's own IP"
+	if _is_router_own_ip "$proxy_ip"; then
+		log_msg error "proxy_server_ip_addr ($proxy_ip) cannot be loopback or router own IP"
 		return 1
 	fi
+
+	routing_table=$(uci -q get "$UCI_CONFIG.global.routing_table" || true)
+	routing_table="${routing_table:-888}"
+	if is_reserved_routing_table "$routing_table"; then
+		log_msg error "routing_table ($routing_table) is reserved by Linux (0/253/254/255 forbidden)"
+		return 1
+	fi
+
 	local tcp_enabled udp_enabled
 	tcp_enabled=$(uci -q get "$UCI_CONFIG.global.tcp_enabled" || true); tcp_enabled="${tcp_enabled:-1}"
 	udp_enabled=$(uci -q get "$UCI_CONFIG.global.udp_enabled" || true); udp_enabled="${udp_enabled:-1}"
@@ -171,10 +351,23 @@ check_config() {
 		log_msg error "Both TCP and UDP diversion are disabled"
 		return 1
 	fi
+
 	fp_policy_load || {
 		log_msg error "Invalid pre-routing policy configuration"
 		return 1
 	}
+
+	if [ "$FP_IPV6_DIVERT" = "1" ]; then
+		proxy_ip6=$(fp_strip_v6_zone "$(uci -q get "$UCI_CONFIG.global.proxy_server_ipv6_addr" || true)")
+		if [ -z "$proxy_ip6" ]; then
+			log_msg error "ipv6_mode=divert requires proxy_server_ipv6_addr"
+			return 1
+		fi
+		if _is_router_own_ipv6 "$proxy_ip6"; then
+			log_msg error "proxy_server_ipv6_addr ($proxy_ip6) cannot be loopback or router own IPv6"
+			return 1
+		fi
+	fi
 	return 0
 }
 
@@ -193,7 +386,6 @@ detect_iface_by_ip() {
 	local target_ip="$1"
 	[ -z "$target_ip" ] && return 1
 
-	# 1. Longest-prefix match against local IPv4 interface subnets (immune to policy routing).
 	local matched_dev
 	matched_dev=$(ip -o -4 addr show 2>/dev/null | awk -v tip="$target_ip" '
 		function ip2int(ip,   a, n) {
@@ -217,32 +409,23 @@ detect_iface_by_ip() {
 					plen = (cidr[2] != "") ? int(cidr[2]) : 32
 					if (addr < 0 || plen < 0 || plen > 32) continue
 					if (plen == 0) {
-						if (plen > best_plen) {
-							best_plen = plen
-							best_dev = dev
-						}
+						if (plen > best_plen) { best_plen = plen; best_dev = dev }
 					} else {
 						factor = 2 ^ (32 - plen)
-						if (int(t / factor) == int(addr / factor)) {
-							if (plen > best_plen) {
-								best_plen = plen
-								best_dev = dev
-							}
+						if (int(t / factor) == int(addr / factor) && plen > best_plen) {
+							best_plen = plen; best_dev = dev
 						}
 					}
 				}
 			}
 		}
-		END {
-			if (best_dev != "") print best_dev
-		}
+		END { if (best_dev != "") print best_dev }
 	' || true)
 	if [ -n "$matched_dev" ]; then
 		echo "$matched_dev"
 		return 0
 	fi
 
-	# 2. Fallback: direct route lookup via kernel fib.
 	local route_line route_dev
 	route_line=$(ip -4 route get "$target_ip" 2>/dev/null | head -n 1 || true)
 	case "$route_line" in
@@ -269,7 +452,9 @@ resolve_proxy_iface() {
 	if [ "$conf_iface" = "auto" ]; then
 		resolved=$(detect_iface_by_ip "$proxy_ip" || true)
 		if [ -z "$resolved" ]; then
-			log_msg warn "Unable to auto-detect interface for ${proxy_ip:-empty}, falling back to br-lan"
+			if [ -n "$proxy_ip" ] && [ "${FLOWPROXY_PREVIEW:-0}" != "1" ]; then
+				log_msg warn "Unable to auto-detect interface for $proxy_ip, falling back to br-lan"
+			fi
 			resolved="br-lan"
 		fi
 	else
@@ -277,6 +462,132 @@ resolve_proxy_iface() {
 	fi
 
 	resolve_master_iface "$resolved"
+}
+
+resolve_neighbor_mac() {
+	local tip
+	tip=$(fp_strip_v6_zone "${1:-}")
+	local iface="${2:-}"
+	[ -n "$tip" ] || return 1
+
+	local mac=""
+	if [ -r /proc/net/arp ]; then
+		mac=$(awk -v tip="$tip" -v ifc="$iface" '
+			NR > 1 && $1 == tip && $3 != "0x0" && tolower($4) != "00:00:00:00:00:00" {
+				if (ifc == "" || $6 == ifc) {
+					print tolower($4)
+					exit
+				}
+			}
+		' /proc/net/arp 2>/dev/null || true)
+	fi
+
+	if [ -z "$mac" ]; then
+		if [ -n "$iface" ]; then
+			mac=$(ip neigh show to "$tip" dev "$iface" 2>/dev/null | awk '
+				{
+					for (i = 1; i < NF; i++) {
+						if ($i == "lladdr") { print tolower($(i + 1)); exit }
+					}
+				}' || true)
+		else
+			mac=$(ip neigh show to "$tip" 2>/dev/null | awk '
+				{
+					for (i = 1; i < NF; i++) {
+						if ($i == "lladdr") { print tolower($(i + 1)); exit }
+					}
+				}' || true)
+		fi
+	fi
+
+	case "$mac" in
+		[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f])
+			[ "$mac" != "00:00:00:00:00:00" ] || return 1
+			printf '%s\n' "$mac"
+			return 0
+			;;
+	esac
+	return 1
+}
+
+# Suppress ICMP Redirects (prevents client route cache poisoning on fallback)
+# and relax strict rp_filter=1 -> 2 on the sidecar interface, restoring on teardown.
+apply_iface_sysctls() {
+	local iface="$1"
+	[ -n "$iface" ] && [ -d "/proc/sys/net/ipv4/conf/$iface" ] || return 0
+
+	if [ -f "$SYSCTL_STATE_FILE" ]; then
+		local prev_iface
+		prev_iface=$(sed -n 's/^iface=//p' "$SYSCTL_STATE_FILE" 2>/dev/null | head -n 1)
+		if [ -n "$prev_iface" ] && [ "$prev_iface" != "$iface" ]; then
+			restore_iface_sysctls
+		fi
+	fi
+
+	if [ ! -f "$SYSCTL_STATE_FILE" ]; then
+		local old_redir old_rpf
+		old_redir=$(cat "/proc/sys/net/ipv4/conf/$iface/send_redirects" 2>/dev/null || echo "")
+		old_rpf=$(cat "/proc/sys/net/ipv4/conf/$iface/rp_filter" 2>/dev/null || echo "")
+		{
+			printf 'iface=%s\n' "$iface"
+			printf 'send_redirects=%s\n' "$old_redir"
+			printf 'rp_filter=%s\n' "$old_rpf"
+		} > "${SYSCTL_STATE_FILE}.tmp" && mv -f "${SYSCTL_STATE_FILE}.tmp" "$SYSCTL_STATE_FILE"
+	fi
+
+	[ -w "/proc/sys/net/ipv4/conf/$iface/send_redirects" ] && \
+		echo 0 > "/proc/sys/net/ipv4/conf/$iface/send_redirects" 2>/dev/null || true
+
+	local cur_rpf
+	cur_rpf=$(cat "/proc/sys/net/ipv4/conf/$iface/rp_filter" 2>/dev/null || echo 0)
+	if [ "$cur_rpf" = "1" ] && [ -w "/proc/sys/net/ipv4/conf/$iface/rp_filter" ]; then
+		echo 2 > "/proc/sys/net/ipv4/conf/$iface/rp_filter" 2>/dev/null || true
+	fi
+}
+
+restore_iface_sysctls() {
+	[ -f "$SYSCTL_STATE_FILE" ] || return 0
+	local iface old_redir old_rpf
+	iface=$(sed -n 's/^iface=//p' "$SYSCTL_STATE_FILE" 2>/dev/null | head -n 1)
+	old_redir=$(sed -n 's/^send_redirects=//p' "$SYSCTL_STATE_FILE" 2>/dev/null | head -n 1)
+	old_rpf=$(sed -n 's/^rp_filter=//p' "$SYSCTL_STATE_FILE" 2>/dev/null | head -n 1)
+
+	if [ -n "$iface" ] && [ -d "/proc/sys/net/ipv4/conf/$iface" ]; then
+		[ -n "$old_redir" ] && [ -w "/proc/sys/net/ipv4/conf/$iface/send_redirects" ] && \
+			echo "$old_redir" > "/proc/sys/net/ipv4/conf/$iface/send_redirects" 2>/dev/null || true
+		[ -n "$old_rpf" ] && [ -w "/proc/sys/net/ipv4/conf/$iface/rp_filter" ] && \
+			echo "$old_rpf" > "/proc/sys/net/ipv4/conf/$iface/rp_filter" 2>/dev/null || true
+	fi
+	rm -f "$SYSCTL_STATE_FILE"
+}
+
+# Coordinate ZTE NPU hardware flowtable offload (nf_flow_table -> fnoffload.ko -> npu.ko)
+# so domestic IPv4/IPv6 bypass flows and sidecar WAN tunnels achieve 2.5G/10G 0-CPU offload.
+sync_npu_fw4_offload() {
+	local assist
+	assist=$(uci -q get "$UCI_CONFIG.global.npu_offload_assist" || true)
+	[ "${assist:-1}" = "1" ] || return 0
+
+	local npu_ready=0 p
+	for p in /sys/bus/platform/devices/*.ethernet/offload_info; do
+		[ -r "$p" ] || continue
+		if grep -q 'ready=1' "$p" 2>/dev/null; then
+			npu_ready=1
+			break
+		fi
+	done
+	[ "$npu_ready" = "1" ] || return 0
+
+	local fw_sw fw_hw
+	fw_sw=$(uci -q get firewall.@defaults[0].flow_offloading || echo 0)
+	fw_hw=$(uci -q get firewall.@defaults[0].flow_offloading_hw || echo 0)
+	if [ "$fw_sw" != "1" ] || [ "$fw_hw" != "1" ]; then
+		log_msg info "ZTE NPU hardware offload detected (ready=1); enabling fw4 flow_offloading_hw"
+		uci -q set firewall.@defaults[0].flow_offloading='1' || return 0
+		uci -q set firewall.@defaults[0].flow_offloading_hw='1' || return 0
+		uci -q commit firewall || return 0
+		_exec_clean_fd /etc/init.d/firewall reload >/dev/null 2>&1 || true
+	fi
 }
 
 _run_probe_cmd() {
@@ -298,10 +609,9 @@ _run_probe_cmd() {
 iface_supports_arp() {
 	local iface="$1"
 	[ -d "/sys/class/net/$iface" ] || return 1
-	local flags
-	flags=$(cat "/sys/class/net/$iface/flags" 2>/dev/null || true)
+	local flags=""
+	IFS= read -r flags < "/sys/class/net/$iface/flags" 2>/dev/null || flags=""
 	[ -z "$flags" ] && return 0
-	# IFF_NOARP(0x80) | IFF_POINTOPOINT(0x10) | IFF_LOOPBACK(0x8) = 0x98
 	if [ $((flags & 0x98)) -ne 0 ]; then
 		return 1
 	fi
@@ -332,15 +642,100 @@ check_proxy_alive() {
 	return 1
 }
 
+check_proxy_alive_v6() {
+	local ip6
+	ip6=$(fp_strip_v6_zone "$1")
+	local iface="$2"
+	[ -n "$ip6" ] && [ -n "$iface" ] || return 1
+
+	_run_probe_cmd ping -6 -c 1 -W 1 -I "$iface" "$ip6" && return 0
+	if ip -6 neigh show to "$ip6" dev "$iface" 2>/dev/null | grep -qE "REACHABLE|DELAY|PROBE"; then
+		return 0
+	fi
+	return 1
+}
+
 write_health_status() {
 	local state="$1"
 	local paused="${2:-0}"
 	local bad="${3:-0}"
 	local good="${4:-0}"
-	mkdir -p /tmp/flowproxy
+	local now="${5:-}"
+	[ -n "$now" ] || now=$(date +%s)
+	[ -d /tmp/flowproxy ] || mkdir -p /tmp/flowproxy
 	printf '{"state":"%s","paused":%s,"failures":%s,"successes":%s,"checked_at":%s}\n' \
-		"$state" "$paused" "$bad" "$good" "$(date +%s)" > "${HEALTH_JSON_FILE}.next"
+		"$state" "$paused" "$bad" "$good" "$now" > "${HEALTH_JSON_FILE}.next"
 	mv -f "${HEALTH_JSON_FILE}.next" "$HEALTH_JSON_FILE"
+}
+
+compute_adblock_sig() {
+	{
+		printf 'urls=%s\n' "$(uci -q get "$UCI_CONFIG.global.adblock_urls" || true)"
+		printf 'resp=%s\n' "$(uci -q get "$UCI_CONFIG.global.adblock_response" || true)"
+		printf 'allow=%s\n' "$(uci -q get "$UCI_CONFIG.global.adblock_whitelist" || true)"
+		printf 'block=%s\n' "$(uci -q get "$UCI_CONFIG.global.adblock_custom_domains" || true)"
+		ls -ln /tmp/flowproxy/adblock-src/src_*.txt 2>/dev/null | awk '{print $5, $6, $7, $8, $9}'
+	} | { md5sum 2>/dev/null || cat; }
+}
+
+write_adblock_sig() {
+	mkdir -p /tmp/flowproxy
+	compute_adblock_sig > "${ADBLOCK_SIG_FILE}.next.$$" 2>/dev/null && \
+		mv -f "${ADBLOCK_SIG_FILE}.next.$$" "$ADBLOCK_SIG_FILE" || \
+		rm -f "${ADBLOCK_SIG_FILE}.next.$$"
+}
+
+ensure_adblock_compiled() {
+	local ab_en
+	ab_en=$(uci -q get "$UCI_CONFIG.global.adblock_enabled" || true)
+	[ "${ab_en:-0}" = "1" ] || return 0
+	[ -x "$FP_ENGINE_BIN" ] || return 0
+
+	local cur_sig old_sig=""
+	cur_sig=$(compute_adblock_sig)
+	[ -f "$ADBLOCK_SIG_FILE" ] && old_sig=$(cat "$ADBLOCK_SIG_FILE" 2>/dev/null || true)
+
+	# Reuse active FPAB image in tmpfs shared memory only when rules & custom domains signature matches
+	local st_json
+	st_json=$("$FP_ENGINE_BIN" npu-status 2>/dev/null || true)
+	case "$st_json" in
+		*'"adblock_storage":"tmpfs"'*)
+			if [ -n "$cur_sig" ] && [ "$cur_sig" = "$old_sig" ]; then
+				return 0
+			fi
+			;;
+	esac
+
+	mkdir -p /tmp/flowproxy
+	local allow_f="/tmp/flowproxy/ab-custom-allow.$$"
+	local block_f="/tmp/flowproxy/ab-custom-block.$$"
+	{ uci -q get "$UCI_CONFIG.global.adblock_whitelist" || true; } | tr ' ' '\n' > "$allow_f"
+	{ uci -q get "$UCI_CONFIG.global.adblock_custom_domains" || true; } | tr ' ' '\n' > "$block_f"
+
+	set -- --allow "$allow_f" --block "$block_f"
+	for f in /tmp/flowproxy/adblock-src/*.txt; do
+		[ -f "$f" ] && set -- "$@" "$f"
+	done
+	if "$FP_ENGINE_BIN" adblock-compile "$@" >/dev/null 2>&1; then
+		printf '%s\n' "$cur_sig" > "$ADBLOCK_SIG_FILE"
+	fi
+	rm -f "$allow_f" "$block_f"
+}
+
+reload_or_start_dns_daemon() {
+	local pid=""
+	if [ -s /tmp/flowproxy/dns.ready ]; then
+		pid=$(cat /tmp/flowproxy/dns.ready 2>/dev/null || true)
+	fi
+	case "$pid" in
+		''|*[!0-9]*) pid="" ;;
+		*) kill -0 "$pid" 2>/dev/null || pid="" ;;
+	esac
+
+	if [ -n "$pid" ]; then
+		kill -HUP "$pid" 2>/dev/null && return 0
+	fi
+	_exec_clean_fd /etc/init.d/flowproxy-dns start >/dev/null 2>&1 && _wait_dns_ready
 }
 
 generate_nft_cache() {
@@ -416,18 +811,23 @@ apply_nft_rules() {
 	}
 	mkdir -p /tmp/flowproxy
 
+	if [ "$FP_ADBLOCK" = "1" ]; then
+		ensure_adblock_compiled
+	elif [ -x "$FP_ENGINE_BIN" ]; then
+		rm -f "$ADBLOCK_SIG_FILE"
+		"$FP_ENGINE_BIN" seddr-scrub --adblock-only >/dev/null 2>&1 || true
+	fi
+
 	local had_dns=0
 	[ -s /tmp/flowproxy/dns.ready ] && had_dns=1
 
-	if [ "$FP_DOMAIN_ACTIVE" = "1" ]; then
+	if [ "$FP_DNS_BRIDGE_ACTIVE" = "1" ]; then
 		fp_dns_config > /tmp/flowproxy/dns.next.conf
 		if ! /usr/sbin/flowproxy-dns /tmp/flowproxy/dns.next.conf --check; then
 			rm -f /tmp/flowproxy/dns.next.conf
 			log_msg error "flowproxy-dns configuration validation failed"
 			return 1
 		fi
-		# Stop DNS workers before final cache restore so newly cached IPs are included atomically.
-		_exec_clean_fd /etc/init.d/flowproxy-dns stop >/dev/null 2>&1 || true
 	else
 		rm -f /tmp/flowproxy/dns.next.conf
 		[ "$had_dns" = "0" ] || _exec_clean_fd /etc/init.d/flowproxy-dns stop >/dev/null 2>&1 || true
@@ -436,17 +836,14 @@ apply_nft_rules() {
 	local staged="/tmp/flowproxy/nft.staged.$$"
 	if ! generate_nft_cache "$staged" || ! nft -f "$staged"; then
 		rm -f "$staged" /tmp/flowproxy/dns.next.conf
-		if [ "$had_dns" = "1" ] && [ -s /tmp/flowproxy/dns.conf ]; then
-			_exec_clean_fd /etc/init.d/flowproxy-dns start >/dev/null 2>&1 || true
-		fi
 		log_msg error "Atomic nftables rule application failed; existing rules retained"
 		return 1
 	fi
 	mv -f "$staged" "$NFT_CONF"
 
-	if [ "$FP_DOMAIN_ACTIVE" = "1" ]; then
+	if [ "$FP_DNS_BRIDGE_ACTIVE" = "1" ]; then
 		mv -f /tmp/flowproxy/dns.next.conf /tmp/flowproxy/dns.conf
-		if ! _exec_clean_fd /etc/init.d/flowproxy-dns start >/dev/null 2>&1 || ! _wait_dns_ready; then
+		if ! reload_or_start_dns_daemon; then
 			log_msg error "DNS bridge helper did not become ready"
 			return 1
 		fi
@@ -456,54 +853,78 @@ apply_nft_rules() {
 }
 
 restore_nft_rules() {
-	fp_policy_load || return 1
-	if [ "$FP_DOMAIN_ACTIVE" != "1" ] && [ -s "$NFT_CONF" ]; then
-		log_msg info "Restoring nftables rules from cached $NFT_CONF"
-		if nft -c -f "$NFT_CONF" >/dev/null 2>&1 && nft -f "$NFT_CONF" >/dev/null 2>&1; then
-			return 0
-		fi
-		log_msg warn "Cached nftables config invalid, regenerating..."
-	fi
+	# Always regenerate fresh (<25 ms) so rotated PPPoE IPv6 LAN prefixes and sidecar L2 MACs are current
 	apply_nft_rules
 }
 
 add_route() {
-	local proxy_server_ip_addr interface traffic_mark routing_table rule_priority
-	proxy_server_ip_addr=$(uci -q get "$UCI_CONFIG.global.proxy_server_ip_addr" || true)
-	interface=$(resolve_proxy_iface "" "$proxy_server_ip_addr")
-	traffic_mark=$(uci -q get "$UCI_CONFIG.global.traffic_mark" || true); traffic_mark="${traffic_mark:-0x666}"
+	local proxy_ip proxy_ip6 interface traffic_mark routing_table rule_priority
+	proxy_ip=$(uci -q get "$UCI_CONFIG.global.proxy_server_ip_addr" || true)
+	proxy_ip6=$(fp_strip_v6_zone "$(uci -q get "$UCI_CONFIG.global.proxy_server_ipv6_addr" || true)")
+	interface=$(resolve_proxy_iface "" "$proxy_ip")
+	traffic_mark=$(normalize_mark "$(uci -q get "$UCI_CONFIG.global.traffic_mark" || true)")
 	routing_table=$(uci -q get "$UCI_CONFIG.global.routing_table" || true); routing_table="${routing_table:-888}"
 	rule_priority=$(uci -q get "$UCI_CONFIG.global.rule_priority" || true); rule_priority="${rule_priority:-10000}"
 
+	if is_reserved_routing_table "$routing_table"; then
+		log_msg error "Refusing reserved routing table ID: $routing_table"
+		return 1
+	fi
+
+	fp_policy_load || return 1
 	delete_route "quiet"
+	apply_iface_sysctls "$interface"
 
-	log_msg info "Setting up routing table $routing_table and rule for mark $traffic_mark (priority $rule_priority, dev $interface)..."
+	log_msg info "Setting up routing table $routing_table and rule for mark $traffic_mark (priority $rule_priority, dev $interface, ipv6=$FP_IPV6_MODE)..."
 
-	while ip rule del fwmark "$traffic_mark" lookup "$routing_table" 2>/dev/null; do :; done
-	ip route flush table "$routing_table" 2>/dev/null || true
+	while ip -4 rule del fwmark "$traffic_mark" lookup "$routing_table" 2>/dev/null; do :; done
+	ip -4 route flush table "$routing_table" 2>/dev/null || true
 
 	local err
-	if ! err=$(ip route add default via "$proxy_server_ip_addr" dev "$interface" table "$routing_table" 2>&1); then
+	if ! err=$(ip -4 route add default via "$proxy_ip" dev "$interface" table "$routing_table" 2>&1); then
 		if ip link show dev "$interface" >/dev/null 2>&1 &&
-		   err=$(ip route add default via "$proxy_server_ip_addr" dev "$interface" table "$routing_table" onlink 2>&1); then
-			log_msg warn "Added route with onlink flag while $interface subnet is settling"
+		   err=$(ip -4 route add default via "$proxy_ip" dev "$interface" table "$routing_table" onlink 2>&1); then
+			log_msg warn "Added IPv4 route with onlink flag while $interface subnet is settling"
 		else
 			rm -f "$MARK_FILE"
-			log_msg error "Failed to add default route via $proxy_server_ip_addr dev $interface: $err"
+			log_msg error "Failed to add IPv4 route via $proxy_ip dev $interface: $err"
 			return 1
 		fi
 	fi
 
-	echo "$traffic_mark:$routing_table:$rule_priority" > "$MARK_FILE"
-	if err=$(ip rule add fwmark "$traffic_mark" lookup "$routing_table" priority "$rule_priority" 2>&1); then
-		log_msg info "Route active: via $proxy_server_ip_addr dev $interface table $routing_table mark $traffic_mark priority $rule_priority"
-		return 0
+	local v6_active=0
+	if [ "$FP_IPV6_DIVERT" = "1" ] && [ -n "$proxy_ip6" ]; then
+		while ip -6 rule del fwmark "$traffic_mark" lookup "$routing_table" 2>/dev/null; do :; done
+		ip -6 route flush table "$routing_table" 2>/dev/null || true
+		if ! err=$(ip -6 route add default via "$proxy_ip6" dev "$interface" table "$routing_table" 2>&1); then
+			if ! err=$(ip -6 route add default via "$proxy_ip6" dev "$interface" table "$routing_table" onlink 2>&1); then
+				delete_route "quiet"
+				log_msg error "Failed to add IPv6 route via $proxy_ip6 dev $interface: $err"
+				return 1
+			fi
+		fi
+		v6_active=1
 	fi
 
-	log_msg error "Failed to add ip rule: $err"
-	delete_route "quiet"
-	rm -f "$MARK_FILE"
-	return 1
+	echo "$traffic_mark:$routing_table:$rule_priority:$v6_active" > "$MARK_FILE"
+	if ! err=$(ip -4 rule add fwmark "$traffic_mark" lookup "$routing_table" priority "$rule_priority" 2>&1); then
+		log_msg error "Failed to add IPv4 ip rule: $err"
+		delete_route "quiet"
+		rm -f "$MARK_FILE"
+		return 1
+	fi
+
+	if [ "$v6_active" = "1" ]; then
+		if ! err=$(ip -6 rule add fwmark "$traffic_mark" lookup "$routing_table" priority "$rule_priority" 2>&1); then
+			log_msg error "Failed to add IPv6 ip rule: $err"
+			delete_route "quiet"
+			rm -f "$MARK_FILE"
+			return 1
+		fi
+	fi
+
+	log_msg info "Route active: v4=$proxy_ip v6=${proxy_ip6:-off} dev=$interface table=$routing_table mark=$traffic_mark"
+	return 0
 }
 
 delete_route() {
@@ -520,7 +941,7 @@ delete_route() {
 	fi
 
 	local curr_mark curr_table curr_prio
-	curr_mark=$(uci -q get "$UCI_CONFIG.global.traffic_mark" || true); curr_mark="${curr_mark:-0x666}"
+	curr_mark=$(normalize_mark "$(uci -q get "$UCI_CONFIG.global.traffic_mark" || true)")
 	curr_table=$(uci -q get "$UCI_CONFIG.global.routing_table" || true); curr_table="${curr_table:-888}"
 	curr_prio=$(uci -q get "$UCI_CONFIG.global.rule_priority" || true); curr_prio="${curr_prio:-10000}"
 
@@ -529,9 +950,14 @@ delete_route() {
 	_safe_del_rule() {
 		local m="$1" t="$2" p="$3"
 		[ -z "$m" ] || [ -z "$t" ] && return
-		[ -n "$p" ] && while ip rule del fwmark "$m" lookup "$t" priority "$p" 2>/dev/null; do :; done
-		while ip rule del fwmark "$m" lookup "$t" 2>/dev/null; do :; done
-		ip route flush table "$t" 2>/dev/null || true
+		is_reserved_routing_table "$t" && return
+		[ -n "$p" ] && while ip -4 rule del fwmark "$m" lookup "$t" priority "$p" 2>/dev/null; do :; done
+		while ip -4 rule del fwmark "$m" lookup "$t" 2>/dev/null; do :; done
+		ip -4 route flush table "$t" 2>/dev/null || true
+
+		[ -n "$p" ] && while ip -6 rule del fwmark "$m" lookup "$t" priority "$p" 2>/dev/null; do :; done
+		while ip -6 rule del fwmark "$m" lookup "$t" 2>/dev/null; do :; done
+		ip -6 route flush table "$t" 2>/dev/null || true
 	}
 
 	_safe_del_rule "$old_mark" "$old_table" "$old_prio"
@@ -554,20 +980,17 @@ _norm_server_list() {
 	echo "$out"
 }
 
-# Verify whether a local loopback port has an actual live DNS listener (never flowproxy-dns/dnsmasq/mDNS).
 _is_local_port_listening() {
 	local port="$1"
 	case "$port" in ''|*[!0-9]*) return 1 ;; esac
 	[ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
 
-	# FlowProxy's own bridge port (5533) and dnsmasq's own port are never valid upstream targets
 	[ "$port" -eq 5533 ] && return 1
 	local dnsmasq_port
 	dnsmasq_port=$(uci -q get dhcp.@dnsmasq[0].port || true)
 	dnsmasq_port="${dnsmasq_port:-53}"
 	[ "$port" -eq "$dnsmasq_port" ] && return 1
 
-	# Port 5353 is mDNS; reject if only mDNS daemons are running without a local DNS resolver
 	if [ "$port" -eq 5353 ]; then
 		if pidof umdns avahi-daemon mdnsd >/dev/null 2>&1 &&
 		   ! pidof smartdns mosdns AdGuardHome chinadns-ng dnsproxy dnscrypt-proxy unbound https-dns-proxy sing-box xray clash mihomo >/dev/null 2>&1; then
@@ -575,7 +998,6 @@ _is_local_port_listening() {
 		fi
 	fi
 
-	# Unit/mock hook for offline shell testing
 	if [ -n "${FP_MOCK_LISTEN_PORTS:-}" ]; then
 		case " $FP_MOCK_LISTEN_PORTS " in *" $port "*) return 0 ;; *) return 1 ;; esac
 	fi
@@ -612,14 +1034,12 @@ _is_local_port_listening() {
 	return 1
 }
 
-# Strip FlowProxy's own bridge (127.0.0.1#5533), dead loopback stubs (e.g. 127.0.0.1#5353 with no listener),
-# and optionally FlowProxy's own proxy_server_ip_addr target when recovering from an unbacked-up state.
-# Sets global FP_CLEAN_SERVERS, FP_DROPPED_SERVERS, FP_HAS_GLOBAL_SERVER.
 _sanitize_dns_servers() {
 	local raw="${1:-}"
 	local strip_proxy="${2:-0}"
-	local proxy_ip proxy_port
+	local proxy_ip proxy_ip6 proxy_port
 	proxy_ip=$(uci -q get "$UCI_CONFIG.global.proxy_server_ip_addr" || true)
+	proxy_ip6=$(fp_strip_v6_zone "$(uci -q get "$UCI_CONFIG.global.proxy_server_ipv6_addr" || true)")
 	proxy_port=$(uci -q get "$UCI_CONFIG.global.proxy_server_dns_port" || true); proxy_port="${proxy_port:-53}"
 
 	FP_CLEAN_SERVERS=""
@@ -655,16 +1075,15 @@ _sanitize_dns_servers() {
 				[ "$is_scoped" = "0" ] && s="${host}#${port}"
 				;;
 		esac
+		host=$(fp_strip_v6_zone "$host")
 
-		# 1. Always strip FlowProxy's own local DNS bridge
 		if { [ "$host" = "127.0.0.1" ] || [ "$host" = "::1" ]; } && [ "$port" = "5533" ]; then
 			FP_DROPPED_SERVERS=1
 			continue
 		fi
 
-		# 2. Strip dead/unbound loopback ports (e.g. stale 127.0.0.1#5353 with no listener)
 		case "$host" in
-			127.*|::1|0.0.0.0)
+			127.*|::1|0.0.0.0|::)
 				if ! _is_local_port_listening "$port"; then
 					FP_DROPPED_SERVERS=1
 					continue
@@ -672,11 +1091,13 @@ _sanitize_dns_servers() {
 				;;
 		esac
 
-		# 3. Strip FlowProxy's own sidecar DNS target when sanitizing unbacked-up hijack state
-		if [ "$strip_proxy" = "1" ] && [ -n "$proxy_ip" ] && [ "$host" = "$proxy_ip" ]; then
-			if [ "$port" = "$proxy_port" ] || [ "$port" = "53" ] || [ "$port" = "5353" ]; then
-				FP_DROPPED_SERVERS=1
-				continue
+		if [ "$strip_proxy" = "1" ]; then
+			if { [ -n "$proxy_ip" ] && [ "$host" = "$proxy_ip" ]; } ||
+			   { [ -n "$proxy_ip6" ] && [ "$(printf '%s' "$host" | tr 'A-F' 'a-f')" = "$(printf '%s' "$proxy_ip6" | tr 'A-F' 'a-f')" ]; }; then
+				if [ "$port" = "$proxy_port" ] || [ "$port" = "53" ] || [ "$port" = "5353" ]; then
+					FP_DROPPED_SERVERS=1
+					continue
+				fi
 			fi
 		fi
 
@@ -833,15 +1254,18 @@ setup_dns() {
 	proxy_server_dns_port=$(uci -q get "$UCI_CONFIG.global.proxy_server_dns_port" || true); proxy_server_dns_port="${proxy_server_dns_port:-53}"
 	proxy_server_ip_addr=$(uci -q get "$UCI_CONFIG.global.proxy_server_ip_addr" || true)
 
-	if [ "${dns_proxy_enabled:-0}" != "1" ] && [ "$FP_DOMAIN_ACTIVE" != "1" ]; then
+	if [ "${dns_proxy_enabled:-0}" != "1" ] && [ "$FP_DNS_BRIDGE_ACTIVE" != "1" ]; then
 		cleanup_dns
 		return $?
 	fi
 
-	[ -z "$proxy_server_ip_addr" ] && { log_msg error "proxy_server_ip_addr not configured, cannot setup DNS"; return 1; }
-
-	local dns_target="${proxy_server_ip_addr}#${proxy_server_dns_port}"
-	[ "$FP_DOMAIN_ACTIVE" = "1" ] && dns_target="127.0.0.1#5533"
+	local dns_target=""
+	if [ "$FP_DNS_BRIDGE_ACTIVE" = "1" ]; then
+		dns_target="127.0.0.1#5533"
+	else
+		[ -z "$proxy_server_ip_addr" ] && { log_msg error "proxy_server_ip_addr not configured, cannot setup DNS"; return 1; }
+		dns_target="${proxy_server_ip_addr}#${proxy_server_dns_port}"
+	fi
 
 	log_msg info "Setting DNS upstream to $dns_target"
 	_backup_dns_if_needed || return 1
@@ -856,7 +1280,6 @@ restore_dnsmasq_from_backup() {
 		dns_redirect=$(_read_dns_backup_field "dns_redirect")
 		servers=$(_read_dns_backup_field "servers")
 
-		# Re-validate backed-up servers so a previously poisoned backup (e.g. dead 127.0.0.1#5353 / #5533) heals automatically
 		_sanitize_dns_servers "$servers" "0"
 		if [ "$FP_HAS_GLOBAL_SERVER" = "0" ] && [ -z "$(uci -q get dhcp.@dnsmasq[0].serversfile || true)" ]; then
 			if [ "$FP_DROPPED_SERVERS" = "1" ] || [ "$noresolv" = "1" ]; then
@@ -879,7 +1302,6 @@ cleanup_dns() {
 		restore_dnsmasq_from_backup || return 1
 		rm -f "$DNS_BACKUP_FILE"
 	else
-		# Self-heal if backup file was lost (e.g. sysupgrade/crash) while dhcp.@dnsmasq[0] still holds FlowProxy or dead loopback DNS
 		local cur_noresolv cur_redirect cur_servers
 		cur_noresolv=$(uci -q get dhcp.@dnsmasq[0].noresolv || true)
 		cur_redirect=$(uci -q get dhcp.@dnsmasq[0].dns_redirect || true)
@@ -908,18 +1330,44 @@ cleanup_dns() {
 	return 0
 }
 
+# Single deduplicated fallback plane transition (replaces 3 former duplicate blocks).
+# dns_mode: "keep_backup" (hot-degrade), "cleanup" (full stop), "preserve_dns" (restart).
+enter_direct_fallback_plane() {
+	local dns_mode="${1:-keep_backup}"
+	_exec_clean_fd /etc/init.d/flowproxy-dns stop >/dev/null 2>&1 || true
+	delete_route "quiet"
+	delete_nft
+	restore_iface_sysctls
+
+	case "$dns_mode" in
+		preserve_dns) ;;
+		keep_backup)
+			local dns_proxy_enabled
+			dns_proxy_enabled=$(uci -q get "$UCI_CONFIG.global.dns_proxy_enabled" || true)
+			if [ "${dns_proxy_enabled:-0}" = "1" ] || [ "${FP_DNS_BRIDGE_ACTIVE:-0}" = "1" ]; then
+				_backup_dns_if_needed || return 1
+				restore_dnsmasq_from_backup || return 1
+			else
+				cleanup_dns || true
+			fi
+			;;
+		cleanup|*)
+			cleanup_dns || log_msg warn "cleanup_dns reported an error while stopping"
+			;;
+	esac
+	return 0
+}
+
 do_degrade() {
 	local reason="${1:-device}"
 	local proxy_ip
 	proxy_ip=$(uci -q get "$UCI_CONFIG.global.proxy_server_ip_addr" || true)
 	log_msg warn "Health check ($reason) failed for ${proxy_ip:-unknown}; hot-degrading FlowProxy to direct mode..."
+	fp_policy_load || true
 	mkdir -p /tmp/flowproxy
 	printf '%s\n' "$reason" > "$PAUSE_REASON_FILE"
 	touch "$DEGRADED_FILE"
-	_exec_clean_fd /etc/init.d/flowproxy-dns stop >/dev/null 2>&1 || true
-	delete_route "quiet"
-	delete_nft
-	restore_dnsmasq_from_backup || true
+	enter_direct_fallback_plane "keep_backup" || true
 	log_msg warn "FlowProxy hot-degraded to direct mode (monitoring remains active)"
 	return 0
 }
@@ -930,15 +1378,11 @@ do_recover() {
 	log_msg info "Health checks recovered for ${proxy_ip:-unknown}; restoring FlowProxy..."
 	restore_nft_rules || return 1
 	if ! add_route; then
-		_exec_clean_fd /etc/init.d/flowproxy-dns stop >/dev/null 2>&1 || true
-		delete_nft
+		enter_direct_fallback_plane "keep_backup" || true
 		return 1
 	fi
 	if ! setup_dns; then
-		restore_dnsmasq_from_backup || true
-		_exec_clean_fd /etc/init.d/flowproxy-dns stop >/dev/null 2>&1 || true
-		delete_route "quiet"
-		delete_nft
+		enter_direct_fallback_plane "keep_backup" || true
 		return 1
 	fi
 	rm -f "$DEGRADED_FILE" "$PAUSE_REASON_FILE"

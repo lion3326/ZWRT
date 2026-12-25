@@ -1,393 +1,445 @@
 msgid ""
-msgstr ""
-"Content-Type: text/plain; charset=UTF-8\n"
-"Project-Id-Version: luci-app-flowproxy\n"
+msgstr "Content-Type: text/plain; charset=UTF-8"
 
-msgid "(%d lines)"
-msgstr ""
-
-msgid "(n/a)"
-msgstr ""
-
-msgid "(no content / table not loaded)"
-msgstr ""
-
-msgid "ARP / Ping (L2/L3, universal for transparent gateways)"
-msgstr ""
-
-msgid "ARP / Ping + SOCKS5 port handshake"
-msgstr ""
-
-msgid "ARP / Ping checks L2/L3 reachability without requiring an open SOCKS5 port on LAN. Choose SOCKS5 mode only if the sidecar exposes a LAN SOCKS5 listener."
-msgstr ""
-
-msgid "Action"
-msgstr ""
-
-msgid "Add rule"
-msgstr ""
-
-msgid "Advanced"
-msgstr ""
-
-msgid "Apple services"
-msgstr ""
-
-msgid "Auto detect"
-msgstr ""
-
-msgid "Automatic fallback is disabled"
-msgstr ""
-
-msgid "Automatic scheduled update"
-msgstr ""
-
-msgid "Bundled rules"
-msgstr ""
-
-msgid "Bypass the NAS for the IPv4 ranges in the Apple service list. Rules update daily. Existing manual IP and domain bypass rules remain independent when this switch is off."
-msgstr ""
-
-msgid "Cancel"
-msgstr ""
-
-msgid "Case-insensitive substring matching anywhere in the domain name. Broad keywords can bypass unrelated domains."
-msgstr ""
-
-msgid "Chnroute status"
-msgstr ""
-
-msgid "Choose a FlowProxy JSON backup smaller than 1 MiB."
-msgstr ""
-
-msgid "Choose backup and import"
-msgstr ""
-
-msgid "Clear Logs"
-msgstr ""
-
-msgid "Clear logs?"
-msgstr ""
-
-msgid "Configuration export failed."
+msgid "FlowProxy"
 msgstr ""
 
 msgid "Configuration import failed."
 msgstr ""
 
-msgid "Configuration imported and applied successfully."
+msgid "Import is still running. Check the service status before retrying."
 msgstr ""
 
-msgid "Consecutive failures before fallback"
+msgid "Update timed out; existing rules remain active."
 msgstr ""
 
-msgid "Consecutive successes before recovery"
+msgid "Confirmation"
 msgstr ""
 
-msgid "Copied"
+msgid "Cancel"
 msgstr ""
 
-msgid "Copy Config"
+msgid "Confirm"
 msgstr ""
 
-msgid "Counter"
+msgid "(no content / table not loaded)"
 msgstr ""
 
-msgid "Current Status"
+msgid "Downloading, validating and reloading rules..."
 msgstr ""
 
-msgid "Custom nftables sets"
+msgid "Updating Rules"
 msgstr ""
 
-msgid "DNS Redirection"
+msgid "Failed to start background update."
 msgstr ""
 
-msgid "Daily (every 24 hours)"
+msgid "Updated and hot-reloaded successfully (%d active rules)."
 msgstr ""
 
-msgid "Device check is failing; waiting for the failure threshold"
-msgstr ""
-
-msgid "Device probe mode"
-msgstr ""
-
-msgid "Device unavailable; device fallback is disabled"
-msgstr ""
-
-msgid "Device unavailable; direct routing is active"
-msgstr ""
-
-msgid "Direct Apple service IP ranges"
-msgstr ""
-
-msgid "Direct Microsoft service IP ranges (Microsoft 365)"
-msgstr ""
-
-msgid "Direct domain DNS server"
-msgstr ""
-
-msgid "Direct domain status"
-msgstr ""
-
-msgid "Disabled"
-msgstr ""
-
-msgid "Disabled or no domain rules configured"
-msgstr ""
-
-msgid "DomainKeyword"
-msgstr ""
-
-msgid "DomainSuffix"
-msgstr ""
-
-msgid "Download URL"
-msgstr ""
-
-msgid "Download backup"
-msgstr ""
-
-msgid "Download failed"
-msgstr ""
-
-msgid "Downloading chnroute data..."
-msgstr ""
-
-msgid "Downloading, validating and reloading chnroute data..."
-msgstr ""
-
-msgid "Element Type"
-msgstr ""
-
-msgid "Elements"
-msgstr ""
-
-msgid "Enable FlowProxy"
-msgstr ""
-
-msgid "Enable direct domains"
-msgstr ""
-
-msgid "Enabled"
-msgstr ""
-
-msgid "Enter a domain name without a URL scheme, path or port."
+msgid "Download or validation failed; existing rules preserved."
 msgstr ""
 
 msgid "Error: %s"
 msgstr ""
 
-msgid "Every 3 days (72 hours)"
+msgid "Pick LAN Devices"
 msgstr ""
 
-msgid "Expecting: %s"
+msgid "Scanning DHCP leases, ARP and IPv6 neighbor tables..."
 msgstr ""
 
-msgid "Export configuration"
+msgid "Direct Bypass MAC List (@no_proxy_src_mac)"
 msgstr ""
 
-msgid "Export saved settings, ordered rules, device/IP/port lists, direct domains and referenced list files. Temporary DNS backups and connection caches are excluded."
+msgid "Proxy Whitelist MAC List (@proxy_src_mac)"
 msgstr ""
 
-msgid "Failed to restart FlowProxy service."
+msgid "Direct Bypass IPv4 List (@no_proxy_src_ip_v4)"
 msgstr ""
 
-msgid "Failed to start the update."
+msgid "Proxy Whitelist IPv4 List (@proxy_src_ip_v4)"
 msgstr ""
 
-msgid "Fallback status"
+msgid "Target list:"
 msgstr ""
 
-msgid "Fallback when proxy internet access is unavailable"
+msgid "No active LAN hosts found in DHCP or neighbor tables."
 msgstr ""
 
-msgid "Fallback when the proxy device is unavailable"
+msgid "Hostname"
 msgstr ""
 
-msgid "File Path"
+msgid "Added %d device entries to @%s. Click \"Save & Apply\" to activate."
 msgstr ""
 
-msgid "FlowProxy"
+msgid "Add Selected"
 msgstr ""
 
-msgid "FlowProxy is stopped"
+msgid "Whitelisted"
 msgstr ""
 
-msgid "FlowProxy service restarted successfully."
+msgid "Whitelist"
 msgstr ""
 
-msgid "Force upstream DNS to proxy server"
+msgid "Recent Blocked Domains"
 msgstr ""
 
-msgid "Generated Config"
+msgid "Time"
 msgstr ""
 
-msgid "Health check interval (seconds)"
+msgid "Domain"
 msgstr ""
 
-msgid "Healthy"
+msgid "Action"
 msgstr ""
 
-msgid "Import and apply"
+msgid "No blocked domains recorded yet."
 msgstr ""
 
-msgid "Import configuration"
+msgid "Close"
 msgstr ""
 
-msgid "Import is still running. Check the service status before retrying."
-msgstr ""
-
-msgid "Import replaces all saved FlowProxy settings, rules and lists, including its enable switch. Unsaved page changes will be discarded. Rules are validated first; an apply failure restores the previous configuration."
-msgstr ""
-
-msgid "Imported rules"
-msgstr ""
-
-msgid "Invalid IPv4 address or CIDR"
-msgstr ""
-
-msgid "Invalid MAC address"
-msgstr ""
-
-msgid "Invalid port or range"
-msgstr ""
-
-msgid "Last updated"
-msgstr ""
-
-msgid "Last verified"
-msgstr ""
-
-msgid "Lists"
-msgstr ""
-
-msgid "Live Runtime State"
-msgstr ""
-
-msgid "Log Level"
-msgstr ""
-
-msgid "Log Size (KB)"
-msgstr ""
-
-msgid "Logs"
-msgstr ""
-
-msgid "LuCI Support for FlowProxy Traffic Diversion"
-msgstr ""
-
-msgid "Master switch updated."
-msgstr ""
-
-msgid "Match Type"
-msgstr ""
-
-msgid "Match Value"
-msgstr ""
-
-msgid "Matches the domain itself and all subdomains, for example example.com and tracker.example.com."
-msgstr ""
-
-msgid "Matching domains are resolved directly by the router. Their IPv4 addresses bypass the NAS. Cached addresses are restored on reload. Devices must use the router DNS; shared CDN addresses can also bypass the proxy."
-msgstr ""
-
-msgid "Max rotated log files"
-msgstr ""
-
-msgid "Microsoft 365 services"
-msgstr ""
-
-msgid "Monthly (every 30 days)"
-msgstr ""
-
-msgid "Network interface"
-msgstr ""
-
-msgid "Periodically download to a temporary file, validate CIDRs and nftables syntax, atomically replace the list, and hot-reload the live nftables set without interrupting connections."
-msgstr ""
-
-msgid "Please set download_url first"
-msgstr ""
-
-msgid "Pre-routing"
-msgstr ""
-
-msgid "Preview"
-msgstr ""
-
-msgid "Probe timeout (seconds)"
-msgstr ""
-
-msgid "Proxy SOCKS port"
-msgstr ""
-
-msgid "Proxy internet check is failing; waiting for the failure threshold"
-msgstr ""
-
-msgid "Proxy internet probe URLs"
-msgstr ""
-
-msgid "Proxy internet unavailable; direct routing is active"
-msgstr ""
-
-msgid "Proxy server DNS port"
-msgstr ""
-
-msgid "Proxy server IP address"
-msgstr ""
-
-msgid "Proxy server interface"
-msgstr ""
-
-msgid "Quick add:"
-msgstr ""
-
-msgid "RPC error: %s"
-msgstr ""
-
-msgid "Refresh Logs"
-msgstr ""
-
-msgid "Refresh Status"
+msgid "degraded (direct fallback)"
 msgstr ""
 
 msgid "Restart"
 msgstr ""
 
-msgid "Restarting FlowProxy service..."
+msgid "running"
 msgstr ""
 
-msgid "Restore direct routing and the original router DNS when the sidecar proxy device or required router DNS bridge is unavailable. Resume diversion automatically after recovery."
+msgid "stopped"
+msgstr ""
+
+msgid "NPU Ready (%d flows)"
+msgstr ""
+
+msgid "NPU Initializing"
+msgstr ""
+
+msgid "fw4 Offload On"
+msgstr ""
+
+msgid "fw4 Offload Off"
+msgstr ""
+
+msgid "Enable HW Offload"
+msgstr ""
+
+msgid "Software Fastpath"
+msgstr ""
+
+msgid "Prism is also active — disable one to avoid conflicts"
+msgstr ""
+
+msgid "not enabled"
+msgstr ""
+
+msgid "running - degraded direct fallback"
+msgstr ""
+
+msgid "not running"
+msgstr ""
+
+msgid "paused (direct fallback)"
 msgstr ""
 
 msgid "Router DNS bridge"
 msgstr ""
 
-msgid "Routing Table ID"
+msgid "AdBlock: %d blocked"
 msgstr ""
 
-msgid "Rule Priority"
+msgid "AAAA filtered: %d"
 msgstr ""
 
-msgid "Rules"
+msgid "system default DNS"
 msgstr ""
 
-msgid "Running; %d cached IPv4 addresses"
+msgid "Apple services"
 msgstr ""
 
-msgid "Service IP rules"
+msgid "Microsoft 365 services"
 msgstr ""
 
-msgid "Set type mismatch: expected %s, got %s"
+msgid "Enabled"
+msgstr ""
+
+msgid "Disabled"
+msgstr ""
+
+msgid "%d IPv4 / %d IPv6 ranges"
+msgstr ""
+
+msgid "Last verified"
+msgstr ""
+
+msgid "Imported rules"
+msgstr ""
+
+msgid "Bundled rules"
+msgstr ""
+
+msgid "Update failed; keeping the last valid rules"
+msgstr ""
+
+msgid "(%d lines)"
+msgstr ""
+
+msgid "(not downloaded yet)"
+msgstr ""
+
+msgid "%d %s ranges"
+msgstr ""
+
+msgid "Last updated"
+msgstr ""
+
+msgid "Running (%d IPv4 / %d IPv6 cached)"
+msgstr ""
+
+msgid "Inactive"
+msgstr ""
+
+msgid "CPU RAM"
+msgstr ""
+
+msgid "Not compiled"
+msgstr ""
+
+msgid "%d rules / %d allowed (%s)"
+msgstr ""
+
+msgid "Blocked: %d / %d"
+msgstr ""
+
+msgid "Updated"
+msgstr ""
+
+msgid "Recent Blocked"
+msgstr ""
+
+msgid "Healthy"
+msgstr ""
+
+msgid "Stopped"
+msgstr ""
+
+msgid "Fallback disabled"
+msgstr ""
+
+msgid "Proxy probe failing..."
+msgstr ""
+
+msgid "Internet probe failing..."
+msgstr ""
+
+msgid "Proxy offline (direct fallback)"
+msgstr ""
+
+msgid "Proxy internet down (direct fallback)"
+msgstr ""
+
+msgid "Proxy offline (fallback disabled)"
+msgstr ""
+
+msgid "Waiting for health checks"
+msgstr ""
+
+msgid "no logs available"
+msgstr ""
+
+msgid "Restarting Service"
+msgstr ""
+
+msgid "Restarting FlowProxy service..."
+msgstr ""
+
+msgid "FlowProxy service restarted successfully."
+msgstr ""
+
+msgid "Failed to restart FlowProxy service."
+msgstr ""
+
+msgid "RPC error: %s"
+msgstr ""
+
+msgid "Configuration export failed."
+msgstr ""
+
+msgid "Import and apply"
+msgstr ""
+
+msgid "Choose a FlowProxy JSON backup smaller than 2 MiB."
+msgstr ""
+
+msgid "Unsupported FlowProxy backup format/version."
+msgstr ""
+
+msgid "Validating and applying configuration..."
+msgstr ""
+
+msgid "Uploading configuration: %d%%"
+msgstr ""
+
+msgid "Configuration imported and applied successfully."
+msgstr ""
+
+msgid "Unable to read the backup file."
+msgstr ""
+
+msgid "Import configuration"
+msgstr ""
+
+msgid "Replaces all saved settings, rules, and lists. Changes are validated before applying."
+msgstr ""
+
+msgid "Transparent sidecar gateway routing with DNS diversion and AdBlock. Direct traffic uses NPU hardware offload; DNS and AdBlock run on CPU."
 msgstr ""
 
 msgid "Settings"
 msgstr ""
 
-msgid "TCP Matching Rules"
+msgid "Pre-routing"
 msgstr ""
 
-msgid "Test HTTPS access through the proxy SOCKS5 port, using its current domain routing policies. If every probe URL fails repeatedly, restore direct routing. Direct fallback does not make blocked websites accessible."
+msgid "Rules"
+msgstr ""
+
+msgid "Lists"
+msgstr ""
+
+msgid "AdBlock"
+msgstr ""
+
+msgid "Advanced"
+msgstr ""
+
+msgid "Preview"
+msgstr ""
+
+msgid "Logs"
+msgstr ""
+
+msgid "Current Status"
+msgstr ""
+
+msgid "checking..."
+msgstr ""
+
+msgid "Hardware Offload"
+msgstr ""
+
+msgid "DNS & AdBlock"
+msgstr ""
+
+msgid "Watchdog Status"
+msgstr ""
+
+msgid "Enable FlowProxy"
+msgstr ""
+
+msgid "Force upstream DNS to proxy server"
+msgstr ""
+
+msgid "Proxy server IPv4 address"
+msgstr ""
+
+msgid "Proxy server DNS port"
+msgstr ""
+
+msgid "Proxy server interface"
+msgstr ""
+
+msgid "Auto detect"
+msgstr ""
+
+msgid "IPv6 mode"
+msgstr ""
+
+msgid "Native IPv6 Direct (default)"
+msgstr ""
+
+msgid "Smart Dual-Stack (CN IPv6 direct, filter proxy AAAA)"
+msgstr ""
+
+msgid "Full Dual-Stack (divert IPv4 + IPv6)"
+msgstr ""
+
+msgid "Smart Dual-Stack keeps domestic IPv6 direct while preventing IPv6 leaks on IPv4-only gateways."
+msgstr ""
+
+msgid "Proxy server IPv6 address"
+msgstr ""
+
+msgid "Prefer a link-local (fe80::) or ULA (fd00::) address so WAN prefix changes do not break routing."
+msgstr ""
+
+msgid "LAN device mode"
+msgstr ""
+
+msgid "All devices (except bypass list)"
+msgstr ""
+
+msgid "Blacklist (listed devices bypass)"
+msgstr ""
+
+msgid "Whitelist (only listed devices proxy)"
+msgstr ""
+
+msgid "Quick device selector"
+msgstr ""
+
+msgid "Pick from online LAN devices..."
+msgstr ""
+
+msgid "Destination ports"
+msgstr ""
+
+msgid "All TCP & UDP ports"
+msgstr ""
+
+msgid "Web ports only (80, 443, 8080, 8443)"
+msgstr ""
+
+msgid "Custom ports"
+msgstr ""
+
+msgid "Custom proxied ports"
+msgstr ""
+
+msgid "Block proxied QUIC (UDP/443)"
+msgstr ""
+
+msgid "Drops proxied UDP/443 so browsers fall back to TCP/443; direct traffic is unaffected."
+msgstr ""
+
+msgid "Hijack LAN DNS (port 53)"
+msgstr ""
+
+msgid "Redirects LAN port 53 queries to router DNS (exempts the proxy gateway)."
+msgstr ""
+
+msgid "Enter a domain name without a URL scheme, path or port."
+msgstr ""
+
+msgid "Use letters, digits, dots, underscores or hyphens."
+msgstr ""
+
+msgid "Use up to five HTTPS probe URLs without credentials or whitespace."
+msgstr ""
+
+msgid "Invalid AdBlock subscription URL."
+msgstr ""
+
+msgid "Invalid HTTP/HTTPS download URL."
+msgstr ""
+
+msgid "Routing Table IDs 0, 253, 254, and 255 are reserved by Linux kernel."
+msgstr ""
+
+msgid "Proxy server IPv4 address is required when FlowProxy is enabled."
 msgstr ""
 
 msgid "The proxy server IP address cannot be a loopback or router local IP address."
@@ -399,143 +451,419 @@ msgstr ""
 msgid "The proxy server IP address must be within the subnet of the selected interface (%s)."
 msgstr ""
 
-msgid "Traffic Mark"
+msgid "A valid non-loopback proxy server IPv6 address is required in IPv6 divert mode."
 msgstr ""
 
-msgid "Traffic diversion based on nftables rules. The service will automatically start/stop when you click \"Save & Apply\"."
+msgid "GitHub mirror"
 msgstr ""
 
-msgid "UDP Matching Rules"
+msgid "Prefix for github.com and raw.githubusercontent.com rule downloads."
 msgstr ""
 
-msgid "Unable to read the backup file."
+msgid "Direct (disabled)"
 msgstr ""
 
-msgid "Unsupported FlowProxy backup format/version."
+msgid "Direct Apple IPs"
 msgstr ""
 
-msgid "Update Chnroute"
+msgid "Bypass proxy for Apple IPv4/IPv6 ranges."
 msgstr ""
 
-msgid "Update failed; keeping the last valid rules"
+msgid "Custom Apple IP URL"
 msgstr ""
 
-msgid "Update interval"
+msgid "Leave empty for default"
 msgstr ""
 
-msgid "Update now"
+msgid "Supports Clash .list or plain CIDR format."
 msgstr ""
 
-msgid "Update requested. The status below refreshes automatically; existing rules remain active during download."
+msgid "Direct Microsoft 365 IPs"
+msgstr ""
+
+msgid "Bypass proxy for Microsoft 365 global and China ranges."
+msgstr ""
+
+msgid "Custom Microsoft 365 IP URL"
+msgstr ""
+
+msgid "Leave empty for official endpoint"
+msgstr ""
+
+msgid "Supports Microsoft JSON, Clash .list, or plain CIDR."
+msgstr ""
+
+msgid "Service IP rules"
 msgstr ""
 
 msgid "Update service IP rules"
 msgstr ""
 
-msgid "Updated and reloaded successfully (%d rules)."
+msgid "Update now"
 msgstr ""
 
-msgid "Updated successfully."
+msgid "Updating Apple / Microsoft 365 IP ranges..."
 msgstr ""
 
-msgid "Uploading configuration: %d%%"
+msgid "Direct domains"
 msgstr ""
 
-msgid "Up to five HTTPS URLs. Any successful response keeps diversion active; all URLs must fail to count a failed round. These checks cover the policies used by these domains, not every proxy group."
+msgid "Resolve matching domains locally and route their IPs directly."
 msgstr ""
 
-msgid "Use an HTTPS URL without credentials or whitespace."
+msgid "Domain suffix"
 msgstr ""
 
-msgid "Use letters, digits, dots, underscores or hyphens."
+msgid "Matches the domain and all its subdomains."
 msgstr ""
 
-msgid "Use the official Microsoft 365 Worldwide and China IPv4 ranges for Office, Outlook, OneDrive and Teams. Rules update daily; this does not bypass all Azure or all Microsoft domains."
+msgid "Domain keyword"
 msgstr ""
 
-msgid "Use up to five HTTPS probe URLs without credentials or whitespace."
+msgid "Direct domain DNS server"
 msgstr ""
 
-msgid "Validating and applying configuration..."
+msgid "Direct domain status"
 msgstr ""
 
-msgid "Waiting for health checks"
+msgid "Quick add:"
 msgstr ""
 
-msgid "Watchdog Status"
+msgid "Master switch updated."
+msgstr ""
+
+msgid "Enable protocol"
+msgstr ""
+
+msgid "Add rule"
+msgstr ""
+
+msgid "Reset Rule Templates"
+msgstr ""
+
+msgid "Delete all current %s rules and restore defaults?"
+msgstr ""
+
+msgid "Reset %s Rules"
+msgstr ""
+
+msgid "Match Type"
+msgstr ""
+
+msgid "Match Value"
+msgstr ""
+
+msgid "Expecting: %s"
+msgstr ""
+
+msgid "Unsafe characters in match expression"
+msgstr ""
+
+msgid "Set type mismatch: expected %s, got %s"
+msgstr ""
+
+msgid "Invalid IPv4 address or CIDR"
+msgstr ""
+
+msgid "Invalid IPv6 address or CIDR"
+msgstr ""
+
+msgid "Invalid MAC address"
+msgstr ""
+
+msgid "Invalid port or range"
+msgstr ""
+
+msgid "Counter"
+msgstr ""
+
+msgid "TCP Matching Rules"
+msgstr ""
+
+msgid "UDP Matching Rules"
+msgstr ""
+
+msgid "Quick LAN device import"
+msgstr ""
+
+msgid "Bypass Source MAC"
+msgstr ""
+
+msgid "Proxy Source MAC"
+msgstr ""
+
+msgid "Bypass Source IPv4"
+msgstr ""
+
+msgid "Proxy Source IPv4"
+msgstr ""
+
+msgid "Bypass Dest IPv4"
+msgstr ""
+
+msgid "Bypass Source IPv6"
+msgstr ""
+
+msgid "Proxy Source IPv6"
+msgstr ""
+
+msgid "Bypass Dest IPv6"
+msgstr ""
+
+msgid "Bypass TCP Ports"
+msgstr ""
+
+msgid "Bypass UDP Ports"
+msgstr ""
+
+msgid "Elements"
+msgstr ""
+
+msgid "Private IPv4"
+msgstr ""
+
+msgid "Private IPv6"
+msgstr ""
+
+msgid "Auto-generate"
+msgstr ""
+
+msgid "File Path"
+msgstr ""
+
+msgid "Download URL"
+msgstr ""
+
+msgid "Scheduled update"
+msgstr ""
+
+msgid "Periodically download, validate, and hot-reload the list."
+msgstr ""
+
+msgid "Update interval"
+msgstr ""
+
+msgid "Daily (every 24 hours)"
+msgstr ""
+
+msgid "Every 3 days (72 hours)"
 msgstr ""
 
 msgid "Weekly (every 7 days)"
 msgstr ""
 
-msgid "%d IPv4 ranges"
+msgid "Monthly (every 30 days)"
 msgstr ""
 
-msgid "auto_generate"
+msgid "List status"
 msgstr ""
 
-msgid "checking..."
+msgid "Update list"
 msgstr ""
 
-msgid "chnroute_dst_ip_v4"
+msgid "Please set download_url first"
 msgstr ""
 
-msgid "degraded (direct fallback)"
+msgid "Updating @%s..."
 msgstr ""
 
-msgid "elements"
+msgid "China IPv4"
 msgstr ""
 
-msgid "enable protocol"
+msgid "China IPv6"
 msgstr ""
 
-msgid "loading logs..."
+msgid "Custom nftables sets"
+msgstr ""
+
+msgid "Element Type"
+msgstr ""
+
+msgid "Online sync"
+msgstr ""
+
+msgid "Please set both File Path and Download URL first."
+msgstr ""
+
+msgid "AdBlock Status"
+msgstr ""
+
+msgid "Enable DNS AdBlock"
+msgstr ""
+
+msgid "Blocks ad domains and CNAME trackers in CPU RAM (does not use NPU)."
+msgstr ""
+
+msgid "Block response"
+msgstr ""
+
+msgid "NXDOMAIN (recommended)"
+msgstr ""
+
+msgid "Zero IP (0.0.0.0 / ::)"
+msgstr ""
+
+msgid "Subscription URLs"
+msgstr ""
+
+msgid "Supports AdGuard/ABP, hosts, dnsmasq, and plain domain lists."
+msgstr ""
+
+msgid "Blocked domains"
+msgstr ""
+
+msgid "Whitelist domains"
+msgstr ""
+
+msgid "Always allowed (including subdomains), overriding subscriptions."
+msgstr ""
+
+msgid "Update rules"
+msgstr ""
+
+msgid "Updating and compiling AdBlock rules..."
+msgstr ""
+
+msgid "Test domain"
+msgstr ""
+
+msgid "Invalid domain"
+msgstr ""
+
+msgid "BLOCKED (rule: %s · %s)"
+msgstr ""
+
+msgid "WHITELISTED (rule: %s)"
+msgstr ""
+
+msgid "PASS (not blocked)"
+msgstr ""
+
+msgid "Test"
+msgstr ""
+
+msgid "Auto-enable NPU offload"
+msgstr ""
+
+msgid "Enables fw4 hardware flow offload when ZTE NPU is available."
+msgstr ""
+
+msgid "Conntrack fastpath"
+msgstr ""
+
+msgid "Auto (recommended)"
+msgstr ""
+
+msgid "Always on"
+msgstr ""
+
+msgid "TCP MSS clamping"
+msgstr ""
+
+msgid "Prevents MTU issues over PPPoE or tunnel links."
+msgstr ""
+
+msgid "Traffic Mark"
+msgstr ""
+
+msgid "Routing Table ID"
+msgstr ""
+
+msgid "Rule Priority"
+msgstr ""
+
+msgid "Fallback when proxy is unreachable"
+msgstr ""
+
+msgid "Restores direct routing and router DNS if the proxy device goes offline."
+msgstr ""
+
+msgid "Probe method"
+msgstr ""
+
+msgid "ARP / Ping"
+msgstr ""
+
+msgid "SOCKS5 handshake"
+msgstr ""
+
+msgid "Fallback when proxy internet fails"
+msgstr ""
+
+msgid "Proxy SOCKS port"
+msgstr ""
+
+msgid "Proxy internet probe URLs"
+msgstr ""
+
+msgid "Use an HTTPS URL without credentials or whitespace."
+msgstr ""
+
+msgid "Health check interval (seconds)"
+msgstr ""
+
+msgid "Probe timeout (seconds)"
+msgstr ""
+
+msgid "Consecutive failures before fallback"
+msgstr ""
+
+msgid "Consecutive successes before recovery"
+msgstr ""
+
+msgid "Fallback status"
+msgstr ""
+
+msgid "Export configuration"
+msgstr ""
+
+msgid "Download backup"
+msgstr ""
+
+msgid "Download a backup of all settings, rules, and lists."
+msgstr ""
+
+msgid "Choose backup and import"
+msgstr ""
+
+msgid "Generated Config"
+msgstr ""
+
+msgid "Live Runtime State"
 msgstr ""
 
 msgid "loading..."
 msgstr ""
 
-msgid "no logs available"
+msgid "(failed to load)"
 msgstr ""
 
-msgid "no_proxy_dst_ip_v4"
+msgid "Refresh"
 msgstr ""
 
-msgid "no_proxy_dst_tcp_ports"
+msgid "Copied"
 msgstr ""
 
-msgid "no_proxy_dst_udp_ports"
+msgid "Copy Config"
 msgstr ""
 
-msgid "no_proxy_src_ip_v4"
+msgid "Log Level"
 msgstr ""
 
-msgid "no_proxy_src_mac"
+msgid "Log Size (KB)"
 msgstr ""
 
-msgid "not enabled"
+msgid "Max rotated log files"
 msgstr ""
 
-msgid "not running"
+msgid "Refresh Logs"
 msgstr ""
 
-msgid "paused (direct fallback)"
+msgid "Clear Logs"
 msgstr ""
 
-msgid "private_dst_ip_v4"
+msgid "Clear logs?"
 msgstr ""
 
-msgid "reset %s templates"
-msgstr ""
-
-msgid "running"
-msgstr ""
-
-msgid "running - degraded direct fallback"
-msgstr ""
-
-msgid "stopped"
-msgstr ""
-
-msgid "this will delete ALL current %s rules and generate default templates. are you sure?"
+msgid "loading logs..."
 msgstr ""

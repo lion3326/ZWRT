@@ -2,13 +2,13 @@ From: Fall Fall <fallfx@outlook.com>
 Subject: [PATCH] wifi: ath12k: add DT-gated ZTE Stock Direct WOE offload
 
 Add Stock Direct REO8 + TCL3/WBM4 wireless hardware offload client for
-ZX279133 QCN9224 endpoints marked with zte,woe-offload in Device Tree.
+ZX279133 QCN6224/QCN9224 endpoints marked with zte,woe-offload in Device Tree.
 
 Signed-off-by: Fall Fall <fallfx@outlook.com>
 ---
 --- a/drivers/net/wireless/ath/ath12k/Makefile
 +++ b/drivers/net/wireless/ath/ath12k/Makefile
-@@ -21,7 +21,8 @@
+@@ -21,7 +21,8 @@ ath12k-y += core.o \
  	    pci.o \
  	    dp_mon.o \
  	    fw.o \
@@ -28,7 +28,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  #include "dp_tx.h"
  #include "dp_rx.h"
  #include "debug.h"
-@@ -164,6 +165,7 @@
+@@ -164,6 +165,7 @@ int ath12k_core_suspend_late(struct ath1
  	if (ret <= 0)
  		return ret;
  
@@ -36,22 +36,21 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	ath12k_acpi_stop(ab);
  
  	ath12k_hif_irq_disable(ab);
-@@ -675,9 +677,12 @@
+@@ -675,9 +677,12 @@ void ath12k_core_to_group_ref_put(struct
  
  static void ath12k_core_stop(struct ath12k_base *ab)
  {
 +	bool crashed = test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
 +
  	ath12k_core_to_group_ref_put(ab);
--
--	if (!test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
 +	ath12k_woe_tx_stop(ab, !crashed);
-+
+ 
+-	if (!test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags))
 +	if (!crashed)
  		ath12k_qmi_firmware_stop(ab);
  
  	ath12k_acpi_stop(ab);
-@@ -915,6 +920,7 @@
+@@ -915,6 +920,7 @@ static int ath12k_core_start(struct ath1
  	}
  
  	ath12k_dp_hal_rx_desc_init(ab);
@@ -59,7 +58,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  	ret = ath12k_wmi_cmd_init(ab);
  	if (ret) {
-@@ -981,6 +987,12 @@
+@@ -981,6 +987,12 @@ static void ath12k_core_hw_group_stop(st
  
  	clear_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags);
  
@@ -72,7 +71,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	ath12k_mac_unregister(ag);
  
  	for (i = ag->num_devices - 1; i >= 0; i--) {
-@@ -1432,7 +1444,7 @@
+@@ -1432,7 +1444,7 @@ void ath12k_core_halt(struct ath12k *ar)
  	idr_init(&ar->txmgmt_idr);
  }
  
@@ -81,7 +80,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  {
  	struct ath12k_hw_group *ag = ab->ag;
  	struct ath12k *ar;
-@@ -1501,6 +1513,7 @@
+@@ -1500,6 +1512,7 @@ static void ath12k_core_pre_reconfigure_
  
  	wake_up(&ab->wmi_ab.tx_credits_wq);
  	wake_up(&ab->peer_mapping_wq);
@@ -89,7 +88,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  }
  
  static void ath12k_update_11d(struct work_struct *work)
-@@ -1679,7 +1692,8 @@
+@@ -1678,7 +1691,8 @@ static void ath12k_core_reset(struct wor
  	atomic_set(&ab->recovery_count, 0);
  
  	ath12k_coredump_collect(ab);
@@ -101,7 +100,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
 --- a/drivers/net/wireless/ath/ath12k/core.h
 +++ b/drivers/net/wireless/ath/ath12k/core.h
-@@ -135,13 +135,15 @@
+@@ -134,13 +134,15 @@ struct ath12k_skb_cb {
  
  struct ath12k_skb_rxcb {
  	dma_addr_t paddr;
@@ -118,7 +117,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	u8 err_rel_src;
  	u8 err_code;
  	u8 hw_link_id;
-@@ -1057,6 +1059,8 @@
+@@ -1056,6 +1058,8 @@ struct ath12k_base {
  	struct ath12k_htc htc;
  
  	struct ath12k_dp dp;
@@ -140,7 +139,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  static ssize_t ath12k_write_simulate_radar(struct file *file,
  					   const char __user *user_buf,
-@@ -1214,6 +1217,27 @@
+@@ -1214,6 +1217,27 @@ static const struct file_operations fops
  	.llseek = default_llseek,
  };
  
@@ -168,7 +167,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  void ath12k_debugfs_pdev_create(struct ath12k_base *ab)
  {
  	debugfs_create_file("simulate_fw_crash", 0600, ab->debugfs_soc, ab,
-@@ -1221,6 +1245,9 @@
+@@ -1221,6 +1245,9 @@ void ath12k_debugfs_pdev_create(struct a
  
  	debugfs_create_file("device_dp_stats", 0400, ab->debugfs_soc, ab,
  			    &fops_device_dp_stats);
@@ -188,7 +187,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  #include "dp_tx.h"
  #include "hal_tx.h"
  #include "hif.h"
-@@ -160,6 +161,9 @@
+@@ -160,6 +161,9 @@ static int ath12k_dp_srng_calculate_msi_
  		grp_mask = &ab->hw_params->ring_mask->rx_err[0];
  		break;
  	case HAL_REO_DST:
@@ -198,7 +197,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		grp_mask = &ab->hw_params->ring_mask->rx[0];
  		break;
  	case HAL_REO_STATUS:
-@@ -271,6 +275,10 @@
+@@ -271,6 +275,10 @@ int ath12k_dp_srng_setup(struct ath12k_b
  		params.intr_batch_cntr_thres_entries =
  					HAL_SRNG_INT_BATCH_THRESHOLD_RX;
  		params.intr_timer_thres_us = HAL_SRNG_INT_TIMER_THRESHOLD_RX;
@@ -209,7 +208,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		break;
  	case HAL_RXDMA_BUF:
  	case HAL_RXDMA_MONITOR_BUF:
-@@ -297,6 +305,11 @@
+@@ -297,6 +305,11 @@ int ath12k_dp_srng_setup(struct ath12k_b
  					HAL_SRNG_INT_BATCH_THRESHOLD_TX;
  			params.intr_timer_thres_us =
  					HAL_SRNG_INT_TIMER_THRESHOLD_TX;
@@ -221,7 +220,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  			break;
  		}
  		/* follow through when ring_num != HAL_WBM2SW_REL_ERR_RING_NUM */
-@@ -926,6 +939,13 @@
+@@ -926,6 +939,13 @@ int ath12k_dp_service_srng(struct ath12k
  		if (budget <= 0)
  			goto done;
  	}
@@ -235,7 +234,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  	if (ab->hw_params->ring_mask->rx_mon_status[grp_id]) {
  		ring_mask = ab->hw_params->ring_mask->rx_mon_status[grp_id];
-@@ -1169,12 +1189,14 @@
+@@ -1169,12 +1189,14 @@ static void ath12k_dp_cc_cleanup(struct
  			desc_info = dp->rxbaddr[i];
  
  			for (j = 0; j < ATH12K_MAX_SPT_ENTRIES; j++) {
@@ -251,16 +250,16 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  				if (!skb)
  					continue;
  
-@@ -1300,6 +1322,8 @@
- 
+@@ -1301,6 +1323,8 @@ void ath12k_dp_free(struct ath12k_base *
  	if (!dp->ab)
  		return;
-+
-+	ath12k_woe_pool_free(ab);
  
++	ath12k_woe_pool_free(ab);
++
  	ath12k_dp_link_desc_cleanup(ab, dp->link_desc_banks,
  				    HAL_WBM_IDLE_LINK, &dp->wbm_idle_ring);
-@@ -1370,6 +1394,7 @@
+ 
+@@ -1370,6 +1394,7 @@ void ath12k_dp_cc_config(struct ath12k_b
  	val = ath12k_hif_read32(ab, wbm_base + HAL_WBM_SW_COOKIE_CONVERT_CFG);
  	val |= u32_encode_bits(1, HAL_WBM_SW_COOKIE_CONV_CFG_GLOBAL_EN) |
  	       ab->hw_params->hal_params->wbm2sw_cc_enable;
@@ -268,7 +267,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  	ath12k_hif_write32(ab, wbm_base + HAL_WBM_SW_COOKIE_CONVERT_CFG, val);
  }
-@@ -1736,6 +1761,7 @@
+@@ -1736,6 +1761,7 @@ int ath12k_dp_alloc(struct ath12k_base *
  	int i;
  
  	dp->ab = ab;
@@ -276,7 +275,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  	INIT_LIST_HEAD(&dp->reo_cmd_list);
  	INIT_LIST_HEAD(&dp->reo_cmd_cache_flush_list);
-@@ -1804,6 +1830,7 @@
+@@ -1804,6 +1830,7 @@ int ath12k_dp_alloc(struct ath12k_base *
  	for (i = 0; i < HAL_DSCP_TID_MAP_TBL_NUM_ENTRIES_MAX; i++)
  		ath12k_hal_tx_set_dscp_tid_map(ab, i);
  
@@ -284,7 +283,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	ret = ath12k_dp_rx_alloc(ab);
  	if (ret)
  		goto fail_dp_rx_free;
-@@ -1813,6 +1840,7 @@
+@@ -1813,6 +1840,7 @@ int ath12k_dp_alloc(struct ath12k_base *
  	return 0;
  
  fail_dp_rx_free:
@@ -294,7 +293,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  fail_cmn_reoq_cleanup:
 --- a/drivers/net/wireless/ath/ath12k/dp.h
 +++ b/drivers/net/wireless/ath/ath12k/dp.h
-@@ -315,6 +315,7 @@
+@@ -315,6 +315,7 @@ struct ath12k_hp_update_timer {
  struct ath12k_rx_desc_info {
  	struct list_head list;
  	struct sk_buff *skb;
@@ -312,37 +311,36 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  #include "debug.h"
  #include "hal_desc.h"
  #include "hw.h"
-@@ -304,18 +305,54 @@
+@@ -304,16 +305,21 @@ static void ath12k_dp_rx_enqueue_free(st
  	spin_unlock_bh(&dp->rx_desc_lock);
  }
  
 -struct sk_buff *ath12k_dp_rx_take_buffer(struct ath12k_base *ab,
 -					struct ath12k_rx_desc_info *desc)
--{
--	struct sk_buff *skb = xchg(&desc->skb, NULL);
 +static struct sk_buff *ath12k_dp_rx_finish_buffer(struct ath12k_base *ab,
 +						  struct sk_buff *skb, bool copy)
-+{
+ {
+-	struct sk_buff *skb = xchg(&desc->skb, NULL);
  	struct ath12k_skb_rxcb *rxcb;
  
  	if (!skb)
  		return NULL;
  	rxcb = ATH12K_SKB_RXCB(skb);
--	dma_unmap_single(ab->dev, rxcb->paddr, skb->len + skb_tailroom(skb),
--			 rxcb->reinjected ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
+-	if (!rxcb->unmapped) {
 +	if (rxcb->woe_data) {
 +		if (copy) {
 +			dma_rmb();
 +			memcpy(skb->data, rxcb->woe_data, DP_RX_BUFFER_SIZE);
 +		}
 +		rxcb->woe_data = NULL;
-+	} else {
-+		dma_unmap_single(ab->dev, rxcb->paddr, skb->len + skb_tailroom(skb),
-+				 rxcb->reinjected ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
-+	}
++	} else if (!rxcb->unmapped) {
+ 		dma_unmap_single(ab->dev, rxcb->paddr, skb->len + skb_tailroom(skb),
+ 				 rxcb->reinjected ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
+ 		rxcb->unmapped = 1;
+@@ -321,6 +327,35 @@ struct sk_buff *ath12k_dp_rx_take_buffer
  	return skb;
-+}
-+
+ }
+ 
 +struct sk_buff *ath12k_dp_rx_take_buffer(struct ath12k_base *ab,
 +					struct ath12k_rx_desc_info *desc, bool copy)
 +{
@@ -370,22 +368,19 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	}
 +
 +	return desc;
- }
- 
++}
++
  /* Returns number of Rx buffers replenished */
-@@ -364,38 +401,45 @@
+ int ath12k_dp_rx_bufs_replenish(struct ath12k_base *ab,
+ 				struct dp_rxdma_ring *rx_ring,
+@@ -367,38 +402,45 @@ int ath12k_dp_rx_bufs_replenish(struct a
  	}
  
  	while (num_remain > 0) {
 -		skb = dev_alloc_skb(DP_RX_BUFFER_SIZE +
 -				    DP_RX_BUFFER_ALIGN_SIZE);
 -		if (!skb)
-+		void *shared;
-+
-+		rx_desc = list_first_entry_or_null(used_list,
-+						   struct ath12k_rx_desc_info, list);
-+		if (!rx_desc)
- 			break;
+-			break;
 -
 -		if (!IS_ALIGNED((unsigned long)skb->data,
 -				DP_RX_BUFFER_ALIGN_SIZE)) {
@@ -398,6 +393,16 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 -				       skb->len + skb_tailroom(skb),
 -				       DMA_FROM_DEVICE);
 -		if (dma_mapping_error(ab->dev, paddr))
+-			goto fail_free_skb;
++		void *shared;
+ 
+ 		rx_desc = list_first_entry_or_null(used_list,
+-						   struct ath12k_rx_desc_info,
+-						   list);
++						   struct ath12k_rx_desc_info, list);
+ 		if (!rx_desc)
+-			goto fail_dma_unmap;
++			break;
 +		skb = READ_ONCE(rx_desc->skb);
 +		if (skb) {
 +			if (WARN_ON_ONCE(!ATH12K_SKB_RXCB(skb)->woe_data ||
@@ -410,8 +415,8 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +			if (!IS_ALIGNED((unsigned long)skb->data, DP_RX_BUFFER_ALIGN_SIZE))
 +				skb_reserve(skb, PTR_ALIGN(skb->data, DP_RX_BUFFER_ALIGN_SIZE) - skb->data);
 +		}
-+
-+		cookie = rx_desc->cookie;
+ 
+ 		cookie = rx_desc->cookie;
 +		shared = ath12k_woe_rx_buffer(ab, cookie, &paddr);
 +		if (!shared) {
 +			paddr = dma_map_single(ab->dev, skb->data,
@@ -419,25 +424,15 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +			if (dma_mapping_error(ab->dev, paddr))
 +				goto fail_free_skb;
 +		}
-+
-+		desc = ath12k_hal_srng_src_get_next_entry(ab, srng);
+ 
+ 		desc = ath12k_hal_srng_src_get_next_entry(ab, srng);
+-		if (!desc)
+-			goto fail_dma_unmap;
 +		if (!desc) {
 +			if (!shared)
 +				dma_unmap_single(ab->dev, paddr, skb->len + skb_tailroom(skb),
 +						 DMA_FROM_DEVICE);
- 			goto fail_free_skb;
--
--		rx_desc = list_first_entry_or_null(used_list,
--						   struct ath12k_rx_desc_info,
--						   list);
--		if (!rx_desc)
--			goto fail_dma_unmap;
--
--		cookie = rx_desc->cookie;
--
--		desc = ath12k_hal_srng_src_get_next_entry(ab, srng);
--		if (!desc)
--			goto fail_dma_unmap;
++			goto fail_free_skb;
 +		}
  
  		list_del(&rx_desc->list);
@@ -446,7 +441,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		ATH12K_SKB_RXCB(skb)->reinjected = false;
  		rx_desc->skb = skb;
  
-@@ -406,11 +450,9 @@
+@@ -409,11 +451,9 @@ int ath12k_dp_rx_bufs_replenish(struct a
  
  	goto out;
  
@@ -460,7 +455,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  out:
  	ath12k_hal_srng_access_end(ab, srng);
  
-@@ -547,8 +589,16 @@
+@@ -550,8 +590,16 @@ void ath12k_dp_rx_pdev_reo_cleanup(struc
  	struct ath12k_dp *dp = &ab->dp;
  	int i;
  
@@ -478,7 +473,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  }
  
  int ath12k_dp_rx_pdev_reo_setup(struct ath12k_base *ab)
-@@ -560,6 +610,8 @@
+@@ -563,6 +611,8 @@ int ath12k_dp_rx_pdev_reo_setup(struct a
  	for (i = 0; i < DP_REO_DST_RING_MAX; i++) {
  		ret = ath12k_dp_srng_setup(ab, &dp->reo_dst_ring[i],
  					   HAL_REO_DST, i, 0,
@@ -487,7 +482,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  					   DP_REO_DST_RING_SIZE);
  		if (ret) {
  			ath12k_warn(ab, "failed to setup reo_dst_ring\n");
-@@ -2692,9 +2744,14 @@
+@@ -2695,9 +2745,14 @@ h_rate:
  	ath12k_dp_rx_h_rate(ar, rx_info);
  }
  
@@ -503,7 +498,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  {
  	struct ath12k_base *ab = ar->ab;
  	struct ieee80211_rx_status *rx_status;
-@@ -2705,9 +2762,19 @@
+@@ -2708,10 +2763,20 @@ static void ath12k_dp_rx_deliver_msdu(st
  	u8 decap = rx_info->decap_type;
  	bool is_mcbc = rxcb->is_mcbc;
  	bool is_eapol = rxcb->is_eapol;
@@ -511,7 +506,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  	spin_lock_bh(&ab->base_lock);
  	peer = ath12k_dp_rx_h_find_peer(ab, msdu, rx_info);
-+
+ 
 +	if (path == ATH12K_DP_RX_WOE_DEFERRED)
 +		peer_valid = rxcb->woe_rx_generation &&
 +			rxcb->woe_rx_generation == ath12k_woe_rx_generation(ab, peer);
@@ -520,10 +515,11 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +		dev_kfree_skb_any(msdu);
 +		return;
 +	}
- 
++
  	pubsta = peer ? peer->sta : NULL;
  
-@@ -2865,7 +2932,7 @@
+ 	if (pubsta && pubsta->valid_links) {
+@@ -2868,7 +2933,7 @@ free_out:
  static void ath12k_dp_rx_process_received_packets(struct ath12k_base *ab,
  						  struct napi_struct *napi,
  						  struct sk_buff_head *msdu_list,
@@ -532,7 +528,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  {
  	struct ath12k_hw_group *ag = ab->ag;
  	struct ieee80211_rx_status rx_status = {};
-@@ -2912,7 +2979,7 @@
+@@ -2915,7 +2980,7 @@ static void ath12k_dp_rx_process_receive
  			continue;
  		}
  
@@ -541,12 +537,10 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	}
  
  	rcu_read_unlock();
-@@ -2939,6 +3006,59 @@
- 		return le32_get_bits(peer_metadata,
- 				     RX_MPDU_DESC_META_DATA_V1B_PEER_ID);
+@@ -2944,6 +3009,59 @@ static u16 ath12k_dp_rx_get_peer_id(stru
  	}
-+}
-+
+ }
+ 
 +static u64 ath12k_dp_rx_deferred_generation(struct ath12k_base *ab,
 +					   const struct hal_reo_dest_ring *reo)
 +{
@@ -598,10 +592,12 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +						reo->rx_mpdu_info.peer_meta_data);
 +	rxcb->tid = le32_get_bits(reo->rx_mpdu_info.info0, RX_MPDU_DESC_INFO0_TID);
 +	return skb;
- }
- 
++}
++
  int ath12k_dp_rx_process(struct ath12k_base *ab, int ring_id,
-@@ -2963,6 +3083,14 @@
+ 			 struct napi_struct *napi, int budget)
+ {
+@@ -2966,6 +3084,14 @@ int ath12k_dp_rx_process(struct ath12k_b
  	u64 desc_va;
  
  	__skb_queue_head_init(&msdu_list);
@@ -616,11 +612,10 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  	for (device_id = 0; device_id < ATH12K_MAX_DEVICES; device_id++)
  		INIT_LIST_HEAD(&rx_desc_used_list[device_id]);
-@@ -2995,6 +3123,16 @@
- 		/* A removed partner's pool is reclaimed by its own CC cleanup. */
+@@ -2999,6 +3125,16 @@ try_again:
  		if (unlikely(!partner_ab))
  			continue;
-+
+ 
 +		if (ab->woe_reo_host && ring_id == ATH12K_WOE_REO_RING && ab == partner_ab) {
 +			struct ath12k_rx_desc_info *shared;
 +
@@ -630,10 +625,11 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +			if (shared)
 +				desc_info = shared;
 +		}
- 
++
  		/* retry manual desc retrieval */
  		if (!desc_info) {
-@@ -3009,21 +3147,19 @@
+ 			desc_info = ath12k_dp_get_rx_desc(partner_ab, cookie);
+@@ -3012,21 +3148,19 @@ try_again:
  		if (desc_info->magic != ATH12K_DP_RX_DESC_MAGIC)
  			ath12k_warn(ab, "Check HW CC implementation");
  
@@ -658,7 +654,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  			dev_kfree_skb_any(msdu);
  			ab->device_stats.hal_reo_error[ring_id]++;
  			continue;
-@@ -3044,6 +3180,8 @@
+@@ -3047,6 +3181,8 @@ try_again:
  		rxcb->tid = le32_get_bits(mpdu_info->info0,
  					  RX_MPDU_DESC_INFO0_TID);
  
@@ -667,7 +663,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		__skb_queue_tail(&msdu_list, msdu);
  
  		if (!rxcb->is_continuation) {
-@@ -3057,12 +3195,6 @@
+@@ -3060,12 +3196,6 @@ try_again:
  			break;
  	}
  
@@ -680,7 +676,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	if (!done && ath12k_hal_srng_dst_num_free(ab, srng, true)) {
  		ath12k_hal_srng_access_end(ab, srng);
  		goto try_again;
-@@ -3087,8 +3219,7 @@
+@@ -3090,8 +3220,7 @@ try_again:
  					    num_buffs_reaped[device_id]);
  	}
  
@@ -690,7 +686,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  exit:
  	return total_msdu_reaped;
-@@ -3380,6 +3511,7 @@
+@@ -3385,6 +3514,7 @@ static int ath12k_dp_rx_h_defrag_reo_rei
  	}
  
  	ATH12K_SKB_RXCB(defrag_skb)->paddr = buf_paddr;
@@ -698,7 +694,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	ATH12K_SKB_RXCB(defrag_skb)->reinjected = true;
  	desc_info->skb = defrag_skb;
  	desc_info->in_use = true;
-@@ -3696,7 +3828,7 @@
+@@ -3701,7 +3831,7 @@ ath12k_dp_process_rx_err_buf(struct ath1
  	if (desc_info->magic != ATH12K_DP_RX_DESC_MAGIC)
  		ath12k_warn(ab, " RX Exception, Check HW CC implementation");
  
@@ -707,7 +703,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	if (unlikely(!msdu))
  		return -ENOENT;
  
-@@ -3770,7 +3902,7 @@
+@@ -3775,7 +3905,7 @@ static int ath12k_dp_h_msdu_buffer_type(
  		return -EINVAL;
  	}
  
@@ -716,7 +712,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	if (unlikely(!msdu))
  		return -ENOENT;
  	list_add_tail(&desc_info->list, list);
-@@ -4157,7 +4289,7 @@
+@@ -4162,7 +4292,7 @@ static void ath12k_dp_rx_wbm_err(struct
  
  	rx_info.rx_status->flag |= RX_FLAG_SKIP_MONITOR;
  
@@ -725,7 +721,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  }
  
  int ath12k_dp_rx_process_wbm_err(struct ath12k_base *ab,
-@@ -4233,7 +4365,7 @@
+@@ -4238,7 +4368,7 @@ int ath12k_dp_rx_process_wbm_err(struct
  			continue;
  		}
  
@@ -761,7 +757,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  #include "dp_tx.h"
  #include "debug.h"
  #include "debugfs.h"
-@@ -267,7 +268,7 @@
+@@ -267,7 +268,7 @@ int ath12k_dp_tx(struct ath12k *ar, stru
  
  tcl_ring_sel:
  	tcl_ring_retry = false;
@@ -770,7 +766,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  	ring_map |= BIT(ti.ring_id);
  	ti.rbm_id = ab->hw_params->hal_ops->tcl_to_wbm_rbm_map[ti.ring_id].rbm_id;
-@@ -480,7 +481,7 @@
+@@ -480,7 +481,7 @@ skip_htt_meta:
  		 * checking this ring earlier for each pkt tx.
  		 * Restart ring selection if some rings are not checked yet.
  		 */
@@ -779,7 +775,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		    ab->hw_params->tcl_ring_retry) {
  			tcl_ring_retry = true;
  			ring_selector++;
-@@ -996,6 +997,7 @@
+@@ -997,6 +998,7 @@ static void ath12k_dp_tx_status_parse(st
  
  void ath12k_dp_tx_completion_handler(struct ath12k_base *ab, int ring_id)
  {
@@ -787,7 +783,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	struct ath12k *ar;
  	struct ath12k_dp *dp = &ab->dp;
  	int hal_ring_id = dp->tx_ring[ring_id].tcl_comp_ring.ring_id;
-@@ -1045,6 +1047,8 @@
+@@ -1046,6 +1048,8 @@ void ath12k_dp_tx_completion_handler(str
  		tx_ring->tx_status_tail =
  			ATH12K_TX_COMPL_NEXT(ab, tx_ring->tx_status_tail);
  		tx_status = &tx_ring->tx_status[tx_ring->tx_status_tail];
@@ -796,7 +792,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		ath12k_dp_tx_status_parse(ab, tx_status, &ts);
  
  		if (le32_get_bits(tx_status->info0, HAL_WBM_COMPL_TX_INFO0_CC_DONE)) {
-@@ -1096,6 +1100,7 @@
+@@ -1103,6 +1107,7 @@ void ath12k_dp_tx_completion_handler(str
  		ath12k_dp_tx_complete_msdu(ar, &desc_params, &ts,
  					   tx_ring->tcl_data_ring_id);
  	}
@@ -832,13 +828,13 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  #include "mac.h"
  #include "core.h"
-@@ -21,7 +26,26 @@
+@@ -21,8 +26,27 @@
  #include "debugfs.h"
  #include "hif.h"
  #include "wow.h"
 +#include "woe.h"
  #include "debugfs_sta.h"
-+
+ 
 +/* With WOE forwarding Wi-Fi traffic, firmware still reports every TX PPDU
 + * over HTT (PPDU stats) and every RX PPDU through the RXDMA monitor status
 + * filter. Both only feed station TX bitrate, RSSI and airtime, and cost
@@ -856,10 +852,11 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +{
 +	return param < 0 ? !ath12k_woe_reo_host_requested(ab) : param;
 +}
- 
++
  #define CHAN2G(_channel, _freq, _flags) { \
  	.band                   = NL80211_BAND_2GHZ, \
-@@ -1157,6 +1181,7 @@
+ 	.hw_value               = (_channel), \
+@@ -1181,6 +1205,7 @@ void ath12k_mac_peer_cleanup_all(struct
  		if (peer->sta)
  			ath12k_dp_rx_peer_tid_cleanup(ar, peer);
  
@@ -867,7 +864,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		list_del(&peer->list);
  		kfree(peer);
  	}
-@@ -5488,6 +5513,10 @@
+@@ -5647,6 +5672,10 @@ static int ath12k_mac_set_key(struct ath
  	 */
  	spin_lock_bh(&ab->base_lock);
  	peer = ath12k_peer_find(ab, arvif->vdev_id, peer_addr);
@@ -878,7 +875,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	spin_unlock_bh(&ab->base_lock);
  
  	if (!peer) {
-@@ -5527,6 +5556,10 @@
+@@ -5686,6 +5715,10 @@ static int ath12k_mac_set_key(struct ath
  		if (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) {
  			peer->ucast_keyidx = key->keyidx;
  			peer->sec_type = ath12k_dp_tx_get_encrypt_type(key->cipher);
@@ -889,7 +886,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		} else {
  			peer->mcast_keyidx = key->keyidx;
  			peer->sec_type_grp = ath12k_dp_tx_get_encrypt_type(key->cipher);
-@@ -6240,6 +6273,7 @@
+@@ -6413,6 +6446,7 @@ static void ath12k_mac_station_post_remo
  		ath12k_warn(ar->ab, "Found peer entry %pM n vdev %i after it was supposedly removed\n",
  			    vif->addr, arvif->vdev_id);
  		peer->sta = NULL;
@@ -897,7 +894,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		list_del(&peer->list);
  		kfree(peer);
  		ar->num_peers--;
-@@ -6259,12 +6293,15 @@
+@@ -6432,12 +6466,15 @@ static int ath12k_mac_station_unauthoriz
  	int ret;
  
  	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
@@ -914,7 +911,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  	spin_unlock_bh(&ar->ab->base_lock);
  
-@@ -6581,6 +6618,8 @@
+@@ -6754,6 +6791,8 @@ static int ath12k_mac_handle_link_sta_st
  				    arsta->addr);
  			goto exit;
  		}
@@ -923,7 +920,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  		if (ath12k_wmi_supports_6ghz_cc_ext(ar) &&
  		    arvif->ahvif->vdev_type == WMI_VDEV_TYPE_STA) {
-@@ -7096,7 +7135,7 @@
+@@ -7269,7 +7308,7 @@ static int ath12k_mac_op_sta_state(struc
  exit:
  	/* update the state if everything went well */
  	if (!ret)
@@ -932,7 +929,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  	return ret;
  }
-@@ -9073,7 +9112,8 @@
+@@ -9248,7 +9287,8 @@ static int ath12k_mac_start(struct ath12
  	}
  
  	ret = ath12k_dp_tx_htt_h2t_ppdu_stats_req(ar,
@@ -942,7 +939,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	if (ret) {
  		ath12k_err(ab, "failed to req ppdu stats: %d\n", ret);
  		goto err;
-@@ -9134,7 +9174,8 @@
+@@ -9309,7 +9349,8 @@ static int ath12k_mac_start(struct ath12
  	/* Configure monitor status ring with default rx_filter to get rx status
  	 * such as rssi, rx_duration.
  	 */
@@ -952,7 +949,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	if (ret && (ret != -EOPNOTSUPP)) {
  		ath12k_err(ab, "failed to configure monitor status ring with default rx_filter: (%d)\n",
  			   ret);
-@@ -9883,6 +9924,8 @@
+@@ -10058,6 +10099,8 @@ int ath12k_mac_vdev_create(struct ath12k
  	}
  
  	ath12k_dp_vdev_tx_attach(ar, arvif);
@@ -961,7 +958,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  	return ret;
  
-@@ -13116,7 +13159,51 @@
+@@ -13370,7 +13413,51 @@ static void ath12k_mac_op_set_rekey_data
  			&rekey_data->replay_ctr, sizeof(rekey_data->replay_ctr));
  }
  
@@ -1015,7 +1012,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	.start                          = ath12k_mac_op_start,
 --- a/drivers/net/wireless/ath/ath12k/pci.c
 +++ b/drivers/net/wireless/ath/ath12k/pci.c
-@@ -213,6 +213,30 @@
+@@ -213,6 +213,30 @@ static u32 ath12k_pci_get_window_start(s
  	return window_start;
  }
  
@@ -1046,7 +1043,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  static inline bool ath12k_pci_is_offset_within_mhi_region(u32 offset)
  {
  	return (offset >= PCI_MHIREGLEN_REG && offset <= PCI_MHI_REGION_END);
-@@ -555,8 +579,7 @@
+@@ -560,8 +584,7 @@ static int ath12k_pci_ext_grp_napi_poll(
  	int i;
  
  	work_done = ath12k_dp_service_srng(ab, irq_grp, budget);
@@ -1056,15 +1053,14 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		for (i = 0; i < irq_grp->num_irq; i++)
  			enable_irq(irq_grp->ab->irq_num[irq_grp->irqs[i]]);
  	}
-@@ -567,24 +590,29 @@
+@@ -572,24 +595,29 @@ static int ath12k_pci_ext_grp_napi_poll(
  	return work_done;
  }
  
 -static irqreturn_t ath12k_pci_ext_interrupt_handler(int irq, void *arg)
--{
--	struct ath12k_ext_irq_grp *irq_grp = arg;
 +static void ath12k_pci_schedule_rx(struct ath12k_ext_irq_grp *irq_grp)
-+{
+ {
+-	struct ath12k_ext_irq_grp *irq_grp = arg;
  	struct ath12k_base *ab = irq_grp->ab;
  	int i;
  
@@ -1095,7 +1091,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  
  	return IRQ_HANDLED;
  }
-@@ -1538,12 +1566,14 @@
+@@ -1540,12 +1568,14 @@ static const struct ath12k_hif_ops ath12
  	.stop = ath12k_pci_stop,
  	.read32 = ath12k_pci_read32,
  	.write32 = ath12k_pci_write32,
@@ -1120,7 +1116,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  #include "debug.h"
  
  struct ath12k_ml_peer *ath12k_peer_ml_find(struct ath12k_hw *ah, const u8 *addr)
-@@ -159,6 +160,7 @@
+@@ -159,6 +160,7 @@ void ath12k_peer_unmap_event(struct ath1
  	ath12k_dbg(ab, ATH12K_DBG_DP_HTT, "htt peer unmap vdev %d peer %pM id %d\n",
  		   peer->vdev_id, peer->addr, peer_id);
  
@@ -1128,7 +1124,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  	list_del(&peer->list);
  	kfree(peer);
  	wake_up(&ab->peer_mapping_wq);
-@@ -232,6 +234,7 @@
+@@ -232,6 +234,7 @@ void ath12k_peer_cleanup(struct ath12k *
  		ath12k_warn(ab, "removing stale peer %pM from vdev_id %d\n",
  			    peer->addr, vdev_id);
  
@@ -1138,7 +1134,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
  		ar->num_peers--;
 --- a/drivers/net/wireless/ath/ath12k/peer.h
 +++ b/drivers/net/wireless/ath/ath12k/peer.h
-@@ -30,6 +30,9 @@
+@@ -30,6 +30,9 @@ struct ath12k_peer {
  	u16 ast_hash;
  	u8 pdev_idx;
  	u16 hw_peer_id;
@@ -1334,7 +1330,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +	woe->ops->rx_publish(woe->lease, head);
 +	spin_lock_bh(&ab->base_lock);
 +	if (woe->tids_enabled)
-+		queue_delayed_work(system_unbound_wq, &woe->reap_work, 1);
++		queue_delayed_work(system_dfl_wq, &woe->reap_work, 1);
 +	spin_unlock_bh(&ab->base_lock);
 +	return delivered;
 +}
@@ -1396,7 +1392,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +		if (native)
 +			ab->hif.ops->schedule_rx(&ab->ext_irq_grp[0]);
 +		if (done->held || done->count == ZTE_NPPT_WOE_RX_BATCH)
-+			queue_delayed_work(system_unbound_wq, &woe->reap_work,
++			queue_delayed_work(system_dfl_wq, &woe->reap_work,
 +					   done->count == ZTE_NPPT_WOE_RX_BATCH ? 0 : 1);
 +	}
 +	spin_unlock_bh(&ab->base_lock);
@@ -1507,7 +1503,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +		}
 +	}
 +	if (retry && woe->tids_enabled)
-+		queue_delayed_work(system_unbound_wq, &woe->tid_work, HZ);
++		queue_delayed_work(system_dfl_wq, &woe->tid_work, HZ);
 +	spin_unlock_bh(&ab->base_lock);
 +}
 +
@@ -1571,7 +1567,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +			dev_hold(tid->ap_dev);
 +		}
 +		tid->error = 0;
-+		mod_delayed_work(system_unbound_wq, &woe->tid_work, 0);
++		mod_delayed_work(system_dfl_wq, &woe->tid_work, 0);
 +		break;
 +	}
 +out:
@@ -1602,7 +1598,7 @@ Signed-off-by: Fall Fall <fallfx@outlook.com>
 +		return;
 +	ath12k_woe_ap_revoke(woe, id - 1);
 +	woe->tids[id - 1].state = ATH12K_WOE_TID_RETIRING;
-+	mod_delayed_work(system_unbound_wq, &woe->tid_work, 0);
++	mod_delayed_work(system_dfl_wq, &woe->tid_work, 0);
 +}
 +
 +int ath12k_woe_peer_tid_status(struct ath12k_base *ab, struct ath12k_peer *peer)

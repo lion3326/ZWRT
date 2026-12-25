@@ -37,7 +37,7 @@ function renderOverviewSection(st, refreshFn) {
 		: E('div', {}, _('独占内存：0 KiB'));
 
 	var runServiceAction = function(act, modalTitle) {
-		ui.showModal(modalTitle, [ E('p', { 'class': 'spinning' }, _('正在执行服务控制操作...')) ]);
+		ui.showModal(modalTitle, [ E('p', { 'class': 'spinning' }, _('正在执行服务控制操作...')) ], 'cbi-modal');
 		return api.action(act, '').then(function() {
 			ui.hideModal();
 			return uci.unload('lumen');
@@ -113,10 +113,13 @@ function renderOverviewSection(st, refreshFn) {
 
 return view.extend({
 	load: function() {
-		return uci.load('lumen').then(function() {
+		return Promise.all([
+			uci.load('lumen'),
+			api.status().catch(function() { return {}; })
+		]).then(function(res) {
 			if (!uci.get('lumen', 'config'))
 				uci.add('lumen', 'main', 'config');
-			return api.status().catch(function() { return {}; });
+			return res[1];
 		});
 	},
 
@@ -126,22 +129,56 @@ return view.extend({
 		var logPreEl = null;
 		var autoLogRefresh = false;
 		var pollBusy = false;
+		var lastSig = api.statusSignature(latestSt);
+		var logsLoaded = false;
+		var logsLoading = false;
 
-		var refreshStatus = function() {
+		var loadLogsOnce = function(force) {
+			if (logsLoading || (!force && logsLoaded) || !logPreEl) return;
+			logsLoading = true;
+			api.logs(150).then(function(r) {
+				logsLoaded = true;
+				if (logPreEl) logPreEl.textContent = (r && r.logs) || _('暂无日志');
+			}).catch(function() {}).finally(function() {
+				logsLoading = false;
+			});
+		};
+
+		var refreshStatus = function(force) {
 			return api.status().then(function(st) {
 				if (st) {
+					var sig = api.statusSignature(st);
 					latestSt = st;
-					dom.content(statusHost, renderOverviewSection(st, refreshStatus));
+					if (force || sig !== lastSig) {
+						lastSig = sig;
+						dom.content(statusHost, renderOverviewSection(st, function() { return refreshStatus(true); }));
+					}
 				}
 			}).catch(function() {});
 		};
 
-		dom.content(statusHost, renderOverviewSection(latestSt, refreshStatus));
+		dom.content(statusHost, renderOverviewSection(latestSt, function() { return refreshStatus(true); }));
+
+		var onVisChange = function() {
+			if (!document.body.contains(statusHost)) {
+				document.removeEventListener('visibilitychange', onVisChange);
+				return;
+			}
+			if (!document.hidden && !pollBusy) {
+				pollBusy = true;
+				refreshStatus(false).finally(function() { pollBusy = false; });
+			}
+		};
+		document.addEventListener('visibilitychange', onVisChange);
 
 		poll.add(function() {
-			if (pollBusy) return;
+			if (!document.body.contains(statusHost)) {
+				document.removeEventListener('visibilitychange', onVisChange);
+				return false;
+			}
+			if (document.hidden || pollBusy) return;
 			pollBusy = true;
-			var jobs = [ refreshStatus() ];
+			var jobs = [ refreshStatus(false) ];
 			if (autoLogRefresh && logPreEl && logPreEl.offsetParent !== null) {
 				jobs.push(api.logs(180).then(function(r) {
 					if (r && r.logs != null)
@@ -192,8 +229,7 @@ return view.extend({
 		var codeBoxStyle = 'max-height:320px;overflow:auto;padding:10px 12px;border-radius:6px;border:1px solid var(--border-color-medium,#d1d5db);background:var(--background-color-low,#f3f4f6);color:var(--text-color-highest,#111827);font-family:monospace;font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-all;';
 
 		o = sg.taboption('backup', form.DummyValue, '_backup_panel', _('归档导出与恢复'));
-		o.rawhtml = true;
-		o.cfgvalue = function() {
+		o.renderWidget = function() {
 			return E('div', { 'style': 'line-height:1.6;' }, [
 				E('div', { 'style': 'margin-bottom:10px;font-size:13px;color:var(--text-color-medium,#6b7280);' },
 					_('完整打包 /etc/config/lumen 与 /etc/lumen（含全部 SSL 证书与私钥）为标准 .tar.gz 归档；支持刷机或更换设备后一键恢复。')),
@@ -213,8 +249,7 @@ return view.extend({
 		};
 
 		o = sg.taboption('logs', form.DummyValue, '_log_box', _('运行日志'));
-		o.rawhtml = true;
-		o.cfgvalue = function() {
+		o.renderWidget = function() {
 			var pre = E('pre', { 'style': codeBoxStyle }, _('正在读取日志...'));
 			logPreEl = pre;
 
@@ -249,8 +284,7 @@ return view.extend({
 		};
 
 		o = sg.taboption('logs', form.DummyValue, '_diag_box', _('数据面与防火墙自检'));
-		o.rawhtml = true;
-		o.cfgvalue = function() {
+		o.renderWidget = function() {
 			var dpre = E('pre', { 'style': codeBoxStyle },
 				_('点击“执行自检”查看 lumend 套接字监听、fw4 放行规则及 table inet lumen 状态...'));
 			return E('div', {}, [
@@ -270,9 +304,12 @@ return view.extend({
 
 		return m.render().then(function(formEl) {
 			api.bindAcmeRenewalLinkage(formEl, 'config');
-			api.logs(150).then(function(r) {
-				if (logPreEl) logPreEl.textContent = (r && r.logs) || _('暂无日志');
-			}).catch(function() {});
+			var logsPane = formEl.querySelector('div[data-tab="logs"]');
+			if (logsPane) {
+				logsPane.addEventListener('cbi-tab-active', function() { loadLogsOnce(false); });
+				if (logsPane.getAttribute('data-tab-active') === 'true')
+					loadLogsOnce(false);
+			}
 			return E('div', {}, [ statusHost, formEl ]);
 		});
 	}

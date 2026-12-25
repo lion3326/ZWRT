@@ -1,5 +1,7 @@
 #!/bin/sh
-# FlowProxy unified watchdog & fallback daemon (ARP/Ping + optional SOCKS5 + HTTPS node probe)
+# FlowProxy v2.0 Dual-Stack Watchdog & Self-Healing Daemon
+# Monitors IPv4 + IPv6 sidecar reachability, SOCKS5 health, DNS bridge readiness,
+# and HTTPS remote node probes with zero-trap fallback/recovery.
 
 set -f
 umask 077
@@ -8,6 +10,7 @@ mkdir -p /tmp/flowproxy /var/lock
 exec 9>/var/lock/flowproxy-guard.lock
 flock -n 9 || exit 0
 
+. /lib/functions.sh
 . /usr/share/flowproxy/common.sh
 . /usr/share/flowproxy/guard-lib.sh
 
@@ -16,9 +19,15 @@ FP_PAUSE_FILE="$PAUSE_REASON_FILE"
 FP_GUARD_LOOP=1
 STOP_REQUESTED=0
 SLEEP_PID=""
+FP_CFG_SIG=""
+FP_CONF_IFACE="auto"
+FP_IFACE=""
+FP_NODE_PROBE_URLS=""
 
 cleanup_guard() {
-	[ "$(cat "$WD_PID_FILE" 2>/dev/null)" = "$$" ] && rm -f "$WD_PID_FILE"
+	local cur_pid=""
+	IFS= read -r cur_pid < "$WD_PID_FILE" 2>/dev/null || cur_pid=""
+	[ "$cur_pid" = "$$" ] && rm -f "$WD_PID_FILE"
 }
 
 handle_signal() {
@@ -31,21 +40,89 @@ trap 'cleanup_guard' EXIT
 
 echo "$$" > "$WD_PID_FILE"
 
-number() {
-	local value
-	value=$(uci -q get "flowproxy.global.$1")
-	case "$value" in ''|*[!0-9]*) value="$2" ;; esac
-	[ "$value" -ge "$3" ] && [ "$value" -le "$4" ] || value="$2"
-	printf '%s\n' "$value"
+clamp_number() {
+	local _var="$1" _val="$2" _def="$3" _min="$4" _max="$5"
+	case "$_val" in ''|*[!0-9]*) _val="$_def" ;; esac
+	[ "$_val" -ge "$_min" ] && [ "$_val" -le "$_max" ] || _val="$_def"
+	eval "$_var=\$_val"
+}
+
+get_monotonic_sec() {
+	local _var="$1" _up=""
+	IFS=. read -r _up _ < /proc/uptime 2>/dev/null || _up=""
+	case "$_up" in
+		''|*[!0-9]*) _up=$(date +%s) ;;
+	esac
+	eval "$_var=\$_up"
+}
+
+load_guard_config() {
+	local _v _s6 _dom _ab _suf _kw
+	set +f
+	config_clear 2>/dev/null || true
+	config_load flowproxy
+	set -f
+
+	config_get FP_ENABLED global enabled "0"
+	config_get FP_DEVICE_FALLBACK global device_fallback_enabled "1"
+	config_get FP_NODE_FALLBACK global node_fallback_enabled "0"
+	config_get FP_PROBE_MODE global device_probe_mode "arp"
+	config_get FP_IPV6_MODE global ipv6_mode "bypass"
+	config_get FP_SERVER global proxy_server_ip_addr ""
+	config_get _s6 global proxy_server_ipv6_addr ""
+	_s6="${_s6#\[}"
+	_s6="${_s6%\]}"
+	FP_SERVER6="${_s6%%%*}"
+	config_get FP_CONF_IFACE global interface "auto"
+	config_get FP_NODE_PROBE_URLS global node_probe_url ""
+
+	config_get _v global health_socks_port "7890"
+	clamp_number FP_SOCKS_PORT "$_v" 7890 1 65535
+	config_get _v global health_timeout "5"
+	clamp_number FP_TIMEOUT "$_v" 5 1 30
+	config_get _v global health_interval "5"
+	clamp_number FP_INTERVAL "$_v" 5 2 300
+	config_get _v global health_failures "3"
+	clamp_number FP_FAILURES "$_v" 3 1 20
+	config_get _v global health_successes "2"
+	clamp_number FP_SUCCESSES "$_v" 2 1 20
+
+	config_get _dom global domain_direct_enabled "0"
+	config_get _ab global adblock_enabled "0"
+	config_get _suf global direct_domain_suffix ""
+	config_get _kw global direct_domain_keyword ""
+	FP_DNS_BRIDGE_ACTIVE=0
+	if [ "$_ab" = "1" ] || [ "$FP_IPV6_MODE" = "aaaa_filter" ] || \
+	   { [ "$_dom" = "1" ] && [ -n "${_suf}${_kw}" ]; }; then
+		FP_DNS_BRIDGE_ACTIVE=1
+	fi
+
+	if [ "$FP_PROBE_MODE" != "socks5" ] || [ "$FP_IPV6_MODE" = "divert" ]; then
+		FP_IFACE=$(resolve_proxy_iface "$FP_CONF_IFACE" "$FP_SERVER")
+	else
+		FP_IFACE=""
+	fi
+}
+
+refresh_guard_config_if_changed() {
+	local cur_sig
+	cur_sig=$(ls -li --full-time /etc/config/flowproxy /tmp/.uci/flowproxy 2>/dev/null || true)
+	if [ -z "$FP_CFG_SIG" ] || [ "$cur_sig" != "$FP_CFG_SIG" ]; then
+		load_guard_config
+		FP_CFG_SIG="$cur_sig"
+	fi
 }
 
 is_guard_context_valid() {
 	[ "$STOP_REQUESTED" -eq 0 ] || return 1
 	[ -f "$STATE_FILE" ] || return 1
 	if [ -n "$MY_GEN" ]; then
-		[ "$(cat "$GEN_FILE" 2>/dev/null)" = "$MY_GEN" ] || return 1
+		local cur_gen=""
+		IFS= read -r cur_gen < "$GEN_FILE" 2>/dev/null || cur_gen=""
+		[ "$cur_gen" = "$MY_GEN" ] || return 1
 	fi
-	[ "$(uci -q get flowproxy.global.enabled)" = "1" ] || return 1
+	refresh_guard_config_if_changed
+	[ "${FP_ENABLED:-0}" = "1" ] || return 1
 	return 0
 }
 
@@ -55,20 +132,40 @@ fp_service_running() {
 
 fp_probe_device() {
 	[ -n "$FP_SERVER" ] || return 1
-	check_proxy_alive "$FP_SERVER" "$FP_IFACE" || return 1
 
 	if [ "$FP_PROBE_MODE" = "socks5" ]; then
 		_run_probe_cmd /usr/sbin/flowproxy-health "$FP_SERVER" "$FP_SOCKS_PORT" "$FP_TIMEOUT" || return 1
+	else
+		[ -n "$FP_IFACE" ] || FP_IFACE=$(resolve_proxy_iface "$FP_CONF_IFACE" "$FP_SERVER")
+		if ! check_proxy_alive "$FP_SERVER" "$FP_IFACE"; then
+			if [ "$FP_CONF_IFACE" = "auto" ]; then
+				local new_iface
+				new_iface=$(resolve_proxy_iface "$FP_CONF_IFACE" "$FP_SERVER")
+				if [ -n "$new_iface" ] && [ "$new_iface" != "$FP_IFACE" ]; then
+					FP_IFACE="$new_iface"
+					check_proxy_alive "$FP_SERVER" "$FP_IFACE" || return 1
+				else
+					return 1
+				fi
+			else
+				return 1
+			fi
+		fi
 	fi
 
-	# A paused/degraded service intentionally stops the DNS bridge.
-	if [ ! -f "$FP_PAUSE_FILE" ] && [ ! -f "$DEGRADED_FILE" ] &&
-	   [ "$(uci -q get flowproxy.global.domain_direct_enabled)" = "1" ] &&
-	   [ -n "$(uci -q get flowproxy.global.direct_domain_suffix)$(uci -q get flowproxy.global.direct_domain_keyword)" ]; then
-		local pid
-		pid=$(cat /tmp/flowproxy/dns.ready 2>/dev/null)
-		case "$pid" in ''|*[!0-9]*) return 1 ;; esac
-		kill -0 "$pid" 2>/dev/null || return 1
+	if [ "$FP_IPV6_MODE" = "divert" ] && [ -n "$FP_SERVER6" ]; then
+		[ -n "$FP_IFACE" ] || FP_IFACE=$(resolve_proxy_iface "$FP_CONF_IFACE" "$FP_SERVER")
+		check_proxy_alive_v6 "$FP_SERVER6" "$FP_IFACE" || return 1
+	fi
+
+	# Verify local DNS bridge PID when active (not paused/degraded)
+	if [ ! -f "$FP_PAUSE_FILE" ] && [ ! -f "$DEGRADED_FILE" ]; then
+		if [ "${FP_DNS_BRIDGE_ACTIVE:-0}" = "1" ]; then
+			local pid=""
+			IFS= read -r pid < /tmp/flowproxy/dns.ready 2>/dev/null || pid=""
+			case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+			kill -0 "$pid" 2>/dev/null || return 1
+		fi
 	fi
 	return 0
 }
@@ -76,8 +173,7 @@ fp_probe_device() {
 fp_probe_node() {
 	_run_probe_cmd /usr/sbin/flowproxy-health "$FP_SERVER" "$FP_SOCKS_PORT" "$FP_TIMEOUT" || return 1
 
-	local urls url code
-	urls=$(uci -q get flowproxy.global.node_probe_url)
+	local urls="$FP_NODE_PROBE_URLS" url code
 	[ -n "$urls" ] || urls="https://www.youtube.com/generate_204"
 	for url in $urls; do
 		[ "$STOP_REQUESTED" -eq 0 ] || return 1
@@ -135,9 +231,9 @@ fp_guard_resume() {
 }
 
 fp_heal_if_missing() {
-	if ! nft list table inet flowproxy >/dev/null 2>&1; then
+	if ! nft -t list table inet flowproxy >/dev/null 2>&1; then
 		if acquire_lock 0; then
-			if is_guard_context_valid && [ ! -f "$DEGRADED_FILE" ] && ! nft list table inet flowproxy >/dev/null 2>&1; then
+			if is_guard_context_valid && [ ! -f "$DEGRADED_FILE" ] && ! nft -t list table inet flowproxy >/dev/null 2>&1; then
 				log_msg warn "Watchdog: nftables table missing while online; restoring rules and route..."
 				restore_nft_rules && add_route || log_msg error "Watchdog: self-heal failed"
 			fi
@@ -160,31 +256,19 @@ interruptible_sleep() {
 log_msg info "Watchdog started (gen=${MY_GEN:-manual})"
 
 while is_guard_context_valid; do
-	FP_ENABLED=$(uci -q get flowproxy.global.enabled)
 	[ "$FP_ENABLED" = "1" ] || break
-	FP_DEVICE_FALLBACK=$(uci -q get flowproxy.global.device_fallback_enabled); FP_DEVICE_FALLBACK="${FP_DEVICE_FALLBACK:-1}"
-	FP_NODE_FALLBACK=$(uci -q get flowproxy.global.node_fallback_enabled); FP_NODE_FALLBACK="${FP_NODE_FALLBACK:-0}"
 	[ "${FP_DEVICE_FALLBACK}${FP_NODE_FALLBACK}" != "00" ] || break
-	FP_PROBE_MODE=$(uci -q get flowproxy.global.device_probe_mode); FP_PROBE_MODE="${FP_PROBE_MODE:-arp}"
-	FP_SERVER=$(uci -q get flowproxy.global.proxy_server_ip_addr)
-	FP_IFACE=$(resolve_proxy_iface "" "$FP_SERVER")
-	FP_SOCKS_PORT=$(number health_socks_port 7890 1 65535)
-	FP_TIMEOUT=$(number health_timeout 5 1 30)
-	FP_INTERVAL=$(number health_interval 5 3 300)
-	FP_FAILURES=$(number health_failures 3 1 20)
-	FP_SUCCESSES=$(number health_successes 2 1 20)
 
-	probe_start=$(date +%s)
+	get_monotonic_sec probe_start
 
-	# Skip probing while service reload or configuration import holds its lock.
-	if flock -n "$LOCK_FILE" -c true 2>/dev/null &&
-	   flock -n /var/lock/flowproxy-import.lock -c true 2>/dev/null; then
+	if flock -n "$LOCK_FILE" true 2>/dev/null &&
+	   flock -n /var/lock/flowproxy-import.lock true 2>/dev/null; then
 		fp_guard_step
 	else
 		fp_bad=0; fp_good=0; fp_last_failure=''
 	fi
 
-	probe_end=$(date +%s)
+	get_monotonic_sec probe_end
 	elapsed=$((probe_end - probe_start))
 	[ "$elapsed" -lt 0 ] && elapsed=0
 	sleep_secs=$((FP_INTERVAL - elapsed))

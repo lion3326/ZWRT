@@ -809,16 +809,13 @@ msgid "Leave blank for automatic WAN detection, or select a physical WAN port, P
 msgstr "留空则自动探测当前活动 WAN，也可手动选择物理 WAN 口、PON VLAN 子接口（如 pon.77）或 PPPoE 接口。在光口 PON WAN 下，USCH 仅对业务 T-CONT 1..15 调度与整形，永久保持 T-CONT 0（OMCI）无阻塞直通。"
 
 msgid "NPU-first line-rate traffic shaping, custom OpenAppFilter (OAF) signature engine, Q0–Q7 hot weight tuning, and per-flow/group/MAC hardware rate limiting for ZX279133."
-msgstr "面向 ZX279133 / ZX279132 的 NPU 线速硬件流量整形、OpenAppFilter (OAF) 深度特征引擎、Q0–Q7 无损权重热调及 32M SE-DDR 单流/流组/MAC 硬件限速。"
+msgstr "面向 ZX279133 / ZX279132 的 NPU 线速硬件流量整形、OpenAppFilter (OAF) 深度特征引擎、Q0–Q7 无损权重热调及 16M SE-HASH + PLCR-4K 单流/流组/MAC 硬件限速。"
 
 msgid "Probes:%d/%d · SNI:%d · Sigs:%d · Custom:%d"
 msgstr "探针:%d/%d · 域名:%d · 签名:%d · 扩展:%d"
 
 msgid "Schedules Q0 strictly ahead of Q1–Q7 in NPU USCH/SSCH hardware; keep Q0 safety cap enabled to prevent lower queues from starving."
 msgstr "在 NPU USCH/SSCH 硬件调度器中令 Q0 严格优先于 Q1–Q7 发包；建议保持开启 Q0 安全上限以防止低优先级队列饥饿。"
-
-msgid "Smart OAF + %dM SE-DDR Active"
-msgstr "智能 OAF + %dM SE-DDR 硬件加速运行中"
 
 msgid "Space-separated hardware scheduler weights (1–262143) for Q0 through Q7 on %s USCH/SSCH. Can also be hot-tuned directly in the dashboard above."
 msgstr "%s USCH/SSCH 硬件调度器 Q0 至 Q7 的权重（8 个空格分隔整数，范围 1–262143），也可直接在上方看板无损热调。"
@@ -864,3 +861,93 @@ msgstr "行为历史 NAND 定时落盘周期"
 
 msgid "Behavior history retention (days)"
 msgstr "行为历史自动保留天数"
+
+msgid "[Not hardware] Downstream BT in a CPU software queue (legacy setting, not recommended)"
+msgstr "【非硬件】下行 BT 改由 CPU 软件队列控速（旧配置，不推荐，请改选上面的硬件模式）"
+
+msgid "Downstream BT suppression is set to the software queue: downstream BT traffic leaves the NPU and is shaped by the CPU. Keep this non-hardware setting?"
+msgstr "下行 BT 压制当前为软件队列：下行 BT 流量会撤出 NPU 硬件，改由 CPU 控速。确定保留这个非硬件设置吗？"
+
+msgid "Not applied: choose a hardware downstream BT mode first."
+msgstr "未应用：请先改选一种硬件下行 BT 压制模式。"
+
+msgid "WAN Downstream Shaping Pipeline"
+msgstr "WAN 下行硬件整形管道"
+
+msgid "Enable Hardware Zero-Loss L4S ECN CE Marking"
+msgstr "启用硬件零丢包 L4S ECN CE 拥塞打标"
+
+msgid "L4S ECN Marking Threshold CIR (% of Download PIR)"
+msgstr "L4S ECN 打标触发阈值 CIR（占下行带宽 %）"
+
+msgid "Per-Client H-QoS Downlink Guaranteed CIR (kbit/s)"
+msgstr "单终端色敏 H-QoS 下行保底 CIR (kbit/s)"
+
+msgid "Per-Client H-QoS Downlink Peak PIR (kbit/s)"
+msgstr "单终端色敏 H-QoS 下行峰值 PIR (kbit/s)"
+
+msgid "Per-Client H-QoS Uplink Guaranteed CIR (kbit/s)"
+msgstr "单终端色敏 H-QoS 上行保底 CIR (kbit/s)"
+
+msgid "Per-Client H-QoS Uplink Peak PIR (kbit/s)"
+msgstr "单终端色敏 H-QoS 上行峰值 PIR (kbit/s)"
+
+msgid "Multi-Queue Strict Priority Bitmap (strict_mask)"
+msgstr "多队列严格优先位图 (strict_mask)"
+
+msgid "Per-Queue Uplink Shaper Caps Q0–Q7 (% CSV)"
+msgstr "WAN 上行 Q0–Q7 单队列带宽上限 (%)"
+
+msgid "At most 8 queue percentage values (Q0–Q7) are allowed."
+msgstr "最多允许填写 8 个队列百分比（对应 Q0–Q7）。"
+
+msgid "Each queue cap percentage must be an integer between 0 and 100."
+msgstr "每个队列上限百分比必须为 0 到 100 之间的整数。"
+
+msgid "Enable PON Stage-2 T-CONT SECSCH Scheduler"
+msgstr "启用 PON 光口 T-CONT 二级 SECSCH 调度器"
+
+msgid "PON SECSCH SP Queue Mask"
+msgstr "PON 二级调度 SP 严格优先队列掩码"
+
+msgid "PON SECSCH WRR Weights (Q0–Q7)"
+msgstr "PON 二级调度 WRR 队列权重 (Q0–Q7)"
+
+msgid "Bytes / PPS"
+msgstr "累计流量 / 每秒报文数"
+
+msgid "Click to toggle ascending / descending"
+msgstr "点击切换升序 / 降序"
+
+msgid "Click to sort by this column"
+msgstr "点击按此列排序"
+
+msgid "\"%s\" must be lower than \"%s\"; this combination would be silently rewritten by the daemon."
+msgstr "「%s」必须小于「%s」；该组合会被守护进程静默改写。"
+
+msgid "\"%s\" must be higher than \"%s\"; this combination would be silently rewritten by the daemon."
+msgstr "「%s」必须大于「%s」；该组合会被守护进程静默改写。"
+
+msgid "At least one IPv4 address is required for the latency probes."
+msgstr "延迟探测节点至少需要填写一个 IPv4 地址。"
+
+msgid "Latency probe \"%s\" is not a valid IPv4 address."
+msgstr "延迟探测节点「%s」不是合法的 IPv4 地址。"
+
+msgid "PON SECSCH SP queue mask must be a hexadecimal value (for example 0x03)."
+msgstr "PON 二级调度 SP 队列掩码必须是十六进制格式（例如 0x03）。"
+
+msgid "PON SECSCH SP queue mask must be between 0x00 and 0xFF."
+msgstr "PON 二级调度 SP 队列掩码必须在 0x00 到 0xFF 之间。"
+
+msgid "The command succeeded but the rule is not present in the hardware list, so it did not take effect."
+msgstr "命令返回成功，但硬件列表中未出现该规则，说明规则未真正生效。"
+
+msgid "Command reported success but the rule did not take effect."
+msgstr "命令返回成功，但规则未真正生效"
+
+msgid "Minimum shaper bound (%)"
+msgstr "动态调速最低保底（基准带宽 %）"
+
+msgid "Maximum shaper bound (%)"
+msgstr "动态调速最高上限（基准带宽 %）"

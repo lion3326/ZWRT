@@ -19,39 +19,37 @@
  *             This is NOT the SG350H GPY211C@MDIO1 PHY7 design.
  *  - 1G:      3x internal GE PHY 0xb/0xc/0xd @ MDIO0 -> SMAC1..3
  *             (vendor mdio0 "uni-phy" list, "init done lan port 1..4")
- *  - Upstream PON: 10G/2.5G XG-PON1 asymmetric BOSA (GN28L95, EEPROM vendor
- *             "ZTE_XGPON1ASY", 1270 nm TX / 1577 nm RX; optical EEPROM
- *             BOB_GN28L95_GPON_ZX279133_104.bin where "GPON" denotes the ITU-T
- *             family vs EPON). Vendor dmesg runs "mode_xgpon_nsyn_cfg" for the
- *             upstream ONU and "mode_gpon_cfg_201" for the ZX279201 downstream
- *             FTTR mini-OLT, then commits "pon mode UP_WAN_XGPON 512" from
- *             port_info.wan=512. Because the ZTE_XGPON1ASY optical WDM filter
- *             is 1577 nm RX only, a pure 1490 nm GPON OLT will read -40 dBm RX
- *             on XG-PON1ASY BOM units; use XG-PON mode (default) on XG-PON
- *             lines.
- *  - FTTR downstream optical port: internal mini-OLT block of the ZX279133
- *             ASIC, exposed by the vendor kernel as netdev "mini-olt"
- *             (S99modules: "ifconfig mini-olt promisc; ifconfig mini-olt up";
- *             device.xml object X_CMCC_PONInterfaceConfig shortname MINIOLT;
- *             fttr binary refers to it as "PON1"). There is no separate
- *             Ethernet/PHY device node for it: ZWRT's PON driver currently
- *             implements only the ONU (upstream) side, so this DTS does not
- *             invent a downstream port node that no driver can bind.
- *  - Optical calibration blobs on the board: GN28L95 (upstream), UX3326,
- *             GN25L95 and GN28L96. UX3326.ko is loaded by S99modules.
+ *  - Upstream PON: Combo dual-BoB optical assembly (AC1T) sharing the single
+ *             SC/APC port via internal WDM optics and PON_BEN (p2-2):
+ *              1) Primary 10G/2.5G XG-PON1 asymmetric BoB (GN28L95, A0 vendor
+ *                 "ZTE_XGPON1ASY", 1270 nm TX / 1577 nm RX, factory blob
+ *                 bob_GN28L95_gpon.bin) on I2C0 (gpio0.7 SCL / gpio0.8 SDA)
+ *                 with TX power-down on gpio2.2 (active-low).
+ *              2) Auxiliary 2.5G/1.25G GPON Class B+ BoB (GN25L95, A0 vendor
+ *                 "ZTE_B+_G", 1310 nm TX / 1490 nm RX, factory blob
+ *                 bob_GN25L95_gpon.bin) on OEM GPIO_i2c (gpio3.5 / p3-6 SCL,
+ *                 gpio3.4 / p3-5 SDA; 0x10e2007c = 0x228924a2), controlled via
+ *                 gpio4.3 (p4-7, OEM 0xb9 active-low hardware TX_DIS / MUX)
+ *                 and A2h 0x51 reg 0x6e BIT(6) Soft TX Disable while keeping
+ *                 gpio2.2 deasserted so the 1270 nm laser stays dark in GPON
+ *                 mode (OEM bspdriver.ko _hw_power_optx_set @ 0x56f0).
+ *  - FTTR downstream optical port: ZX279201A companion GPON mini-OLT block
+ *             paired with a UX3326 BoB transceiver (I2C 0x60 on fttr_i2c
+ *             p0-8 SCL / p0-9 SDA, reset on ZX279201 GPIO 6 active-low,
+ *             1344B factory blob bob_ux3326.bin). Exposed as "mini-olt"
+ *             (0x0701 zero-SPI OMCI conduit) and "fttr0" (0x0702 subscriber
+ *             Ethernet on NPPT UNI 56 with PPU Zone E2A ZFP_FTTR_TX_PC +
+ *             SE Hash 0x0c Split-Horizon 0-CPU hardware offload), managed
+ *             by user-space zte-fttrd.
+ *  - Optical calibration blobs on the board: GN28L95 + GN25L95 (upstream
+ *             dual-BoB) and UX3326 (downstream FTTR mini-OLT).
  *  - Wi-Fi:   MT7916 DBDC Wi-Fi 6 (PCIe + 32 MiB woe-ddr @ 0x93000000,
- *             192 KiB JFFS2 0x7916 caldata in "wlan", 0-CPU WOE + D-15..D-21
- *             coexisting orthogonally with ZX279201 UNI57 offload).
+ *             192 KiB JFFS2 0x7916 caldata in "wlan", 0-CPU WOE + ZFP Wi-Fi
+ *             offload coexisting orthogonally with ZX279201 UNI56/57 offload).
  *  - USB:     2x xHCI (&usb2 + &usb3).
  *  - LEDs:    16-bit active-low serial shift register (data=gpio1.7,
  *             clock=gpio1.10, latch=gpio1.11); all visible front-panel LEDs
  *             hardware-verified.
- *
- * Known limitation: the FTTR downstream mini-OLT is not brought up by this
- * build tree (no open-source driver in ZWRT). The upstream PON, 2.5G and
- * 1G ports are fully described; the downstream optical port is left to a
- * future mini-OLT driver. Do not add placeholder nodes with incompatible
- * bindings to a shipping board DTS.
  *
  * Flash layout follows the plain "kernel + shared UBI" scheme used by
  * F7005MV3/G7615 in ZWRT. The FIT starts at the physical start of the
@@ -72,9 +70,8 @@
 
 	reserved-memory {
 		/*
-		 * Keep se_ddr_reserved uniformly at 0x91000000 (inherited from
-		 * zx279133-xgpon-onu.dtsi) and carve out 32 MiB at 0x93000000
-		 * for Wi-Fi WOE hardware acceleration (woe@19200000).
+		 * Carve out 32 MiB at 0x93000000 for Wi-Fi WOE hardware acceleration
+		 * (woe@19200000).
 		 */
 		woe_ddr_reserved: buffer@93000000 {
 			reg = <0x0 0x93000000 0x0 0x02000000>;
@@ -94,16 +91,30 @@
 
 		button-reset {
 			label = "reset";
-			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			gpios = <&gpio1 9 GPIO_ACTIVE_LOW>;
 			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+
+		button-wps {
+			label = "wps";
+			gpios = <&gpio2 15 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+			debounce-interval = <60>;
+		};
+
+		button-wlan {
+			label = "wlan";
+			gpios = <&gpio3 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RFKILL>;
 			debounce-interval = <60>;
 		};
 	};
 
 	/*
 	 * Front-panel 16-bit active-low serial shift-register LEDs
-	 * (OEM ex_led_action_temp(); bit map hardware-verified on G7615AV5).
-	 * OEM OE line shares gpio0.0 with button-reset, so it is left unbound.
+	 * (OEM ex_led_action_temp(); control lines data=gpio1.7, clock=gpio1.10,
+	 * latch=gpio1.11 and bit map hardware-verified on G7615AV5).
 	 */
 	panel_leds: panel-leds {
 		compatible = "zte,zx279133-led-sr";
@@ -178,6 +189,39 @@
 		};
 	};
 
+	/*
+	 * Auxiliary GPON Class B+ BoB management bus (GN25L95, 1310 nm TX /
+	 * 1490 nm RX) on OEM GPIO_i2c pads p3-6 (GPIO53 = gpio3.5 SCL) and
+	 * p3-5 (GPIO52 = gpio3.4 SDA), matching bspdriver.ko vid=104 and
+	 * 0x10e2007c = 0x228924a2. Primary aliases/i2c0 remains pon_i2c.
+	 */
+	pon_gpon_i2c: i2c-gpon-bob {
+		compatible = "i2c-gpio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		scl-gpios = <&gpio3 5 GPIO_ACTIVE_HIGH>;
+		sda-gpios = <&gpio3 4 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,scl-has-no-pullup;
+		i2c-gpio,scl-output-only;
+		i2c-gpio,delay-us = <10>;
+	};
+
+	/*
+	 * Downstream FTTR mini-OLT UX3326 BoB I2C bus on p0-8 (gpio0.9 SCL) /
+	 * p0-9 (gpio0.10 SDA). Node name intentionally omits "pon" so upstream
+	 * zte_find_pon_i2c_bus() never confuses UX3326 with GN28L95/GN25L95.
+	 */
+	fttr_i2c: i2c-fttr-bob {
+		compatible = "i2c-gpio";
+		sda-gpios = <&gpio0 10 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&gpio0 9 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&fttr_i2c_pins>;
+	};
+
 	soc {
 		/*
 		 * Fallback hardware metadata for zte-pon-tools (vid=104 / 0x68).
@@ -195,10 +239,20 @@
 /*
  * OEM S45BSP_power_and_driver_cap (vid=104):
  *  - 0x10e2006c = 0x228a2890: PON TX burst-enable (p2-2) pad drive/bias
- *  - 0x10e2007c = 0x228924a2: GPIO/I2C pad drive/bias
+ *  - 0x10e2007c = 0x228924a2: GPIO_i2c (p3-5 SDA / p3-6 SCL) pad drive/bias
  */
 &pinctrl {
 	zte,pad-cfg = <0x6c 0x228a2890 0x7c 0x228924a2>;
+
+	fttr_i2c_pins: fttr-i2c-pins {
+		pins = "p0-8", "p0-9";
+		function = "gpio";
+	};
+};
+
+/* CPU DVFS uses only PWM0 (p0-13); release p0-9 for fttr_i2c SDA. */
+&pwm_pins {
+	pins = "p0-13";
 };
 
 /*
@@ -219,7 +273,12 @@
 		spi-cpha;
 		zte,split-write;
 		zte,frame-gap-us = <12>;
+		zte,miniolt-enable;
 		phy-handle = <&rtl8221b>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		zte,fttr-i2c = <&fttr_i2c>;
+		ux3326-reset-gpios = <&zx279201 6 GPIO_ACTIVE_LOW>;
 
 		ports {
 			#address-cells = <1>;
@@ -237,8 +296,8 @@
 				};
 			};
 
-			/* XMAC2: downstream FTTR mini-OLT (not a user Ethernet LAN
-			 * port); keep disabled until FTTR OLT support is implemented.
+			/* XMAC2: downstream FTTR mini-OLT internal PON channel
+			 * (exposed via fttr0 UNI 56 + mini-olt OMCI conduit).
 			 */
 			port@2 {
 				reg = <2>;
@@ -271,11 +330,12 @@
 	reset-delay-us = <50000>;
 	reset-post-delay-us = <300000>;
 
-	/* RTL8226B (RTL8221B-class C45 PHY) at MDIO0 PHY1, owned by
-	 * zx279201 XMAC3/SerDes3 in 2500BASE-X rate-adapter mode. */
+	/* RTL8226B (RTL8221B-class C45 PHY) or ZTE ZX279051 at MDIO0 PHY1,
+	 * owned by zx279201 XMAC3/SerDes3 in 2500BASE-X / SGMII mode. */
 	rtl8221b: ethernet-phy@1 {
 		compatible = "ethernet-phy-ieee802.3-c45";
 		reg = <0x1>;
+		timing-role = "preferred-slave";
 	};
 };
 
@@ -286,15 +346,17 @@
 };
 
 /*
- * 2.5G lan1 (RTL8226B @ MDIO0 PHY1) hangs off ZX279201A XMAC3/SerDes3;
- * SoC XMAC0/XPCS0/uni_serdes runs 10GBASE-R with hardware 0x0703 tagging
- * (UNI57, PPU D-19/D-20) to companion XMAC2. Do NOT set zte,woe-ext-desc-32b
- * here so MT7916 uses 16B WOE (patch 428) cleanly alongside UNI57 (patch 431).
+ * 2.5G lan1 (RTL8226B @ MDIO0 PHY1) hangs off ZX279201A XMAC3/SerDes3 and
+ * FTTR downstream GPON mini-OLT (fttr0 UNI56 0x0702 + mini-olt 0x0701) shares
+ * the SoC XMAC0/XPCS0/uni_serdes 10GBASE-R 4-TPID trunk alongside 0x0703 UNI57.
+ * Do NOT set zte,woe-ext-desc-32b here so MT7916 uses 16B WOE cleanly.
  */
 &nppt {
 	label = "eth0";
 	zte,companion-port;
 	zte,companion-lan = <&zx201_lan>;
+	zte,companion-miniolt;
+	zte,companion-fttr;
 	phy-mode = "10gbase-r";
 
 	fixed-link {
@@ -318,12 +380,24 @@
 };
 
 /*
- * GN28L95 laser TX power-down sits on gpio2.2 (p2-5, active-low; p2-2 is
- * inherited via pon_ben_pins, and OEM S45BSP_power_and_driver_cap writes
- * 0x10e2006c = 0x228a2890 for vid=104). No separate OSD pin is used.
+ * Primary GN28L95 (1270 nm XG-PON1) laser TX power-down sits on gpio2.2
+ * (p2-5, active-low) and its APD boost enable sits on gpio2.4 (p2-7 / GPIO 36),
+ * which has opposite hardware polarity across G7615AV5 batches (2024 AC1T:
+ * LOW = enabled; 2026 AC2T: HIGH = enabled). Hand gpio2.4 and primary pon_i2c
+ * to zx279133-pon so the driver auto-detects APD boost polarity via GN28L95
+ * A2h 0x51:0x68..0x6e when XG-PON RX stays dark. Auxiliary GN25L95 (1310 nm
+ * GPON) sits on pon_gpon_i2c with hardware TX_DIS on gpio4.3 (p4-7, OEM 0xb9,
+ * active-low), A2h 0x51:0x6e BIT(6) Soft TX Disable, and external 2:1 SerDes
+ * differential MUX (Awinic AW35710QNR Pin 9 SEL) on gpio3.6 (p3-7 / GPIO 566,
+ * active-high: LOW = GN28L95 XG-PON, HIGH = GN25L95 GPON).
  */
 &pon_port {
 	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+	xgpon-apd-gpios = <&gpio2 4 GPIO_ACTIVE_HIGH>;
+	zte,pri-i2c = <&pon_i2c>;
+	gpon-txp-gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+	gpon-mux-gpios = <&gpio3 6 GPIO_ACTIVE_HIGH>;
+	zte,gpon-i2c = <&pon_gpon_i2c>;
 };
 
 /* Boot strap is SPI-NAND (0x10e10170[1:0] == 3). Keep "active" pinctrl

@@ -3,6 +3,7 @@
 'require dom';
 'require poll';
 'require uci';
+'require ui';
 'require form';
 'require prism.api as api';
 
@@ -74,11 +75,195 @@ return view.extend({
 			});
 		};
 
+		var openHwAccelModal = function(st) {
+			st = st || latestSt || {};
+			var hw = st.hw || {};
+			var sec = hw.sec || {};
+			var tv2 = hw.tun_v2 || {};
+			var hwData = {
+				hw: {
+					npu_offload: uci.get('prism', 'config', 'npu_offload') || '1',
+					ppu_dport: uci.get('prism', 'config', 'ppu_dport') || '1',
+					dl_direct: uci.get('prism', 'config', 'dl_direct') || '1',
+					sqm_tunnel_qos: uci.get('prism', 'config', 'sqm_tunnel_qos') || '1',
+					ktls_tx: uci.get('prism', 'config', 'ktls_tx') || '1',
+					xfrmi_dev: uci.get('prism', 'config', 'xfrmi_dev') || '',
+					xfrmi_if_id: uci.get('prism', 'config', 'xfrmi_if_id') || ''
+				}
+			};
+			var errEl = E('div', { 'class': 'alert-message warning', 'style': 'display:none' });
+			var flushBtn = E('button', {
+				'type': 'button',
+				'class': 'btn cbi-button cbi-button-neutral',
+				'style': 'margin-left:8px;',
+				'click': function(ev) {
+					ev.preventDefault();
+					flushBtn.disabled = true;
+					flushBtn.classList.add('spinning');
+					api.action('direct_flush', '', '').then(function(r) {
+						flushBtn.classList.remove('spinning');
+						flushBtn.disabled = false;
+						if (r && r.ok === false) {
+							errEl.textContent = r.error || _('清空动态直连缓存失败。');
+							errEl.style.display = '';
+							return;
+						}
+						flushBtn.textContent = _('✓ 已清空');
+						window.setTimeout(function() {
+							flushBtn.textContent = _('清空动态直连表');
+						}, 1400);
+					}).catch(function(e) {
+						flushBtn.classList.remove('spinning');
+						flushBtn.disabled = false;
+						errEl.textContent = String(e && e.message || e);
+						errEl.style.display = '';
+					});
+				}
+			}, _('清空动态直连表'));
+
+			var teleTable = E('table', { 'class': 'table', 'style': 'margin-bottom:12px;' }, [
+				E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td left', 'width': '26%' }, E('strong', {}, _('SoC 与 PPU 微码槽位'))),
+					E('td', { 'class': 'td left' }, [
+						api.badge(tv2.available ? 'info' : 'neutral', tv2.soc || 'ZX279133 / ZX279132'),
+						tv2.ppu_tun_armed ? api.badge('success', 'ZFP_TUN Armed') : api.badge('neutral', 'ZFP_TUN Idle'),
+						tv2.ppu_dport_armed ? api.badge('success', 'ZFP_TUN_DPORT (SDT 0x4e 16KiB)') : api.badge('neutral', 'DPORT Bypass Idle'),
+						tv2.dl_direct_ready ? api.badge('success', _('286 下行快路已挂载')) : api.badge('neutral', _('286 标准栈'))
+					])
+				]),
+				E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td left' }, E('strong', {}, _('IDM 上下行硬件计数'))),
+					E('td', { 'class': 'td left' }, [
+						E('span', {}, _('Fake-IP: ') + (tv2.rx_fakeip_hits || 0) +
+							_(' ｜ Real-IP 路由: ') + (tv2.rx_route_hits || 0) +
+							_(' ｜ 端口绕行: ') + (tv2.rx_dport_bypasses || 0) +
+							_(' ｜ CN/ACL 绕行: ') + (tv2.rx_cn_acl_bypasses || 0) +
+							_(' ｜ DL 直转/SQM 退避: ') + (tv2.tx_dl_direct_pkts || 0) + ' / ' + (tv2.tx_dl_sqm_punts || 0))
+					])
+				]),
+				E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td left' }, E('strong', {}, _('动态直连缓存 & BTTL SEC'))),
+					E('td', { 'class': 'td left' }, [
+						E('span', {}, _('Direct-HT 条目: ') + (tv2.direct_ht_entries || 0) +
+							_(' (命中 ') + (tv2.rx_direct_ht_hits || 0) + _(') ｜ ')),
+						sec.available
+							? api.badge('success', 'BTTL SEC Q' + (sec.queue_id != null ? sec.queue_id : 0) + ' (' + (sec.max_sessions || 0) + ' sess)')
+							: api.badge('neutral', _('软件密码栈')),
+						flushBtn
+					])
+				])
+			]);
+
+			var hwMap = new form.JSONMap(hwData, null);
+			var hs = hwMap.section(form.NamedSection, 'hw', 'hw');
+			var ho;
+
+			ho = hs.option(form.Flag, 'npu_offload', _('启用 NPU 与 BTTL SEC 硬件加速总开关'));
+			ho.rmempty = false;
+			ho.default = '1';
+
+			ho = hs.option(form.Flag, 'ppu_dport', _('启用 PPU SDT 0x4e 双协议端口位图预筛 (16 KiB ERAM)'));
+			ho.rmempty = false;
+			ho.default = '1';
+
+			ho = hs.option(form.Flag, 'dl_direct', _('启用 286 下行零 Netfilter 桥直转 (自动协同 SQM 限速门控)'));
+			ho.rmempty = false;
+			ho.default = '1';
+
+			ho = hs.option(form.Flag, 'sqm_tunnel_qos', _('启用外层加密隧道 IP_TOS / IPV6_TCLASS ECN 无损 QoS 染色'));
+			ho.rmempty = false;
+			ho.default = '1';
+
+			ho = hs.option(form.Flag, 'ktls_tx', _('启用裸 TCP TLS 1.3 内核 kTLS TX (PD0 + splice) 混合卸载'));
+			ho.rmempty = false;
+			ho.default = '1';
+
+			ho = hs.option(form.Value, 'xfrmi_dev', _('285 硬件 IPsec XFRMI 接口名称 (可选)'));
+			ho.placeholder = 'xfrm0';
+			ho.optional = true;
+			ho.validate = function(section_id, value) {
+				if (!value || String(value).trim() === '')
+					return true;
+				return /^[A-Za-z0-9._-]{1,15}$/.test(String(value).trim())
+					? true
+					: _('请输入有效的 Linux 网络接口名（1-15 个字母、数字或 ._-）');
+			};
+
+			ho = hs.option(form.Value, 'xfrmi_if_id', _('XFRMI 接口 if_id (可选，供自动创建接口)'));
+			ho.placeholder = '42';
+			ho.datatype = 'uinteger';
+			ho.optional = true;
+
+			return hwMap.render().then(function(mapEl) {
+				var cancelBtn = E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button cbi-button-neutral',
+					'click': ui.hideModal
+				}, _('取消'));
+				var saveBtn = E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button cbi-button-positive',
+					'click': function() {
+						errEl.style.display = 'none';
+						cancelBtn.disabled = true;
+						saveBtn.disabled = true;
+						saveBtn.classList.add('spinning');
+						hwMap.save(null, true).then(function() {
+							var d = hwData.hw;
+							uci.set('prism', 'config', 'npu_offload', d.npu_offload ? '1' : '0');
+							uci.set('prism', 'config', 'ppu_dport', d.ppu_dport ? '1' : '0');
+							uci.set('prism', 'config', 'dl_direct', d.dl_direct ? '1' : '0');
+							uci.set('prism', 'config', 'sqm_tunnel_qos', d.sqm_tunnel_qos ? '1' : '0');
+							uci.set('prism', 'config', 'ktls_tx', d.ktls_tx ? '1' : '0');
+							if (d.xfrmi_dev && String(d.xfrmi_dev).trim() !== '')
+								uci.set('prism', 'config', 'xfrmi_dev', String(d.xfrmi_dev).trim());
+							else
+								uci.unset('prism', 'config', 'xfrmi_dev');
+							if (d.xfrmi_if_id && String(d.xfrmi_if_id).trim() !== '')
+								uci.set('prism', 'config', 'xfrmi_if_id', String(d.xfrmi_if_id).trim());
+							else
+								uci.unset('prism', 'config', 'xfrmi_if_id');
+							return uci.save();
+						}).then(function() {
+							return L.resolveDefault(uci.apply(), null);
+						}).then(function() {
+							if (ui.changes && typeof ui.changes.setIndicator === 'function')
+								ui.changes.setIndicator(0);
+							return api.action(st.running ? 'restart' : 'fw_reload', '', '');
+						}).then(function() {
+							return api.status().catch(function() { return latestSt; });
+						}).then(function(nextSt) {
+							if (nextSt) {
+								latestSt = nextSt;
+								dom.content(statusTableWrap, renderStatusSection(nextSt));
+							}
+							ui.hideModal();
+							ui.addTimeLimitedNotification(null, E('p', _('ZFP4 硬件加速配置已保存并应用。')), 3000, 'notice');
+						}).catch(function(err) {
+							saveBtn.classList.remove('spinning');
+							cancelBtn.disabled = false;
+							saveBtn.disabled = false;
+							errEl.textContent = (err && err.message) ? err.message : _('请检查输入参数格式。');
+							errEl.style.display = '';
+						});
+					}
+				}, _('保存并同步硬件'));
+
+				ui.showModal(_('ZFP4 硬件加速调优与实时遥测'), [
+					errEl,
+					teleTable,
+					mapEl,
+					E('div', { 'class': 'button-row' }, [ cancelBtn, ' ', saveBtn ])
+				], 'cbi-modal');
+			});
+		};
+
 		var renderStatusSection = function(st) {
 			st = st || {};
 			var npu = api.parseKvLine(st.npu_tun || '');
 			var hw = st.hw || {};
 			var sec = hw.sec || {};
+			var tv2 = hw.tun_v2 || {};
 			var coreType = st.core_type || uci.get('prism', 'config', 'core_type') || 'mihomo';
 			var coreLabel = (coreType === 'singbox') ? 'sing-box' : 'Mihomo';
 			var ctrlPort = st.ctrl_port || uci.get('prism', 'config', 'ctrl_port') || '9090';
@@ -92,9 +277,13 @@ return view.extend({
 				? api.badge('notice', _('混合零拷贝 (TPROXY + TUN)'))
 				: api.badge('notice', _('TUN 内核栈 (') + (st.tun_device || 'prism0') + ')');
 
-			var npuBadge = (npu.enabled === '1')
-				? api.badge('success', _('NPU 直通已就绪 (直灌 ') + (npu.rx_xmit_packets || '0') + _(' 包)'))
-				: api.badge('neutral', _('软件标准转发'));
+			var npuBadge = tv2.active
+				? api.badge('success', _('ZFP4 NPU v2 (') + (tv2.soc || 'ZX279133') +
+					_(' · 直灌 ') + ((Number(tv2.rx_fakeip_hits || 0) + Number(tv2.rx_route_hits || 0))) +
+					_(' / DL ') + (tv2.tx_dl_direct_pkts || 0) + ')')
+				: ((npu.enabled === '1')
+					? api.badge('success', _('NPU 直通已就绪 (直灌 ') + (npu.rx_xmit_packets || '0') + _(' 包)'))
+					: api.badge('neutral', _('软件标准转发')));
 
 			var secBadge = sec.available
 				? api.badge('success', _('SEC 硬件队列 Q') + (sec.queue_id != null ? sec.queue_id : '0'))
@@ -147,6 +336,7 @@ return view.extend({
 					E('td', { 'class': 'td left' }, E('strong', {}, _('快捷控制'))),
 					E('td', { 'class': 'td left' }, E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;' }, [
 						E('button', {
+							'type': 'button',
 							'class': 'btn cbi-button cbi-button-apply',
 							'click': function(ev) {
 								ev.preventDefault();
@@ -154,6 +344,7 @@ return view.extend({
 							}
 						}, st.running ? _('重启服务') : _('启动服务')),
 						E('button', {
+							'type': 'button',
 							'class': 'btn cbi-button cbi-button-reload',
 							'click': function(ev) {
 								ev.preventDefault();
@@ -161,12 +352,21 @@ return view.extend({
 							}
 						}, _('重载防火墙')),
 						E('button', {
+							'type': 'button',
 							'class': 'btn cbi-button cbi-button-reset',
 							'click': function(ev) {
 								ev.preventDefault();
 								runServiceAction('stop', _('正在停止服务并清理策略路由表…'), _('服务已停止'), _('Prism 服务已停止，所有流量恢复默认物理口转发。'));
 							}
 						}, _('停止服务')),
+						E('button', {
+							'type': 'button',
+							'class': 'btn cbi-button cbi-button-neutral',
+							'click': function(ev) {
+								ev.preventDefault();
+								openHwAccelModal(latestSt);
+							}
+						}, _('硬件加速与遥测')),
 						dashLink
 					]))
 				])
@@ -278,10 +478,6 @@ return view.extend({
 		o = s.taboption('advanced', form.Value, 'tun_mtu', _('接口 MTU'));
 		o.datatype = 'range(1280,9000)';
 		o.default = '1500';
-
-		o = s.taboption('advanced', form.Flag, 'use_reserved_mem', _('预留物理内存状态持久化'),
-			_('使用设备保留内存自动缓存地址映射与配置快照，降低闪存写入磨损并加速重启恢复。'));
-		o.default = '1';
 
 		o = s.taboption('advanced', form.DynamicList, 'lan_ifaces', _('额外受管局域网接口'),
 			_('留空默认自动识别主局域网桥接接口 (br-lan)。'));

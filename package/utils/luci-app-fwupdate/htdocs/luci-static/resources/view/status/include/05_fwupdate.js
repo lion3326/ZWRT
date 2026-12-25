@@ -64,6 +64,7 @@ return baseclass.extend({
 			]) : '',
 			E('div', { 'class': 'right' }, [
 				E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button cbi-button-neutral',
 					'click': ui.createHandlerFn(this, 'handleIgnore', img.parsed.revision)
 				}, _('Do not remind me of this version')),

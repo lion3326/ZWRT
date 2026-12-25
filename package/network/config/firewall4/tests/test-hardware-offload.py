@@ -5,6 +5,12 @@ Example:
   python3 test-hardware-offload.py /path/to/prepared/fw4.uc \
       --ucode-command 'ssh root@router ucode -e'
 Only the ucode interpreter runs on the router; no network configuration changes.
+
+Each case runs the hardware resolver (resolve_hw_offload_devices) and must
+yield "expected". A case with "sw_expected" also runs the software flowtable
+resolver (resolve_offload_devices with flow_offloading_hw 0), which must yield
+"sw_expected" without any hardware probe. The tunnel cases fail on a fw4.uc
+without patch 007 (tunnel netdevs as flowtable members).
 """
 
 import argparse
@@ -23,14 +29,16 @@ def main():
     lower = source[source.index("function resolve_lower_devices("):
                    source.index("function nft_json_command(")]
     start = source.index("resolve_hw_offload_devices: function()")
-    resolver = source[start:source.index("resolve_offload_devices: function()", start)]
+    # Both resolvers: hardware and the software flowtable fallback
+    resolver = source[start:source.index("check_set_types: function()", start)]
     cases = [
         {"name": "wired", "roots": ["br-lan", "lan4"],
          "status": {"br-lan": {"devtype": "bridge"}},
          "lowers": {"br-lan": ["lan1", "lan2"]},
          "capable": ["lan1", "lan2", "lan4"], "expected": ["lan1", "lan2", "lan4"]},
         {"name": "ppp_ipv6_carrier", "roots": ["lan1", "lan4", "pppoe-wan2"],
-         "capable": ["lan1", "lan4"], "expected": ["lan1", "lan4"]},
+         "capable": ["lan1", "lan4"], "expected": ["lan1", "lan4"],
+         "sw_expected": ["lan1", "lan4"]},
         {"name": "mesh_veth_in_bridge", "roots": ["br-lan", "lan4"],
          "status": {"br-lan": {"devtype": "bridge"}},
          "lowers": {"br-lan": ["lan1", "zmesh0"]},
@@ -66,16 +74,59 @@ def main():
          "status": {"br-lan": {"devtype": "bridge"}, "xgpon.41": {"type": "VLAN"}},
          "lowers": {"br-lan": ["lan1"], "xgpon.41": ["xgpon"]},
          "capable": ["lan1", "xgpon"], "expected": ["lan1", "xgpon"]},
+        # Kernel tunnel netdevs bound as software-only members stay in the
+        # flowtable, while user-space /dev/net/tun devices stay excluded.
+        {"name": "kernel_tunnels_included_tun_excluded",
+         "roots": ["br-lan", "wg0", "xfrm0", "ovpn0", "vxlan0", "tun0", "prism0", "zt0"],
+         "status": {"br-lan": {"devtype": "bridge"}},
+         "lowers": {"br-lan": ["lan1"]},
+         "types": {"wg0": "65534", "xfrm0": "65534", "ovpn0": "65534",
+                   "vxlan0": "1", "tun0": "65534", "prism0": "65534", "zt0": "1"},
+         "tun_devs": ["tun0", "prism0", "zt0"],
+         "capable": ["lan1", "wg0", "xfrm0", "ovpn0", "vxlan0", "tun0", "prism0", "zt0"],
+         "expected": ["lan1", "ovpn0", "vxlan0", "wg0", "xfrm0"],
+         "sw_expected": ["lan1", "ovpn0", "vxlan0", "wg0", "xfrm0"]},
+        {"name": "tunnels_disabled", "roots": ["br-lan", "wg0", "vxlan0", "tun0"],
+         "status": {"br-lan": {"devtype": "bridge"}},
+         "lowers": {"br-lan": ["lan1"]},
+         "types": {"wg0": "65534", "vxlan0": "1", "tun0": "65534"},
+         "tun_devs": ["tun0"], "tunnels": False,
+         "capable": ["lan1", "wg0", "vxlan0", "tun0"], "expected": ["lan1"],
+         "sw_expected": ["lan1"]},
+        {"name": "tunnel_without_driver_bind", "roots": ["lan1", "wg0"],
+         "types": {"wg0": "65534"},
+         "capable": ["lan1"], "expected": ["lan1"],
+         "sw_expected": ["lan1", "wg0"]},
+        # Tunnel by ARPHRD type alone (sit = 776), with a name no pattern knows
+        {"name": "tunnel_by_type_disabled", "roots": ["lan1", "link6"],
+         "types": {"link6": "776"}, "tunnels": False,
+         "capable": ["lan1", "link6"], "expected": ["lan1"],
+         "sw_expected": ["lan1"]},
+        # PPP carrier by type (ARPHRD_PPP = 512) under a name no pattern knows
+        {"name": "ppp_by_type", "roots": ["lan1", "wwan0", "pppoe-wan"],
+         "types": {"wwan0": "512"},
+         "capable": ["lan1"], "expected": ["lan1"],
+         "sw_expected": ["lan1"]},
     ]
     program = "let cases = " + json.dumps(cases) + ";\n"
     program += r"""
 let current, probes, warnings;
 let fs = {
+    access: function(path) {
+        let m = match(path, /^\/sys\/class\/net\/([^\/]+)\/tun_flags$/);
+        if (m)
+            return index(current.tun_devs || [], m[1]) >= 0;
+        return true;
+    },
     opendir: function(path) {
         let name = substr(path, length('/sys/class/net/'));
         let entries = map(current.lowers?.[name] || [], n => 'lower_' + n);
         let pos = 0;
         return { read: () => entries[pos++] ?? null, close: () => true };
+    },
+    readfile: function(path) {
+        let m = match(path, /^\/sys\/class\/net\/([^\/]+)\/type$/);
+        return m ? (current.types?.[m[1]] ?? '1') + '\n' : null;
     }
 };
 let ubus = { connect: () => ({
@@ -100,17 +151,30 @@ function nft_try_hw_offload(devices) {
 let failures = 0;
 for (let test in cases) {
     current = test; probes = []; warnings = [];
-    target.state = { defaults: { flow_offloading_hw: test.enabled ?? true } };
+    target.state = { defaults: { flow_offloading: true,
+                                 flow_offloading_hw: test.enabled ?? true,
+                                 flow_offloading_tunnels: test.tunnels ?? true } };
     let actual = target.resolve_hw_offload_devices();
     let enabled = target.state.defaults.flow_offloading_hw;
     let ok = sprintf('%J', actual) == sprintf('%J', test.expected) &&
         enabled == (test.expected_enabled ?? true);
     if (test.enabled === false && length(probes))
         ok = false;
+    let sw = '';
+    if (exists(test, 'sw_expected')) {
+        probes = [];
+        target.state = { defaults: { flow_offloading: true,
+                                     flow_offloading_hw: false,
+                                     flow_offloading_tunnels: test.tunnels ?? true } };
+        let sw_actual = target.resolve_offload_devices();
+        if (sprintf('%J', sw_actual) != sprintf('%J', test.sw_expected) || length(probes))
+            ok = false;
+        sw = sprintf(' sw=%J', sw_actual);
+    }
     if (!ok)
         failures++;
-    print(sprintf('%s %s devices=%J enabled=%J\n',
-        ok ? 'PASS' : 'FAIL', test.name, actual, enabled));
+    print(sprintf('%s %s devices=%J enabled=%J%s\n',
+        ok ? 'PASS' : 'FAIL', test.name, actual, enabled, sw));
 }
 exit(failures ? 1 : 0);
 """

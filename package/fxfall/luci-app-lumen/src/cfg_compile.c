@@ -13,10 +13,16 @@
 #include <ctype.h>
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <time.h>
+#include <dirent.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <arpa/inet.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 typedef struct {
 	char *data;
@@ -234,7 +240,8 @@ void lumen_split_fqdn(struct uci_package *pkg, const char *fqdn_in,
 	static const char * const builtin_sfx[] = {
 		"com.cn", "net.cn", "org.cn", "gov.cn", "ac.cn",
 		"co.uk", "org.uk", "co.jp", "or.jp", "com.hk", "com.tw",
-		"eu.org", "dpdns.org", "us.kg", "nyc.mn", "pp.ua", NULL
+		"eu.org", "dpdns.org", "us.kg", "nyc.mn", "pp.ua",
+		"dynv6.net", "v6.army", "v6.navy", "v6.rocks", "dns.army", "dns.navy", NULL
 	};
 
 	const char *matched_sfx = NULL;
@@ -452,6 +459,168 @@ static bool extract_first_ip(const char *raw, int family, char *out, size_t out_
 	return false;
 }
 
+static int64_t mono_ms_now(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+	return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
+static void close_inherited_fds_from(int min_fd)
+{
+	DIR *d = opendir("/proc/self/fd");
+	if (d) {
+		int dfd = dirfd(d);
+		int fds[256];
+		int n = 0;
+		struct dirent *de;
+		while ((de = readdir(d)) != NULL) {
+			if (!isdigit((unsigned char)de->d_name[0]))
+				continue;
+			int fd = atoi(de->d_name);
+			if (fd >= min_fd && fd != dfd) {
+				if (n < (int)(sizeof(fds) / sizeof(fds[0])))
+					fds[n++] = fd;
+				else
+					close(fd);
+			}
+		}
+		for (int i = 0; i < n; i++)
+			close(fds[i]);
+		closedir(d);
+		return;
+	}
+	for (int fd = min_fd; fd < 1024; fd++)
+		close(fd);
+}
+
+static int run_bounded_ip_cmd(const char *cmd, int timeout_ms,
+                              char *out, size_t out_sz,
+                              char *err_out, size_t err_sz)
+{
+	if (out && out_sz > 0)
+		out[0] = '\0';
+	if (!cmd || !cmd[0]) {
+		if (err_out) snprintf(err_out, err_sz, "custom IP command is empty");
+		return -1;
+	}
+	size_t clen = strlen(cmd);
+	if (clen > LUMEN_MAX_IP_CMD_LEN) {
+		if (err_out) snprintf(err_out, err_sz, "custom IP command exceeds %d bytes", LUMEN_MAX_IP_CMD_LEN);
+		return -1;
+	}
+	for (size_t i = 0; i < clen; i++) {
+		unsigned char c = (unsigned char)cmd[i];
+		if ((c < 0x20U && c != '\t') || c == 0x7fU) {
+			if (err_out) snprintf(err_out, err_sz, "custom IP command contains control characters");
+			return -1;
+		}
+	}
+
+	int pfd[2];
+	if (pipe(pfd) != 0) {
+		if (err_out) snprintf(err_out, err_sz, "pipe failed");
+		return -1;
+	}
+
+	pid_t pid = fork();
+	if (pid < 0) {
+		close(pfd[0]);
+		close(pfd[1]);
+		if (err_out) snprintf(err_out, err_sz, "fork failed");
+		return -1;
+	}
+	if (pid == 0) {
+		(void)setpgid(0, 0);
+		int devnull = open("/dev/null", O_RDWR);
+		if (devnull >= 0) {
+			(void)dup2(devnull, STDIN_FILENO);
+			(void)dup2(devnull, STDERR_FILENO);
+			if (devnull > STDERR_FILENO)
+				close(devnull);
+		}
+		(void)dup2(pfd[1], STDOUT_FILENO);
+		close(pfd[0]);
+		close(pfd[1]);
+		close_inherited_fds_from(3);
+		execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+		_exit(127);
+	}
+
+	(void)setpgid(pid, pid);
+	close(pfd[1]);
+	int fl = fcntl(pfd[0], F_GETFL, 0);
+	if (fl >= 0)
+		(void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+
+	int64_t deadline = mono_ms_now() + (timeout_ms > 0 ? timeout_ms : 8000);
+	size_t used = 0;
+	bool eof = false, timed_out = false;
+
+	while (!eof) {
+		int64_t now = mono_ms_now();
+		if (deadline > 0 && now >= deadline) {
+			timed_out = true;
+			break;
+		}
+		int wait_ms = (deadline > 0) ? (int)(deadline - now) : 8000;
+		if (wait_ms > 250)
+			wait_ms = 250;
+		struct pollfd p = { .fd = pfd[0], .events = POLLIN | POLLHUP };
+		int prc = poll(&p, 1, wait_ms);
+		if (prc < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (prc == 0)
+			continue;
+		char chunk[256];
+		ssize_t r = read(pfd[0], chunk, sizeof(chunk));
+		if (r > 0) {
+			if (out && out_sz > 1 && used + 1 < out_sz) {
+				size_t cp = (size_t)r;
+				if (cp > out_sz - 1 - used)
+					cp = out_sz - 1 - used;
+				memcpy(out + used, chunk, cp);
+				used += cp;
+				out[used] = '\0';
+			}
+		} else if (r == 0) {
+			eof = true;
+		} else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+			break;
+		}
+	}
+	close(pfd[0]);
+
+	int status = 0;
+	bool reaped = false;
+	if (!timed_out) {
+		while (mono_ms_now() < deadline) {
+			pid_t w = waitpid(pid, &status, WNOHANG);
+			if (w == pid || (w < 0 && errno == ECHILD)) {
+				reaped = true;
+				break;
+			}
+			struct timespec nap = { .tv_sec = 0, .tv_nsec = 20 * 1000 * 1000L };
+			nanosleep(&nap, NULL);
+		}
+		if (!reaped)
+			timed_out = true;
+	}
+	if (timed_out) {
+		(void)kill(-pid, SIGKILL);
+		(void)kill(pid, SIGKILL);
+		while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+			;
+		if (err_out) snprintf(err_out, err_sz, "custom IP command timed out");
+		return -1;
+	}
+	return 0;
+}
+
 int lumen_detect_ip(int family, const char *src_mode, const char *src_val,
                     char *ip_out, size_t ip_sz, char *err_out, size_t err_sz)
 {
@@ -485,19 +654,9 @@ int lumen_detect_ip(int family, const char *src_mode, const char *src_val,
 	}
 
 	if (strcmp(mode, "cmd") == 0) {
-		if (!src_val || !src_val[0]) {
-			if (err_out) snprintf(err_out, err_sz, "custom IP command is empty");
-			return -1;
-		}
-		FILE *fp = popen(src_val, "r");
-		if (!fp) {
-			if (err_out) snprintf(err_out, err_sz, "popen failed");
-			return -1;
-		}
 		char out[512] = {0};
-		if (fread(out, 1, sizeof(out) - 1, fp) == 0)
-			out[0] = '\0';
-		pclose(fp);
+		if (run_bounded_ip_cmd(src_val, 8000, out, sizeof(out), err_out, err_sz) != 0)
+			return -1;
 		if (extract_first_ip(out, family, ip_out, ip_sz))
 			return 0;
 		if (err_out) snprintf(err_out, err_sz, "command did not output valid IPv%d", family);
@@ -1080,7 +1239,7 @@ int lumen_cmd_compile(void)
 		if (strcmp(s->type, "proxy") != 0 || !uci_opt_bool(ctx, s, "enabled", true))
 			continue;
 
-		char pname[64], cid[64], path_pfx[128], rtarget[256], hover[128], bauth[160], chdrs[512];
+		char pname[64], cid[64], path_pfx[128], rtarget[256], hover[128], bauth[LUMEN_MAX_BASIC_AUTH_RAW + 2], chdrs[512];
 		sanitize_tsv_field(uci_opt_str(ctx, s, "name", s->e.name), pname, sizeof(pname));
 		const char *lfam = uci_opt_str(ctx, s, "listen_family", "dual");
 		int lport = atoi(uci_opt_str(ctx, s, "listen_port", "0"));
@@ -1095,6 +1254,11 @@ int lumen_cmd_compile(void)
 		int rcode = atoi(uci_opt_str(ctx, s, "redirect_code", "301"));
 		sanitize_tsv_field(uci_opt_str(ctx, s, "host_override", "-"), hover, sizeof(hover));
 		sanitize_tsv_field(uci_opt_str(ctx, s, "basic_auth", "-"), bauth, sizeof(bauth));
+		if (bauth[0] != '\0' && strcmp(bauth, "-") != 0) {
+			const char *bcol = strchr(bauth, ':');
+			if (strlen(bauth) > LUMEN_MAX_BASIC_AUTH_RAW || !bcol || bcol == bauth)
+				continue;
+		}
 		uci_opt_pipe_headers(ctx, s, "custom_header", chdrs, sizeof(chdrs));
 		bool open_fw = uci_opt_bool(ctx, s, "open_fw", true);
 		const char *acl_mode = uci_opt_str(ctx, s, "acl_mode", "none");
@@ -1458,7 +1622,7 @@ int lumen_cmd_status(void)
 	struct stat st_in, st_fwd;
 	bool has_fw4_rules = (stat(LUMEN_NFT_FW4_IN, &st_in) == 0 && st_in.st_size > 0) ||
 	                     (stat(LUMEN_NFT_FW4_FWD, &st_fwd) == 0 && st_fwd.st_size > 0);
-	bool nft_active = (system("nft list table inet lumen >/dev/null 2>&1") == 0) || has_fw4_rules;
+	bool nft_active = has_fw4_rules || (system("nft list table inet lumen >/dev/null 2>&1") == 0);
 
 	json_object_object_add(root, "ok", json_object_new_boolean(1));
 	json_object_object_add(root, "version", json_object_new_string(LUMEN_VERSION));

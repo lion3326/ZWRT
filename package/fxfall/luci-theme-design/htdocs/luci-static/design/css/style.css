@@ -63,60 +63,6 @@
     --primary-color-high: #2563eb;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #000;
-    --bgwhite: #000;
-    --text_color: #fefefe;
-    --active_color: #5ea69b;
-    --active_bottom: #51c291 2px solid;
-    --border_color: #2C2C3A;
-    --navbg_color: hsla(0, 0%, 7%, .8);
-    --nav_border: 1px solid #1c1c1e;
-    --sectionbg_color: #1c1c1e;
-    --sectionbg_color2: #1c1c1e;
-    --section_shaddow: 3px 3px 3px rgba(0,0,0,.05);
-    --section_border: none;
-    --sectiontab_border: none;
-    --sectionnode_border: #3d3d41 1px solid;
-    --cbiline_color: #2d2d2d 1px solid;
-    --tabbg_color: #1c1c1e;
-    --tabmenu_border_lr: none;
-    --tabmenubg_color: none;
-    --tabmenu_bottom: #2d2d2d 1px solid;
-    --tabmenu_radius: 6px 6px 0 0;
-    --inputbg_color: #2f2f2f;
-    --inputtext_color: #fefefe;
-    --input_border: 1px solid #4d4d4d;
-    --mainleftbg_color: #000;
-    --bttext_color: #fefefe;
-    --badgebg_color: #2c2c2e;
-    --badge_border: #3d3d40 1px solid;
-    --progressbar_color: #6d6d6d;
-    --progressbar: #5ea69b;
-    --progressbartxt_color: #fefefe;
-    /* --logo: url('/luci-static/design/images/logod.png');
-    --mlogo: url('/luci-static/design/images/mlogod.png'); */
-    --logo_color: #fefefe;
-    --alert_color: #ffffff;
-    --alert_background: rgb(30 30 30);
-    --model_background: #2c2c2e;
-    --model_text_color: #fefefe;
-    --scrollbar_color:#4a4a4a;
-    color-scheme: dark;
-    --background-color-high: #1c1c1e;
-    --background-color-medium: #26262a;
-    --background-color-low: #121214;
-    --text-color-high: #f1f5f9;
-    --text-color-medium: #cbd5e1;
-    --text-color-low: #94a3b8;
-    --border-color-high: #475569;
-    --border-color-medium: #334155;
-    --border-color-low: #27272a;
-    --primary-color-high: #60a5fa;
-  }
-}
-
 @font-face {
     font-family: 'icomoon';
     src: url('../fonts/font.woff') format('woff'),
@@ -543,6 +489,9 @@ header > .fill > .container > .brand {
     cursor: default;
     /*background: #51c291;*/
     display:block;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     width:17rem;
     /* padding-left: 30px; */
     height:60px;
@@ -598,6 +547,44 @@ header > .fill > .container > .status > * {
 	float: none;
 	margin-left: 0.3rem;
 	cursor: pointer;
+}
+
+#design-mode {
+    order: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--logo_color);
+    box-shadow: none;
+}
+
+#design-mode:hover,
+#design-mode:focus-visible {
+    background: var(--badgebg_color);
+}
+
+#design-mode path { display: none; }
+[data-design-mode="normal"] #design-mode .mode-normal,
+[data-design-mode="light"] #design-mode .mode-light,
+[data-design-mode="dark"] #design-mode .mode-dark {
+    display: inline;
+}
+
+@media screen and (max-width: 992px) {
+    header > .fill > .container > .brand {
+        margin-left: 60px;
+        max-width: calc(100% - 210px);
+    }
+
+    header > .fill > .container > .status {
+        right: max(4px, env(safe-area-inset-right));
+    }
 }
 
 #indicators > [data-indicator] {
@@ -752,14 +739,35 @@ span[data-indicator="uci-changes"] {
 .alert-message {
 	font-weight: bold;
 	margin-bottom: 1em;
-	padding: 1rem;
+	padding: .85rem 1rem;
 	border: 0;
-	border-radius: 3px !important;
-	color: #ffffff;
-	background-color: #5c5c5c;
-	box-shadow: 0 2px 2px 0 rgba(0, 0, 0, .16), 0 0 2px 0 rgba(0, 0, 0, .12);
-	text-shadow: 1px 1px rgba(0, 0, 0, .1);
+	border-radius: 8px !important;
+	color: var(--alert_color);
 	background-color: var(--alert_background);
+	box-shadow: 0 2px 6px rgba(0, 0, 0, .12);
+	transition: opacity .24s ease;
+}
+
+.alert-message.danger,
+.alert-message.error,
+.alert-message.warning,
+.alert-message.success {
+	color: #ffffff;
+	text-shadow: 1px 1px rgba(0, 0, 0, .1);
+}
+
+.alert-message.info {
+	background-color: #337ab7 !important;
+	color: #ffffff;
+}
+
+.alert-message.fade-out {
+	opacity: 0 !important;
+	pointer-events: none;
+}
+
+#maincontent > .alert-message {
+	margin: 1rem 30px 0 30px;
 }
 
 .alert-message > h4 {
@@ -768,12 +776,8 @@ span[data-indicator="uci-changes"] {
 }
 
 .alert-message > * {
-	margin: .5rem 0;
+	margin: .35rem 0;
 }
-
-/*.alert-message .btn {
-	padding: .3rem .6rem;
-}*/
 
 .container .alert,
 .container .alert-message {
@@ -2055,18 +2059,16 @@ td.cbi-value-field.cbi-dropdown-open,
 	z-index: 100;
 }
 
-/* Keep opened dropdowns inside modal flow so menus don't get clipped or spill
- * outside the dialog frame. */
-body.modal-overlay-active #modal_overlay .modal.cbi-modal .cbi-value-field.cbi-dropdown-open {
+body.modal-overlay-active #modal_overlay .modal .cbi-value-field.cbi-dropdown-open {
 	position: relative;
 	overflow: visible !important;
-	margin-bottom: min(18rem, 50vh);
 	z-index: 120;
 }
 
-body.modal-overlay-active #modal_overlay .modal.cbi-modal [data-tab-active="true"],
-body.modal-overlay-active #modal_overlay .modal.cbi-modal .cbi-section-node,
-body.modal-overlay-active #modal_overlay .modal.cbi-modal .cbi-section-node-tabbed {
+body.modal-overlay-active #modal_overlay .modal [data-tab-active="true"],
+body.modal-overlay-active #modal_overlay .modal .cbi-section,
+body.modal-overlay-active #modal_overlay .modal .cbi-section-node,
+body.modal-overlay-active #modal_overlay .modal .cbi-section-node-tabbed {
 	overflow: visible !important;
 }
 
@@ -2118,42 +2120,45 @@ body.modal-overlay-active #modal_overlay .modal.cbi-modal .cbi-section-node-tabb
 
 #modal_overlay {
 	position: fixed;
-	z-index: 900;
-	top: 4rem;
+	z-index: 950;
+	top: 0;
 	right: 10000px;
 	bottom: 0;
 	left: -10000px;
-	padding: 0 .75rem;
+	padding: 4.25rem 1rem 2.5rem;
 	box-sizing: border-box;
 	overflow-y: auto;
 	overflow-x: hidden;
-	transition: opacity .125s ease-in;
+	transition: opacity .15s ease-in;
 	opacity: 0;
-	background: rgba(0, 0, 0, .7);
+	visibility: hidden;
+	background: rgba(0, 0, 0, .68);
 	-webkit-overflow-scrolling: touch;
 }
 
 .modal {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    box-sizing: border-box;
-    width: min(720px, 100%);
-    min-width: 270px;
-    max-width: 100%;
-    min-height: 32px;
-    margin: 1.5rem auto;
-    padding: 1em;
-    border-radius: 8px;
-    background: var(--model_background);
-    color: var(--model_text_color);
-    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+	display: flex;
+	flex-direction: column;
+	align-items: stretch;
+	flex-wrap: nowrap;
+	box-sizing: border-box;
+	width: min(720px, 100%);
+	min-width: 270px;
+	max-width: 720px;
+	min-height: 32px;
+	max-height: none;
+	overflow: visible;
+	margin: 0 auto;
+	padding: 1.15rem 1.25rem 1rem;
+	border-radius: 12px;
+	background: var(--model_background);
+	color: var(--model_text_color);
+	box-shadow: 0 12px 36px rgba(0, 0, 0, 0.32);
 }
-
 
 .modal > * {
 	line-height: normal;
-	flex-basis: 100%;
+	flex: 0 0 auto;
 	min-width: 0;
 	max-width: 100%;
 	box-sizing: border-box;
@@ -2176,8 +2181,40 @@ body.modal-overlay-active #modal_overlay .modal.cbi-modal .cbi-section-node-tabb
 }
 
 .modal > h4 {
-	margin: .5em 0;
+	margin: 0 0 .75em 0;
+	padding-bottom: .6em;
+	border-bottom: 1px solid var(--border_color);
 	color: var(--model_text_color);
+}
+
+.modal > .button-row,
+.modal > .cbi-section > .button-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: .5rem;
+	margin-top: .75rem;
+	margin-bottom: 0;
+	padding-top: .75rem;
+	border-top: 1px solid var(--border_color);
+}
+
+.modal > .button-row > :first-child,
+.modal > .cbi-section > .button-row > :first-child {
+	margin-right: auto;
+}
+
+.modal > .right {
+	display: flex;
+	align-items: center;
+	justify-content: flex-end;
+	flex-wrap: wrap;
+	gap: .5rem;
+	margin-top: .75rem;
+	margin-bottom: 0;
+	padding-top: .75rem;
+	border-top: 1px solid var(--border_color);
 }
 
 .modal > ul,
@@ -2231,20 +2268,13 @@ body.modal-overlay-active #modal_overlay .modal.cbi-modal .cbi-section-node-tabb
 	background-color: #f0ad4e !important;
 }
 
-.modal.cbi-modal {
-	width: 90%;
-	max-width: 90%;
-	max-height: none;
-}
-
-[data-page="admin-network-wireless"] #modal_overlay > .modal.cbi-modal {
-	width: calc(100vw - 2.5rem);
+.modal.cbi-modal,
+#modal_overlay > .modal.cbi-modal,
+#modal_overlay > .modal.uci-dialog {
+	width: min(860px, 100%);
 	max-width: 860px;
-	max-height: calc(100vh - 6.5rem);
-	margin: 2rem auto;
-	padding: .85rem 1rem;
-	align-items: flex-start;
-	overflow-y: auto;
+	max-height: none;
+	overflow: visible;
 }
 
 body.modal-overlay-active {
@@ -2256,6 +2286,7 @@ body.modal-overlay-active #modal_overlay {
 	right: 0;
 	left: 0;
 	opacity: 1;
+	visibility: visible;
 }
 
 .spinning {
@@ -2265,13 +2296,17 @@ body.modal-overlay-active #modal_overlay {
 
 .spinning::before {
 	position: absolute;
-	top: 0;
-	bottom: 0;
-	left: .2em;
-	width: 32px;
+	top: 50%;
+	left: 8px;
+	width: 16px;
+	height: 16px;
+	margin-top: -8px;
 	content: "";
-	/* background: url(../resources/icons/loading.gif) no-repeat center; */
-	background-size: 16px;
+	border: 2px solid currentColor;
+	border-right-color: transparent;
+	border-radius: 50%;
+	box-sizing: border-box;
+	animation: anim-rotate 0.75s linear infinite;
 }
 
 /* luci */
@@ -2842,13 +2877,14 @@ td > .ifacebadge,
 }
 
 [data-page="admin-status-overview"] .port-status-card,
-[data-page="admin-status-overview"] .cbi-section > div[style*="grid-template-columns:repeat(auto-fit, minmax(70px, 1fr))"] > .ifacebox {
+[data-page="admin-status-overview"] .cbi-section > div[style*="grid-template-columns:repeat(auto-fit, minmax(70px, 1fr))"] > .ifacebox,
+[data-page="admin-status-overview"] .cbi-section > div[style*="grid-template-columns:repeat(auto-fit, minmax(100px, 1fr))"] > .ifacebox {
 	margin: 0 !important;
 	width: fit-content;
 	min-width: 76px !important;
 	max-width: 108px !important;
 	border-radius: 10px;
-	overflow: hidden;
+	overflow: visible;
 	background: var(--sectionbg_color);
 	box-shadow: 3px 3px 3px rgb(0 0 0 / 5%);
 	text-align: center;
@@ -2861,7 +2897,7 @@ td > .ifacebadge,
 	justify-content: center;
 	padding: 0.24rem 0.45rem 0.22rem;
 	background: #eef2f3;
-	border-radius: 4px 4px 0 0;
+	border-radius: 10px 10px 0 0;
 	box-shadow: inset 0 -1px 0 rgb(0 0 0 / 6%);
 	font-size: 0.76rem;
 	font-weight: 700;
@@ -2895,11 +2931,11 @@ td > .ifacebadge,
 
 [data-page="admin-status-overview"] .port-status-card .ifacebox-body img,
 [data-page="admin-status-overview"] .cbi-section > div[style*="grid-template-columns:repeat(auto-fit, minmax(70px, 1fr))"] > .ifacebox > .ifacebox-body img {
-	background-size: 24px 24px !important;
 	width: 24px !important;
 	height: 24px !important;
-	padding: 0 0 0 24px !important;
+	padding: 0 !important;
 	margin: 0.05rem auto;
+	object-fit: contain;
 }
 
 [data-page="admin-status-overview"] .port-status-card .ifacebox-body img + br,
@@ -2973,6 +3009,13 @@ td > .ifacebadge,
 /* 去掉 checkbox �?radio 的背景和边框 */
 input[type="checkbox"],
 input[type="radio"] {
+	width: 1.05rem;
+	height: 1.05rem;
+	min-height: 0;
+	line-height: normal;
+	padding: 0;
+	vertical-align: middle;
+	accent-color: var(--active_color);
 	background: transparent !important;
 	background-color: transparent !important;
 	border: none !important;
@@ -3034,7 +3077,7 @@ span[data-tooltip] .label {
 
 .cbi-tooltip {
 	position: absolute;
-	z-index: 1000;
+	z-index: 1250;
 	left: -1000px;
 	padding: 2px 5px;
 	transition: opacity .25s ease-out;
@@ -3864,31 +3907,6 @@ input[name="nslookup"] {
 
 @media screen and (max-width: 700px) {
 
-    #cbi-vssr-servers .cbi-button-add {
-        position: static !important; 
-        width: auto !important; 
-        height: 2rem !important;
-        line-height: 2rem !important;
-        color: #fff; 
-        display: block; 
-        padding: 0 !important;
-        font-size: 0.92rem;
-        border-radius: 10px !important;
-        box-shadow: none ;
-        background-image: none;
-    }
-	#cbi-vssr-servers .cbi-section-table-row {
-		margin:10px 0 !important;
-	}
-    #cbi-vssr-servers .p-in5 {
-        padding-bottom: 10px !important;
-        margin: 0 !important;
-    }
-
-    #cbi-vssr-servers .cbi-page-actions {
-        padding-bottom: 10px !important;
-    }
-
     #maincontent > .container {
         margin: 20px 20px;
     }
@@ -4312,7 +4330,8 @@ td.cbi-button, .cbi-button-apply,
     border-color: var(--active_color) !important;
 }
 
-.node-admin-status-processe, button.btn.cbi-button-negative {
+.node-admin-status-processes #view table button.btn.cbi-button-negative,
+.node-admin-status-processe #view table button.btn.cbi-button-negative {
     color: #fff !important;
     background-color: #617486 !important;
 }
@@ -4539,7 +4558,7 @@ button.cbi-button {
 
 .cbi-dropdown:not(.btn):not(.cbi-button)[open] > ul.dropdown {
     position: absolute;
-    z-index: 1100;
+    z-index: 1200;
     top: auto;
     bottom: auto;
     left: 0;
@@ -4640,20 +4659,19 @@ button.cbi-button {
     box-sizing: border-box;
 }
 
-[data-page="admin-network-wireless"] #modal_overlay > .modal.cbi-modal {
-    width: calc(100vw - 2.5rem);
+#modal_overlay > .modal.cbi-modal,
+#modal_overlay > .modal.uci-dialog {
+    width: min(860px, 100%);
     max-width: 860px;
-    max-height: calc(100vh - 6.5rem);
-    margin: 2rem auto;
-    padding: 0.85rem 1rem;
-    align-items: flex-start;
-    overflow-y: auto;
+    max-height: none;
+    overflow: visible;
 }
 
-body.modal-overlay-active #modal_overlay .modal.cbi-modal [data-tab-active="true"],
-body.modal-overlay-active #modal_overlay .modal.cbi-modal .cbi-section-node,
-body.modal-overlay-active #modal_overlay .modal.cbi-modal .cbi-section-node-tabbed,
-body.modal-overlay-active #modal_overlay .modal.cbi-modal .cbi-value-field.cbi-dropdown-open {
+body.modal-overlay-active #modal_overlay .modal [data-tab-active="true"],
+body.modal-overlay-active #modal_overlay .modal .cbi-section,
+body.modal-overlay-active #modal_overlay .modal .cbi-section-node,
+body.modal-overlay-active #modal_overlay .modal .cbi-section-node-tabbed,
+body.modal-overlay-active #modal_overlay .modal .cbi-value-field.cbi-dropdown-open {
     overflow: visible !important;
 }
 
@@ -5321,27 +5339,6 @@ body.node-admin-services-dockerman-overview[data-page="admin-services-dockerman"
     max-width: 100%;
 }
 
-@media (prefers-color-scheme: dark) {
-
-    code, pre {
-        background-color: #2d2d2d;
-        color: #f8f8f2;
-    }
-
-
-    .table.cbi-section-table .tr:nth-child(even) {
-        background-color: rgba(255, 255, 255, 0.05);
-    }
-
-
-    .cbi-input-text:focus,
-    .cbi-input-password:focus,
-    .cbi-input-select:focus {
-        border-color: var(--active_color);
-        box-shadow: 0 0 6px var(--active_color);
-    }
-}
-
 @media print {
     .main-left,
     .navbar,
@@ -5370,4 +5367,67 @@ body.node-admin-services-dockerman-overview[data-page="admin-services-dockerman"
         animation-iteration-count: 1 !important;
         transition-duration: 0.01ms !important;
     }
+}
+
+/* LuCI 25.12 Pre-Hardware Validation & Modal Polish (P3-01..P3-03, R-252) */
+input.cbi-input-invalid,
+select.cbi-input-invalid,
+textarea.cbi-input-invalid,
+.cbi-input-text.cbi-input-invalid,
+.cbi-input-password.cbi-input-invalid,
+.cbi-input-select.cbi-input-invalid,
+.cbi-dropdown.cbi-input-invalid,
+.cbi-input-invalid {
+    border-color: #ef4444 !important;
+    color: #ef4444 !important;
+    box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.22) !important;
+}
+
+.cbi-value-error {
+    color: #ef4444;
+    font-size: 0.85rem;
+    margin-top: 4px;
+}
+
+.cbi-tabmenu > li[data-errors] {
+    display: inline-flex;
+    align-items: center;
+}
+
+.cbi-tabmenu > li[data-errors]::after,
+.cbi-tab-disabled[data-errors]::after {
+    content: attr(data-errors);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 16px;
+    height: 16px;
+    margin: 0 6px 0 -4px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background-color: #ef4444;
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
+}
+
+button.btn.cbi-button-negative,
+.btn.cbi-button-negative,
+button.cbi-button-remove,
+.btn.cbi-button-remove {
+    background-color: #d9534f !important;
+    color: #fff !important;
+}
+
+button.btn.cbi-button-negative:hover,
+.btn.cbi-button-negative:hover,
+button.cbi-button-remove:hover,
+.btn.cbi-button-remove:hover {
+    background-color: #c9302c !important;
+}
+
+.modal .alert-message {
+    overflow-wrap: anywhere;
+    word-break: break-word;
 }

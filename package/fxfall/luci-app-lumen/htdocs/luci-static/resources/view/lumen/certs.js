@@ -19,49 +19,61 @@ function openManualCertModal(certId, onSaved) {
 		'placeholder': _('粘贴对应私钥 PEM...')
 	});
 
+	var errEl = E('div', { 'class': 'alert-message warning', 'style': 'display:none;margin-bottom:10px;' });
+	var cancelBtn = E('button', {
+		'type': 'button',
+		'class': 'btn cbi-button cbi-button-neutral',
+		'click': ui.hideModal
+	}, _('取消'));
+	var saveBtn = E('button', {
+		'type': 'button',
+		'class': 'btn cbi-button cbi-button-positive important',
+		'click': function() {
+			var cval = (certTa.value || '').trim();
+			var kval = (keyTa.value || '').trim();
+			if (!cval || !kval) {
+				errEl.textContent = _('证书链与私钥均不能为空。');
+				errEl.style.display = '';
+				return;
+			}
+			errEl.style.display = 'none';
+			cancelBtn.disabled = true;
+			saveBtn.disabled = true;
+			saveBtn.classList.add('spinning');
+			api.applyIfDirty().then(function() {
+				return api.saveManualCert(certId, cval, kval);
+			}).then(function(res) {
+				if (res && res.ok) {
+					ui.hideModal();
+					ui.addTimeLimitedNotification(null, E('p', _('证书导入成功：') + (res.cn || certId)), 3000, 'info');
+					if (typeof onSaved === 'function')
+						onSaved();
+				} else {
+					cancelBtn.disabled = false;
+					saveBtn.disabled = false;
+					saveBtn.classList.remove('spinning');
+					errEl.textContent = _('证书校验失败：') + ((res && res.error) || 'invalid PEM');
+					errEl.style.display = '';
+				}
+			}).catch(function(err) {
+				cancelBtn.disabled = false;
+				saveBtn.disabled = false;
+				saveBtn.classList.remove('spinning');
+				errEl.textContent = _('导入异常：') + ((err && err.message) || err);
+				errEl.style.display = '';
+			});
+		}
+	}, _('保存并启用'));
+
 	ui.showModal(_('导入 PEM 证书 — ') + certId, [
+		errEl,
 		E('div', { 'style': 'margin-bottom:8px;' }, [ E('label', { 'style': 'font-weight:600;' }, _('证书链 (Fullchain PEM)')), certTa ]),
 		E('div', { 'style': 'margin-bottom:12px;' }, [ E('label', { 'style': 'font-weight:600;' }, _('私钥 (Private Key PEM)')), keyTa ]),
-		E('div', { 'class': 'right' }, [
-			E('button', {
-				'type': 'button',
-				'class': 'btn cbi-button cbi-button-neutral',
-				'style': 'margin-right:8px;',
-				'click': ui.hideModal
-			}, _('取消')),
-			E('button', {
-				'type': 'button',
-				'class': 'btn cbi-button cbi-button-positive important',
-				'click': function() {
-					var cval = (certTa.value || '').trim();
-					var kval = (keyTa.value || '').trim();
-					if (!cval || !kval) {
-						ui.addNotification(null, E('p', _('证书链与私钥均不能为空。')), 'warning');
-						return;
-					}
-					ui.showModal(_('校验并导入证书'), [
-						E('p', { 'class': 'spinning' }, _('正在校验公私钥匹配性并热加载...'))
-					]);
-					uci.save().then(function() { return uci.apply(); }).catch(function() {}).then(function() {
-						ui.changes.setIndicator(0);
-						return api.saveManualCert(certId, cval, kval);
-					}).then(function(res) {
-						ui.hideModal();
-						if (res && res.ok) {
-							ui.addTimeLimitedNotification(null, E('p', _('证书导入成功：') + (res.cn || certId)), 3000, 'info');
-							if (typeof onSaved === 'function')
-								onSaved();
-						} else {
-							ui.addNotification(null, E('p', _('证书校验失败：') + ((res && res.error) || 'invalid PEM')), 'danger');
-						}
-					}).catch(function(err) {
-						ui.hideModal();
-						ui.addNotification(null, E('p', _('导入异常：') + (err.message || err)), 'danger');
-					});
-				}
-			}, _('保存并启用'))
+		E('div', { 'class': 'button-row' }, [
+			cancelBtn,
+			saveBtn
 		])
-	]);
+	], 'cbi-modal');
 }
 
 function allocCertSectionId() {
@@ -73,21 +85,30 @@ function allocCertSectionId() {
 
 return view.extend({
 	load: function() {
-		return uci.load('lumen').then(function() {
+		return Promise.all([
+			uci.load('lumen'),
+			api.status().catch(function() { return {}; })
+		]).then(function(res) {
 			if (!uci.get('lumen', 'config'))
 				uci.add('lumen', 'main', 'config');
-			return api.status().catch(function() { return {}; });
+			return res[1];
 		});
 	},
 
 	render: function(latestSt) {
 		latestSt = latestSt || {};
 		var m, topHost;
+		var pollBusy = false;
+		var lastSig = api.statusSignature(latestSt);
 
-		var refreshLiveState = function() {
+		var refreshLiveState = function(force) {
 			return api.status().then(function(st) {
 				if (!st) return;
+				var sig = api.statusSignature(st);
 				latestSt = st;
+				if (!force && sig === lastSig)
+					return;
+				lastSig = sig;
 				if (topHost)
 					dom.content(topHost, makeTopBar(st));
 				if (m && !document.querySelector('body.modal-overlay-active')) {
@@ -107,21 +128,8 @@ return view.extend({
 					'type': 'button',
 					'class': 'btn cbi-button cbi-button-action',
 					'click': function() {
-						ui.showModal(_('证书续签巡检'), [
-							E('p', { 'class': 'spinning' }, _('正在按续签周期策略检查 ACME 证书有效期...'))
-						]);
-						api.action('acme_renew_all', '').then(function(r) {
-							ui.hideModal();
-							var checked = (r && r.checked) || 0;
-							var renewed = (r && r.renewed) || 0;
-							var skipped = (r && r.skipped != null) ? r.skipped : Math.max(0, checked - renewed);
-							ui.addTimeLimitedNotification(null,
-								E('p', _('已检查 ') + checked + _(' 张证书：续签 ') + renewed + _(' 张，未到续签期跳过 ') + skipped + _(' 张。')),
-								3500, (r && r.ok === false) ? 'warning' : 'info');
-							return refreshLiveState();
-						}).catch(function(err) {
-							ui.hideModal();
-							ui.addNotification(null, E('p', _('巡检失败：') + (err.message || err)), 'danger');
+						m.save(null, true).catch(function() {}).then(function() {
+							api.openAcmeRenewModal(refreshLiveState);
 						});
 					}
 				}, _('巡检续签'))
@@ -183,7 +191,26 @@ return view.extend({
 		};
 
 		topHost = E('div', {}, [ makeTopBar(latestSt) ]);
-		poll.add(refreshLiveState, 10);
+		var onVisChange = function() {
+			if (!document.body.contains(topHost)) {
+				document.removeEventListener('visibilitychange', onVisChange);
+				return;
+			}
+			if (!document.hidden && !pollBusy) {
+				pollBusy = true;
+				refreshLiveState(false).finally(function() { pollBusy = false; });
+			}
+		};
+		document.addEventListener('visibilitychange', onVisChange);
+		poll.add(function() {
+			if (!document.body.contains(topHost)) {
+				document.removeEventListener('visibilitychange', onVisChange);
+				return false;
+			}
+			if (document.hidden || pollBusy) return;
+			pollBusy = true;
+			return refreshLiveState(false).finally(function() { pollBusy = false; });
+		}, 10);
 
 		m = new form.Map('lumen', _('SSL 证书'),
 			_('支持 ACME v2 DNS-01 泛域名自动签发、按周期自动续签与手动 PEM 证书管理，反向代理自动按 SNI 域名匹配。'));
@@ -260,10 +287,9 @@ return view.extend({
 		o.depends('mode', 'acme');
 
 		o = s.taboption('dns', form.DummyValue, '_copy_from_ddns', _('复用已有凭据'));
-		o.rawhtml = true;
 		o.modalonly = true;
 		o.depends({ mode: 'acme', challenge: 'dns01' });
-		o.cfgvalue = function(section_id) {
+		o.renderWidget = function(section_id) {
 			var ddnsSecs = (uci.sections('lumen', 'ddns') || []).filter(function(ds) {
 				return ds.provider && ds.provider !== 'callback';
 			});
@@ -291,7 +317,11 @@ return view.extend({
 						setField('api_id', ds.api_id || '');
 						setField('api_secret', ds.api_secret || '');
 						setField('ext_param', ds.ext_param || '');
-						ui.addTimeLimitedNotification(null, E('p', _('已填入 [') + (ds.name || ds['.name']) + _('] 的 API 凭据')), 2000, 'info');
+						var btn = ev.currentTarget;
+						if (btn) {
+							btn.textContent = _('✓ 已填入 ') + (ds.name || ds['.name']);
+							window.setTimeout(function() { btn.textContent = label; }, 1400);
+						}
 					}
 				}, label);
 			});

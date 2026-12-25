@@ -8,17 +8,31 @@ zero-ABI-drift post-SQM packet/reply admission gate in nft_flow_offload to keep
 unreplied UDP probes, DNS/NTP queries, and tiny mice flows out of nf_flow_table.
 --- a/include/net/netfilter/nf_conntrack.h
 +++ b/include/net/netfilter/nf_conntrack.h
-@@ -116,6 +116,7 @@
+@@ -116,6 +116,10 @@
  #if defined(CONFIG_NF_CONNTRACK_MARK)
  	u_int32_t mark;
  #endif
 +	u8 ft_admit_pkts;
++	u8 sqm_mac_slot;
++	u8 sqm_cat_id;
++	u8 zte_audit_state;
  
  #ifdef CONFIG_NF_CONNTRACK_SECMARK
  	u_int32_t secmark;
+@@ -126,6 +130,10 @@
+ 
+ 	/* Storage reserved for other modules, must be the last member */
+ 	union nf_conntrack_proto proto;
++
++	/* Zero-ABI-drift inline SQM L7/MAC tag in 256B SLAB trailing pad */
++	u16 sqm_app_id;
++	u16 sqm_mac_gen;
+ };
+ 
+ static inline struct nf_conn *
 --- a/net/netfilter/nf_conntrack_core.c
 +++ b/net/netfilter/nf_conntrack_core.c
-@@ -2572,6 +2572,11 @@
+@@ -2573,6 +2573,11 @@
  	if (!hashsize)
  		return -EINVAL;
  
@@ -30,7 +44,7 @@ unreplied UDP probes, DNS/NTP queries, and tiny mice flows out of nf_flow_table.
  	hash = nf_ct_alloc_hashtable(&hashsize, 1);
  	if (!hash)
  		return -ENOMEM;
-@@ -2666,6 +2671,8 @@
+@@ -2667,6 +2672,8 @@
  			nf_conntrack_htable_size = 262144;
  		else if (nr_pages > (1024 * 1024 * 1024 / PAGE_SIZE))
  			nf_conntrack_htable_size = 65536;
