@@ -1,0 +1,177 @@
+#!/bin/sh
+# 安装后补齐新选项，不覆盖用户已有配置。
+# role 只有在该设备从来没有过这个选项时才写 router；gateway 请在安装前
+# 用 `uci set prism_rs.config.role='gateway'` 指定，脚本不会改动它。
+# 本包不附带 /etc/config/prism_rs（不把私人订阅和现有配置带进包）。
+# 全新安装时建一个最小骨架，其余选项由面板/脚本按缺省补齐；已有配置不动。
+if [ ! -f /etc/config/prism_rs ]; then
+	cat > /etc/config/prism_rs <<'PRISM_RS_EOF'
+config main 'config'
+	option enabled '1'
+	option mode 'rule'
+	option role 'router'
+	option storage_dir '/etc/prism-rs'
+	option mixed_port '7890'
+	option dns_port '1053'
+	option ctrl_port '9090'
+
+config speedtest 'speedtest'
+	option speedtest_enabled '1'
+	option speedtest_interval_h '12'
+	option speedtest_template ''
+	option speedtest_group_type 'url-test'
+PRISM_RS_EOF
+	uci commit prism_rs
+fi
+# 补执行位：包从 Windows/tar 打包时会丢 +x，装完若不修，rpcd 脚本和 init.d
+# 会直接 Permission denied（表现为面板全空、ubus 调不通）。
+for f in /usr/libexec/rpcd/luci.prism_rs \
+         /etc/init.d/prism-rs /etc/init.d/prism-rs-core \
+         /etc/init.d/prism-rs-speedtest /etc/init.d/prism-rs-banguard /etc/init.d/prism-rs-core-health; do
+	[ -f "$f" ] && chmod 755 "$f"
+done
+for f in /usr/libexec/prism-rs/*; do
+	[ -f "$f" ] && chmod 755 "$f"
+done
+[ -f /etc/prism-rs/core/concord ] && chmod 755 /etc/prism-rs/core/concord
+[ -f /etc/prism-rs/core/mihomo ] && chmod 755 /etc/prism-rs/core/mihomo
+[ -x /etc/init.d/prism-rs-core-health ] && /etc/init.d/prism-rs-core-health enable >/dev/null 2>&1
+
+# 自代理检测已并入整合包：补执行位并注册自启（配置 enabled=0 时启动脚本会自行跳过）
+for f in /usr/bin/rs-selfproxy-detect.sh /usr/libexec/rpcd/luci.rs_selfproxy /etc/init.d/rs-selfproxy-detect /www/cgi-bin/rs-selfproxy-clientip /www/cgi-bin/prism-rs-upload; do
+	[ -f "$f" ] && chmod 755 "$f"
+done
+[ -x /etc/init.d/rs-selfproxy-detect ] && /etc/init.d/rs-selfproxy-detect enable >/dev/null 2>&1
+/etc/init.d/rpcd restart >/dev/null 2>&1
+rm -f /etc/config/prism_rs.apk-new
+
+add_if_missing() {
+	uci -q get "prism_rs.config.$1" >/dev/null 2>&1 && return 0
+	uci set "prism_rs.config.$1=$2"
+}
+
+add_if_missing role router
+# 数据面默认写进 uci：以前缺这项时 start-gateway.sh 的默认值是 hybrid，
+# 而面板默认是 tun，两边不一致会让网关升级后「明明选了 TUN 却不建网卡」。
+add_if_missing dataplane_mode tun
+add_if_missing tun_device prism0
+# r96: TUN 接口 MTU（可自定义）。NPU direct-TUN 要求 IP 包长 ≤ 此值才硬件加速；
+# 1420 兼容 PPPoE，局域网和上游均为标准 1500 MTU 时可改 1500 以覆盖完整 1500 字节包。
+add_if_missing tun_mtu 1420
+# r15: mwan3 兼容（auto=检测到 mwan3 削标记时把 RS 的钩子排到它之后）
+add_if_missing mwan3_compat auto
+# r17: 核心存放位置。1=运行时解压到 tmpfs（闪存只留 core.gz），0=原样放闪存。
+# 默认 1：本包已把 31MB 明文核心换成 core.gz，40MB 闪存的设备用闪存模式没有意义。
+add_if_missing core_tmpfs 1
+add_if_missing core_tmpfs_size 64m
+# r90: 核心内存上限（--memory-limit）。off/auto/custom；默认自定义 100MB。
+add_if_missing memory_limit_mode custom
+add_if_missing memory_limit_mb 100
+add_if_missing hw_sec 1
+add_if_missing ktls 1
+add_if_missing ktls_splice 0
+add_if_missing tls13_hello 0
+add_if_missing tls13_ciphers ''
+add_if_missing tls13_cipher_mode prefer
+# WZFX 分享版：随包 UI 为 Zashboard，缺省沿用；不写 ui_repo 自定义更新地址
+add_if_missing ui_type zashboard
+
+# WZFX 分享版默认 DNS：只补缺，不覆盖已有配置；不写入本地 DNS（无 local_dns_name/off_dns_upstream）
+add_if_missing dns_port 1053
+add_if_missing fakeip_v4 198.18.0.0/15
+add_if_missing fakeip_v6 2001:db8::/32
+add_list_if_missing() {
+	_key="$1"
+	shift
+	[ -n "$(uci -q get "prism_rs.config.$_key" 2>/dev/null)" ] && return 0
+	_first="$1"
+	shift
+	uci set "prism_rs.config.$_key=$_first"
+	for _v in "$@"; do
+		uci add_list "prism_rs.config.$_key=$_v"
+	done
+}
+add_list_if_missing cn_dns 119.29.29.29 223.5.5.5
+add_list_if_missing proxy_dns 'https://1.1.1.1/dns-query' 'tls://8.8.8.8:853' 'tls://8.8.8.8'
+add_list_if_missing fakeip_filter '+.lan' '+.local'
+
+# r52 新增：防 BAN 检测（在优选测速里顺带做，节点已切好，不额外开销）
+add_if_missing_ban() {
+	uci -q get "prism_rs.speedtest.$1" >/dev/null 2>&1 && return 0
+	uci set "prism_rs.speedtest.$1=$2"
+}
+# 有些固件（如 ZWRT 原厂）的 /etc/config/prism_rs 只有 config main 段，没有
+# speedtest 段，直接 uci set 会报 "uci: Invalid argument"。这里先补一个 section。
+uci -q get prism_rs.@speedtest[0] >/dev/null 2>&1 || uci set prism_rs.speedtest=speedtest
+
+# 分享版：包内不带任何防 BAN 检测规则，默认也不开（要用的自己到「防 BAN」页加）
+add_if_missing_ban ban_enabled 0
+add_if_missing_ban ban_action exclude
+add_if_missing_ban ban_timeout 6
+
+# r87：延迟探测/组健康检查默认改用谷歌 204 —— 国内也能通 cp.cloudflare.com，
+# 拿它做健康检查会把「能连但出不了国」的节点判成好的，谷歌 204 直连打不开才有区分度。
+add_if_missing_ban speedtest_latency_url 'http://google.com/generate_204'
+
+# r69 新增：跳过低速节点（优选页）。低于阈值的节点下一轮不再测，保留上次数据
+add_if_missing_ban skip_enabled 0
+add_if_missing_ban skip_val 100
+add_if_missing_ban skip_unit kb
+add_if_missing_ban skip_sec 5
+
+# r69 新增：延迟预筛（先并发测延迟，只给靠前节点跑下载）
+add_if_missing_ban follow_lite 1
+add_if_missing_ban lite_host ''
+add_if_missing_ban lite_window_h 2
+add_if_missing_ban prescreen 0
+add_if_missing_ban prescreen_mult 2
+add_if_missing_ban prescreen_min 8
+
+# r52 新增：防 BAN 守护（基本设置-常规设置里的开关）。守护常驻，关闭时只休眠。
+add_if_missing ban_guard_enabled 0
+add_if_missing ban_guard_interval 1
+add_if_missing ban_guard_unit h
+# 开机自启（守护进程本身常驻，开关由 ban_guard_enabled 控制）
+# 分享版：防 BAN 守护不自启（要用的人在面板里手动开）
+
+# 存活守护：DEGRADED 时按组延迟结果自动强切最快节点（基本设置-常规设置里的 AUTOSWITCH 开关）
+add_if_missing alive_autoswitch 1
+
+# r15 新增：仅 gateway 角色做一次纠偏（add_if_missing 只补缺、不纠错）。
+# 网关上 dataplane_mode 若已是 hybrid，上面的 add_if_missing 会跳过，
+# start-gateway.sh 于是选 lab.yaml（tun.enable:false）-> prism0 永远建不出来。
+role_now="$(uci -q get prism_rs.config.role)"
+if [ "$role_now" = "gateway" ]; then
+	mode_now="$(uci -q get prism_rs.config.dataplane_mode)"
+	if [ "$mode_now" != "tun" ]; then
+		uci set prism_rs.config.dataplane_mode=tun
+		logger -t prism-rs "r15: gateway dataplane_mode '$mode_now' -> tun (only TUN builds a device)"
+		touch /var/run/.prism-rs-need-restart
+	fi
+	# tun_device 对齐 profile 的 device 行，避免 status 显示兜底值 prismrs0
+	prof_dev="$(sed -n 's/^[[:space:]]*device:[[:space:]]*\([A-Za-z0-9._-]*\).*/\1/p' \
+		/etc/prism-rs/profiles/lab-tun.yaml 2>/dev/null | head -n1)"
+	dev_now="$(uci -q get prism_rs.config.tun_device)"
+	if [ -n "$prof_dev" ] && [ "$dev_now" != "$prof_dev" ]; then
+		uci set prism_rs.config.tun_device="$prof_dev"
+		logger -t prism-rs "r15: gateway tun_device '$dev_now' -> '$prof_dev' (from profile)"
+		touch /var/run/.prism-rs-need-restart
+	fi
+fi
+
+# 防 BAN 守护：默认走「客户端访问时检测」，并默认开启「闲置放宽」（需先启用守护才生效）
+add_if_missing ban_guard_mode on_access
+add_if_missing ban_guard_relax 1
+add_if_missing ban_guard_relax_after 30
+add_if_missing ban_guard_relax_unit m
+
+# r93: 订阅自带的 cp.cloudflare.com 探测地址走 CF anycast 边缘，对节点几乎没有区分度，
+# 且国内直连也能通，会把「能连但出不了国」的节点判成健康。运行时统一改写组探测地址。
+add_if_missing_ban group_probe_rewrite 1
+add_if_missing_ban group_probe_url 'http://google.com/generate_204'
+add_if_missing_ban group_speed_filter 1
+add_if_missing_ban group_speed_min 512
+add_if_missing_ban group_speed_fallback '🇺🇸美国节点,✨电信推荐节点'
+
+uci commit prism_rs
+exit 0

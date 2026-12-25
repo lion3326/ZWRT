@@ -1,0 +1,44 @@
+#!/bin/sh
+# Prism RS TUN hotplug
+#   add    : procd 重启核心后 TUN 网卡重新出现 → 补一次 post-up（重建 nft/路由/NPU）
+#            若 $RUNTIME/no-ctl 存在（role=gateway 的纯 TUN 单元），只打日志，绝不 post-up
+#   remove : 网卡消失 → 立刻摘掉引用设备名的 fw4 片段，否则下一次 fw4 reload 会整体失败
+#            （nft: Device "prism9" does not exist）
+
+RUNTIME=/var/run/prism-rs
+CTL=/usr/libexec/prism-rs/prism-rs-ctl
+
+[ -x "$CTL" ] || exit 0
+[ "$(uci -q get prism_rs.config.enabled 2>/dev/null || echo 0)" = "1" ] || exit 0
+
+_tun="$(uci -q get prism_rs.config.tun_device 2>/dev/null || echo prismrs0)"
+[ -n "$_tun" ] || _tun="prismrs0"
+[ "${INTERFACE:-${DEVICENAME:-}}" = "$_tun" ] || exit 0
+
+case "$ACTION" in
+add)
+	[ -f "$RUNTIME/no-ctl" ] && { logger -t prism-rs "$_tun appeared: post-up skipped (no-ctl unit)"; exit 0; }
+	(
+		exec 5>&- 6>&- 7>&- 8>&- 9>&- </dev/null >/dev/null 2>&1
+		if ( exec 1000>&- ); then
+			exec 1000>&-
+			exec "$CTL" post-up
+		elif [ -x /bin/busybox ]; then
+			exec /bin/busybox ash -c 'exec 1000>&-; exec "$@"' -- "$CTL" post-up
+		elif [ -x /bin/bash ]; then
+			exec /bin/bash -c 'exec 1000>&-; exec "$@"' -- "$CTL" post-up
+		else
+			exec "$CTL" post-up
+		fi
+	) &
+	;;
+remove)
+	rm -f "$RUNTIME/fw4-input.nft" "$RUNTIME/fw4-forward.nft" "$RUNTIME/fw4-output.nft"
+	for c in input forward output; do
+		[ -L "/usr/share/nftables.d/chain-pre/$c/96-prism-rs.nft" ] && \
+			rm -f "/usr/share/nftables.d/chain-pre/$c/96-prism-rs.nft"
+	done
+	logger -t prism-rs "$_tun removed: fw4 include snippets dropped"
+	;;
+esac
+exit 0

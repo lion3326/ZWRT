@@ -1,0 +1,100 @@
+{
+ "luci-app-prism-rs": {
+  "description": "Grant access to Prism Rs routing and hardware offload service",
+  "read": {
+   "cgi-io": [
+    "download"
+   ],
+   "file": {
+    "/etc/prism-rs/profiles/*": [
+     "read"
+    ]
+   },
+   "ubus": {
+    "luci.prism_rs": [
+     "status",
+     "ipinfo",
+     "list_profiles",
+     "net_hints",
+     "get_profile",
+     "validate_profile",
+     "check_update",
+     "download_core_status",
+     "logs",
+     "diag",
+     "zxsec",
+     "zxsec_reset",
+     "zxsec_stats",
+     "guard_status",
+     "lite_status",
+     "ban_traffic",
+     "speedtest_results",
+     "speedtest_remark",
+     "speedtest_cron",
+     "speedtest_group",
+     "speedtest_tpl_list",
+     "speedtest_tpl_get",
+     "cpuinfo",
+     "core_sched_autodetect",
+     "core_sched_speedtest_status"
+    ],
+    "luci.rs_selfproxy": [
+     "status",
+     "probe"
+    ]
+   },
+   "uci": [
+    "prism_rs",
+    "rs_selfproxy_detect"
+   ]
+  },
+  "write": {
+   "cgi-io": [
+    "upload"
+   ],
+   "file": {
+    "/tmp/prism_rs_core_upload.bin": [
+     "write"
+    ],
+    "/tmp/prism_rs_profile_stage.yaml": [
+     "write"
+    ]
+   },
+   "ubus": {
+    "luci.prism_rs": [
+     "action",
+     "ipinfo_refresh",
+     "save_profile",
+     "delete_profile",
+     "apply_staged_profile",
+     "download_core",
+     "download_core_start",
+     "install_core",
+     "guard_tick",
+     "ban_traffic_reset",
+     "speedtest_run",
+     "speedtest_clear",
+     "speedtest_remark",
+     "speedtest_pause",
+     "speedtest_cron",
+     "speedtest_group",
+     "speedtest_pull_lite",
+     "speedtest_upload",
+     "speedtest_tpl_save",
+     "speedtest_tpl_delete",
+     "core_sched_speedtest_start"
+    ],
+    "luci.rs_selfproxy": [
+     "run_once",
+     "release",
+     "clear_log",
+     "exempt"
+    ]
+   },
+   "uci": [
+    "prism_rs",
+    "rs_selfproxy_detect"
+   ]
+  }
+ }
+}

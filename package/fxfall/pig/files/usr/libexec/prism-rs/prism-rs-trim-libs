@@ -1,0 +1,97 @@
+#!/bin/sh
+# Prism RS —— 随包运行库精简（r21）
+#
+# r21 改动（依据网关上实测结论）：
+#   1) concord 的 DT_NEEDED 只有 libc.musl-aarch64.so.1 + libgcc_s.so.1，
+#      BoringSSL 是静态链进去的，libstdc++ 从来没被加载过 —— 所以随包那份
+#      libstdc++ 副本可以直接删，不必等固件装 libstdcpp。
+#      （仍留一道保险：万一哪天核心二进制真的引用了 libstdc++.so.6，就退回旧规则。）
+#   2) 两个库独立判断。r19/r20 要求「固件同时有 libstdc++ 和 libgcc_s」才动手，
+#      固件只带 libgcc1 的机器（主路由）就一个都删不掉，libgcc 副本永远留着。
+#   3) 核心在 tmpfs 上时直接跳过：那时删掉的只是内存副本，闪存真身照样在，
+#      日志却会说「已删除」，误导排查。闪存副本由开机钩子（挂载前）处理。
+#
+# 用法：prism-rs-trim-libs [核心目录，默认 /etc/prism-rs/core]
+
+CORE=${1:-/etc/prism-rs/core}
+LIB="$CORE/lib"
+BIN="$CORE/concord"
+
+[ -d "$LIB" ] || exit 0
+if [ ! -f "$LIB/libstdc++.so.6" ] && [ ! -f "$LIB/libgcc_s.so.1" ]; then
+	exit 0
+fi
+[ -x "$BIN" ] || { logger -t prism "trim-libs: 没有核心二进制，跳过"; exit 0; }
+
+# tmpfs 上删的是内存副本，闪存真身仍在；交给开机钩子（它跑在挂载之前）
+if grep -q " $CORE tmpfs " /proc/mounts 2>/dev/null; then
+	logger -t prism "trim-libs: 核心在 tmpfs，跳过（闪存副本下次开机时清）"
+	exit 0
+fi
+
+ver_list() {
+	grep -ao "$1" "$2" 2>/dev/null | sort -u
+}
+
+# 核心里出现的每个符号版本，固件库都得有
+symbols_ok() {
+	local v
+	for v in $(ver_list "$1" "$BIN"); do
+		ver_list "$1" "$2" | grep -qx "$v" || return 1
+	done
+	return 0
+}
+
+sys_lib_path() {
+	for f in /usr/lib/$1 /lib/$1; do
+		[ -e "$f" ] && { echo "$f"; return 0; }
+	done
+	[ -e "/usr/lib/$1" ] && echo "/usr/lib/$1"
+	return 1
+}
+
+# --- libstdc++：默认直接删（核心不加载它）---
+std_drop=0
+[ -f "$LIB/libstdc++.so.6" ] && std_drop=1
+if [ "$std_drop" = 1 ] && grep -aq "libstdc++.so.6" "$BIN"; then
+	sys_std=$(sys_lib_path libstdc++.so.6)
+	if [ -z "$sys_std" ] || ! symbols_ok 'GLIBCXX_[0-9][0-9.]*' "$sys_std"; then
+		std_drop=0
+		logger -t prism "trim-libs: 核心引用了 libstdc++ 而固件版本不满足，保留随包副本"
+	fi
+fi
+
+# --- libgcc_s：只有固件确实提供且符号齐全才删 ---
+gcc_drop=0
+[ -f "$LIB/libgcc_s.so.1" ] && gcc_drop=1
+if [ "$gcc_drop" = 1 ]; then
+	sys_gcc=$(sys_lib_path libgcc_s.so.1)
+	if [ -z "$sys_gcc" ] || ! symbols_ok 'GCC_[0-9][0-9.]*' "$sys_gcc"; then
+		gcc_drop=0
+		logger -t prism "trim-libs: 固件缺 libgcc_s 或符号不足，保留随包副本"
+	fi
+fi
+
+[ "$std_drop" = 0 ] && [ "$gcc_drop" = 0 ] && exit 0
+
+BAK="/tmp/prism-lib-trim.$$"
+mkdir -p "$BAK" || exit 0
+[ "$std_drop" = 1 ] && mv -f "$LIB/libstdc++.so.6" "$BAK/"
+[ "$gcc_drop" = 1 ] && mv -f "$LIB/libgcc_s.so.1" "$BAK/"
+
+# 删之前做一次加载测试：不设 LD_LIBRARY_PATH，看 ld.so 会不会报找不到库
+err=$(LD_LIBRARY_PATH= "$BIN" -t --help 2>&1)
+case "$err" in
+	*"shared library"*|*"can't load"*|*"not found"*)
+		for f in "$BAK"/*; do
+			[ -e "$f" ] && mv -f "$f" "$LIB/"
+		done
+		rm -rf "$BAK"
+		logger -t prism "trim-libs: 固件库带不动核心，已还原随包副本"
+		exit 0
+		;;
+esac
+
+rm -rf "$BAK"
+logger -t prism "trim-libs: 已删除随包运行库副本 (libstdc++=${std_drop} libgcc_s=${gcc_drop})，改用固件库"
+exit 0

@@ -1,0 +1,60 @@
+#!/bin/sh
+# prism-rs-banguard —— 防 BAN 守护的外层循环
+#
+# schedule 模式：每 N 秒跑一次 banguard.uc（用当前节点访问 ban_urls，命中就自动换节点）。
+# on_access 模式：不再定时探测，交给 banguard-watch.uc 常驻监听客户端连接，客户端实际访问检测网址时才触发 banguard.uc。
+# 间隔与开关每轮都重新读 uci，所以面板上改完不用重启服务（最多滞后一轮/1 秒）。
+. /lib/functions.sh
+
+BASE=/usr/libexec/prism-rs
+LOG=/var/log/prism-rs-banguard.log
+
+# 清理上次没退干净的 watcher（procd 只回收外层 shell，不会自动回收子进程）
+for _p in $(pgrep -f '/usr/libexec/prism-rs/banguard-watch.uc' 2>/dev/null); do
+	kill "$_p" 2>/dev/null
+done
+
+# 日志超过 256KB 就清空，防止长期跑把闪存写满
+[ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 262144 ] && : > "$LOG"
+
+while true; do
+	en="$(uci -q get prism_rs.config.ban_guard_enabled)"
+	mode="$(uci -q get prism_rs.config.ban_guard_mode)"
+	[ -n "$mode" ] || mode="schedule"
+
+	if [ "$en" != "1" ]; then
+		sleep 30
+		continue
+	fi
+
+	# 客户端访问触发模式：watcher 内部每秒重读 uci，开关/模式变化会自动退出回到外层
+	if [ "$mode" = "on_access" ]; then
+		/usr/bin/ucode "$BASE/banguard-watch.uc" 2>>"$LOG"
+		sleep 1
+		continue
+	fi
+
+	iv="$(uci -q get prism_rs.config.ban_guard_interval)"
+	case "$iv" in ''|*[!0-9]*) iv=1 ;; esac
+	un="$(uci -q get prism_rs.config.ban_guard_unit)"
+	case "$un" in
+		s) mul=1 ;;
+		m) mul=60 ;;
+		*) mul=3600 ;;
+	esac
+	n=$((iv * mul))
+	[ "$n" -ge 5 ] || n=5
+
+	/usr/bin/ucode "$BASE/banguard.uc" 2>>"$LOG"
+
+	# 分片休眠：面板上改间隔 / 关开关 / 切模式能在 5 秒内生效，不用等满一个整周期
+	elapsed=0
+	while [ "$elapsed" -lt "$n" ]; do
+		sleep 5
+		elapsed=$((elapsed + 5))
+		[ "$(uci -q get prism_rs.config.ban_guard_enabled)" = "1" ] || break
+		m2="$(uci -q get prism_rs.config.ban_guard_mode)"
+		[ -n "$m2" ] || m2="schedule"
+		[ "$m2" = "$mode" ] || break
+	done
+done

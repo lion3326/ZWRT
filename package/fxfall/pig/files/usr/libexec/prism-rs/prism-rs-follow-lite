@@ -1,0 +1,92 @@
+#!/bin/sh
+# Prism RS —— 自动跟进主路由 lite 的测速结果
+#
+# 规则（「优选」页「自动跟进 lite」开启即生效）：
+#   0) 每次由 cron 拉起时先定时主动拉取 lite 最新已完成结果（不依赖 lite 是否推送成功）；
+#   1) lite 在窗口内有结果 → 只按新结果重排策略组（需同时开「定时自动测试」），旁路由不测速、不耗流量；
+#   2) lite 超过窗口没结果（判为下线）→ 旁路由按自己的定时间隔跑一轮测速并自动生成组（需同时开「定时自动测试」）。
+# 由 /etc/init.d/prism-rs-speedtest 每小时拉起一次（cron 标记 #prism-follow-lite）。
+
+D=${PRISM_FOLLOW_DIR:-/etc/prism-rs/speedtest}
+# 超时窗口：优先取 uci 里「超时（小时）」，环境变量可覆盖（测试用）
+WH=$(uci -q get prism_rs.speedtest.lite_window_h)
+case "${WH:-}" in ''|*[!0-9]*|0) WH=2 ;; esac
+WINDOW=${PRISM_FOLLOW_WINDOW:-$((WH * 3600))}
+# lite 地址可选：填了才探活（lite 可以装在任意设备上，结果推到这个目录就行）
+HOST=$(uci -q get prism_rs.speedtest.lite_host)
+
+log() { logger -t prism-follow "$*"; }
+
+probe_host() {
+	h="$1"
+	for p in 80 22; do
+		nc -w 2 "$h" "$p" </dev/null >/dev/null 2>&1 && return 0
+	done
+	ping -c 1 -W 2 "$h" >/dev/null 2>&1
+}
+
+[ "$(uci -q get prism_rs.speedtest.follow_lite)" = "0" ] && exit 0
+
+# 定时主动拉取：不依赖 lite 推送，每小时由 cron 拉起本脚本时先从 lite 拉一遍最新已完成结果。
+# 拉取接口内部在 follow_lite=1 且 speedtest_enabled=1 时已经会按新结果重排策略组并更新 .follow.md5。
+if [ -n "$HOST" ] && [ -x /bin/ubus ]; then
+	pull_out=$(/bin/ubus -t 60 call luci.prism_rs speedtest_pull_lite '{"sub":""}' 2>/dev/null)
+	pull_chg=$(printf '%s\n' "$pull_out" | sed -n 's/.*"changed":[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
+	case "${pull_chg:-}" in ''|*[!0-9]*) pull_chg=0 ;; esac
+	[ "$pull_chg" -gt 0 ] && log "定时主动拉取 lite 结果：更新 $pull_chg 份"
+	case "$pull_out" in
+		*'"ok": false'*|*'"ok":false'*)
+			log "定时主动拉取 lite 结果失败（检查 lite 地址、令牌和主路由 prism-lite-results）"
+			;;
+	esac
+fi
+
+[ "$(uci -q get prism_rs.speedtest.speedtest_enabled)" = "1" ] || exit 0
+
+now=$(date +%s)
+newest=0
+for m in "$D"/*.meta; do
+	[ -s "$m" ] || continue
+	n=${m##*/}; n=${n%.meta}
+	[ -f "$D/$n.tsv" ] || continue
+	t=$(sed -n 's/^ts=//p' "$m" | head -1)
+	case "${t:-}" in ''|*[!0-9]*) t=0 ;; esac
+	[ "$t" -gt "$newest" ] && newest=$t
+done
+
+age=99999999
+[ "$newest" -gt 0 ] && age=$((now - newest))
+
+# 填了 lite 地址就再探一下活：探不到即使结果文件还新，也按 lite 下线处理
+if [ -n "$HOST" ] && [ "$newest" -gt 0 ] && [ "$age" -le "$WINDOW" ]; then
+	if ! probe_host "$HOST"; then
+		log "lite 地址 $HOST 探不到，按下线处理"
+		age=$((WINDOW + 1))
+	fi
+fi
+
+if [ "$newest" -gt 0 ] && [ "$age" -le "$WINDOW" ]; then
+	# lite 在线：结果文件没变就什么都不做，变了才重排组（重排会 reload 核，别白刷）
+	h=$(cat $(ls "$D"/*.tsv 2>/dev/null | grep -v '/groups.tsv$') 2>/dev/null | md5sum | cut -d' ' -f1)
+	if [ -z "${h:-}" ] || [ "$h" = "$(cat "$D/.follow.md5" 2>/dev/null)" ]; then
+		exit 0
+	fi
+	if /usr/libexec/prism-rs/prism-rs-group reapply >/tmp/prism-follow-reapply.json 2>&1; then
+		echo "$h" > "$D/.follow.md5"
+		log "lite 在线（${age}s 前推送），已按新结果重排策略组"
+	fi
+	exit 0
+fi
+
+# lite 不在线：按自身间隔兜底测速
+iv=$(uci -q get prism_rs.speedtest.speedtest_interval_h)
+case "${iv:-}" in ''|*[!0-9]*|0) iv=12 ;; esac
+last=$(cat "$D/.own.ts" 2>/dev/null)
+case "${last:-}" in ''|*[!0-9]*) last=0 ;; esac
+[ $((now - last)) -lt $((iv * 3600)) ] && exit 0
+
+echo "$now" > "$D/.own.ts"
+log "lite 已 ${age}s 没推送（或地址探不到），旁路由自己跑一轮测速"
+[ "${PRISM_FOLLOW_DRYRUN:-0}" = "1" ] && exit 0
+PRISM_SPEEDTEST_FORCE=1 PRISM_SPEEDTEST_AUTOGROUP=1 /usr/libexec/prism-rs/prism-rs-speedtest run-all >/dev/null 2>&1
+exit 0

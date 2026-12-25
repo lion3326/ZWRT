@@ -1,0 +1,1260 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# rpcd ubus backend for luci-app-prism-rs
+
+if [ "$1" = "list" ]; then
+	cat <<'EOF'
+{
+	"status": {},
+	"ipinfo": {},
+	"ipinfo_refresh": {},
+	"list_profiles": {},
+	"net_hints": {},
+	"action": { "name": "str", "arg": "str", "proxy": "str" },
+	"get_profile": { "path": "str" },
+	"save_profile": { "path": "str", "content": "str" },
+	"delete_profile": { "path": "str" },
+	"apply_staged_profile": { "path": "str", "reload": true },
+	"validate_profile": { "path": "str" },
+	"check_update": { "repo": "str", "channel": "str", "proxy": "str" },
+	"download_core": { "restart": true, "repo": "str", "channel": "str", "proxy": "str" },
+	"download_core_start": { "restart": true, "repo": "str", "channel": "str", "proxy": "str" },
+	"download_core_status": {},
+	"install_core": { "orig_name": "str", "restart": true },
+	"logs": { "lines": 120 },
+	"diag": {},
+	"cpuinfo": {},
+	"core_sched_autodetect": {},
+	"core_sched_speedtest_start": {},
+	"core_sched_speedtest_status": {},
+	"zxsec": {},
+	"zxsec_reset": {},
+	"zxsec_stats": {},
+	"speedtest_run": { "sub": "str" },
+	"speedtest_results": { "sub": "str" },
+	"speedtest_remark": { "sub": "str", "enabled": "str", "val": "str", "unit": "str" },
+	"speedtest_clear": { "sub": "str" },
+	"speedtest_pause": { "sub": "str", "paused": "str" },
+	"speedtest_cron": {},
+	"speedtest_tpl_list": {},
+	"speedtest_tpl_get": { "name": "str" },
+	"speedtest_tpl_save": { "name": "str", "data": "str" },
+	"speedtest_tpl_delete": { "name": "str" },
+	"speedtest_group": { "sub": "str", "name": "str", "type": "str", "n": "str", "k": "str", "nodes": "str", "types": "str", "prefer": "str" },
+	"speedtest_pull_lite": { "sub": "str" },
+	"speedtest_upload": { "sub": "str", "data": "str" },
+	"lite_status": {},
+	"guard_status": {},
+	"guard_groups": {},
+	"guard_tick": {},
+	"ban_traffic": {},
+	"ban_traffic_reset": {}
+}
+EOF
+	exit 0
+fi
+
+. /usr/share/libubox/jshn.sh
+
+CTL="/usr/libexec/prism-rs/prism-rs-ctl"
+ST_TAB="$(printf '\t')"
+MEM="/usr/libexec/prism-rs/prism-rs-mem"
+# 精选模板：每份模板一个文件，key=value 文本，面板 ➕ 新建时由 speedtest_tpl_save 生成
+TPL_DIR="/etc/prism-rs/picktemplates"
+
+tpl_safe() {
+	case "${1:-}" in
+		''|*/*|*..*|*\\*|*\"*|*\'*|*\;*|*\&*|*\`*|*\$*|*\<*|*\>*|*\|*) return 1 ;;
+	esac
+	[ "${#1}" -le 40 ] || return 1
+	return 0
+}
+
+safe_profile_path() {
+	local p="$1"
+	[ -n "$p" ] || p="$(uci -q get prism_rs.config.active_profile || echo '/etc/prism-rs/profiles/default.yaml')"
+	case "$p" in
+		''|*..*|*/|*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+		/etc/prism-rs/*) printf '%s\n' "$p"; return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+file_size_bytes() {
+	local f="${1:-}" sz=""
+	[ -f "$f" ] || { printf '0\n'; return 0; }
+	if command -v stat >/dev/null 2>&1; then
+		sz="$(stat -L -c %s -- "$f" 2>/dev/null || true)"
+	fi
+	case "$sz" in
+		''|*[!0-9]*)
+			sz="$(LC_ALL=C ls -Lln -- "$f" 2>/dev/null | awk 'NR == 1 { print $5; exit }' || true)"
+			;;
+	esac
+	case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
+	printf '%s\n' "$sz"
+}
+
+read_input_json() {
+	local tmp="/tmp/prism_rs_rpc_in.$$"
+	RPC_INPUT_BYTES=0
+	cat > "$tmp" 2>/dev/null || true
+	if [ -s "$tmp" ]; then
+		RPC_INPUT_BYTES="$(file_size_bytes "$tmp")"
+		json_load_file "$tmp" 2>/dev/null || true
+	fi
+	rm -f "$tmp"
+}
+
+speedtest_skip_kb() {
+	local en="${1:-}" val="${2:-}" unit="${3:-}"
+	[ "$en" = "1" ] || { printf '0\n'; return 0; }
+	case "$val" in ''|*[!0-9]*) printf '0\n'; return 0 ;; esac
+	case "$unit" in mb|MB) val=$((val * 1024)) ;; esac
+	printf '%s\n' "$val"
+}
+
+# 按当前低速中断设置重标结果表：去掉旧的低速标记，再按实测速率重新打标
+# 只改 note 字段（第 8 列），保留防 BAN / 高丢包 / 延迟失败等其它备注
+speedtest_remark_tsv() {
+	local f="$1" kb="${2:-0}" tmp="${f}.remark.$$"
+	[ -f "$f" ] || return 0
+	awk -F'\t' -v OFS='\t' -v kb="$kb" '
+		function strip_low(s,   out, n, a, i) {
+			out = ""
+			n = split(s, a, ",")
+			for (i = 1; i <= n; i++) {
+				if (a[i] == "" || index(a[i], "低速跳过") > 0) continue
+				out = out (out == "" ? "" : ",") a[i]
+			}
+			return out
+		}
+		{
+			if (NF < 8) { print; next }
+			base = strip_low($8)
+			dl = $3 + 0; ul = $4 + 0
+			if (kb > 0) {
+				if (dl > 0 && dl < kb)
+					base = base (base == "" ? "" : ",") "低速跳过<" kb "KB/s>"
+				else if (ul > 0 && ul < kb)
+					base = base (base == "" ? "" : ",") "上传低速跳过<" kb "KB/s>"
+			}
+			$8 = base
+			print
+		}
+	' "$f" > "$tmp" || { rm -f "$tmp"; return 1; }
+	mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+	chmod 644 "$f" 2>/dev/null || true
+	return 0
+}
+
+case "$1" in
+	call)
+		case "$2" in
+			status)
+				"$CTL" status
+				;;
+			ipinfo)
+				"$CTL" ipinfo
+				;;
+			ipinfo_refresh)
+				"$CTL" ipinfo-refresh
+				;;
+			list_profiles)
+				"$CTL" list-profiles
+				;;
+			net_hints)
+				"$CTL" net-hints
+				;;
+			action)
+				read_input_json
+				json_get_var act name
+				json_get_var act_arg arg
+				json_get_var act_proxy proxy
+				json_cleanup
+				case "$act" in
+					start|restart|reload)
+						enabled="$(uci -q get prism_rs.config.enabled || echo '0')"
+						if [ "$enabled" != "1" ]; then
+							uci set prism_rs.config.enabled='1'
+							uci commit prism_rs
+						fi
+						/etc/init.d/prism-rs "$act" </dev/null >/dev/null 2>&1
+						rc=$?
+						printf '{"ok":%s,"action":"%s"}\n' "$( [ "$rc" -eq 0 ] && echo true || echo false )" "$act"
+						;;
+					stop)
+						enabled="$(uci -q get prism_rs.config.enabled || echo '0')"
+						if [ "$enabled" != "0" ]; then
+							uci set prism_rs.config.enabled='0'
+							uci commit prism_rs
+						fi
+						/etc/init.d/prism-rs stop </dev/null >/dev/null 2>&1
+						rc=$?
+						printf '{"ok":%s,"action":"stop"}\n' "$( [ "$rc" -eq 0 ] && echo true || echo false )"
+						;;
+					flush_mem)
+						# r51: 原来无条件返回 ok:true，ctl 失败也算成功
+						"$CTL" flush-mem >/dev/null 2>&1
+						rc=$?
+						printf '{"ok":%s,"action":"flush_mem"}\n' "$( [ "$rc" -eq 0 ] && echo true || echo false )"
+						;;
+					wipe_fakeip)
+						rc=0
+						if [ -x "$MEM" ]; then
+							"$MEM" wipe fake >/dev/null 2>&1 || rc=1
+						fi
+						rm -f /var/run/prism-rs/cache.db /etc/prism-rs/store/cache.db 2>/dev/null
+						if [ -e /var/run/prism-rs/cache.db ] || [ -e /etc/prism-rs/store/cache.db ]; then
+							rc=1
+						fi
+						printf '{"ok":%s,"action":"wipe_fakeip"}\n' "$( [ "$rc" -eq 0 ] && echo true || echo false )"
+						;;
+					update_sub)
+						"$CTL" update-sub
+						;;
+					update_chnroute)
+						case "$act_arg" in
+							v4|v6|both) "$CTL" update-chnroute "$act_arg" ;;
+							*) "$CTL" update-chnroute both ;;
+						esac
+						;;
+					update_geodata)
+						case "$act_arg" in
+							all) "$CTL" update-geodata all ;;
+							*) "$CTL" update-geodata ;;
+						esac
+						;;
+					download_ui)
+						case "$act_arg" in
+							metacubexd|zashboard) ;;
+							*) act_arg="" ;;
+						esac
+						"$CTL" download-ui "$act_arg" "$act_proxy"
+						;;
+					clear_logs)
+						"$CTL" clear-logs
+						;;
+					fw_reload)
+						"$CTL" fw-reload >/dev/null 2>&1
+						rc=$?
+						printf '{"ok":%s,"action":"fw_reload"}\n' "$( [ "$rc" -eq 0 ] && echo true || echo false )"
+						;;
+					banguard_restart)
+						/etc/init.d/prism-rs-banguard restart </dev/null >/dev/null 2>&1
+						rc=$?
+						printf '{"ok":%s,"action":"banguard_restart"}\n' "$( [ "$rc" -eq 0 ] && echo true || echo false )"
+						;;
+					*)
+						printf '{"ok":false,"error":"unknown action"}\n'
+						;;
+				esac
+				;;
+			get_profile)
+				read_input_json
+				json_get_var req_path path
+				json_cleanup
+				if ! target="$(safe_profile_path "$req_path")"; then
+					printf '{"ok":false,"error":"invalid profile path"}\n'
+					exit 0
+				fi
+				[ -s "$target" ] || "$CTL" prepare >/dev/null 2>&1 || true
+				sz="$(file_size_bytes "$target")"
+				if [ "${sz:-0}" -gt 98304 ]; then
+					json_init
+					json_add_boolean ok 1
+					json_add_boolean use_direct 1
+					json_add_string path "$target"
+					json_add_int bytes "$sz"
+					json_dump
+					echo ""
+					exit 0
+				fi
+				content=""
+				[ -f "$target" ] && content="$(cat "$target" 2>/dev/null || true)"
+				json_init
+				json_add_boolean ok 1
+				json_add_string path "$target"
+				json_add_int bytes "${sz:-0}"
+				json_add_string content "$content"
+				json_dump
+				echo ""
+				;;
+			save_profile)
+				read_input_json
+				json_get_type ctype content
+				json_get_var req_path path
+				json_get_var body content
+				if [ "$ctype" != "string" ] && [ "${RPC_INPUT_BYTES:-0}" -gt 16 ]; then
+					json_cleanup
+					printf '{"ok":false,"error":"profile payload too large for ubus; please use staged upload"}\n'
+					exit 0
+				fi
+				if [ -z "$body" ]; then
+					json_cleanup
+					printf '{"ok":false,"error":"profile content cannot be empty"}\n'
+					exit 0
+				fi
+				if ! target="$(safe_profile_path "$req_path")"; then
+					json_cleanup
+					printf '{"ok":false,"error":"invalid profile path"}\n'
+					exit 0
+				fi
+				tmp="/tmp/prism_rs_profile_stage.yaml"
+				printf '%s\n' "$body" > "$tmp"
+				json_cleanup
+				"$CTL" apply-profile "$tmp" "$target" "0"
+				;;
+			delete_profile)
+				read_input_json
+				json_get_var req_path path
+				json_cleanup
+				if ! target="$(safe_profile_path "$req_path")"; then
+					printf '{"ok":false,"error":"invalid profile path"}\n'
+					exit 0
+				fi
+				"$CTL" delete-profile "$target"
+				;;
+			apply_staged_profile)
+				read_input_json
+				json_get_var req_path path
+				json_get_var do_reload reload
+				json_cleanup
+				if ! target="$(safe_profile_path "$req_path")"; then
+					rm -f /tmp/prism_rs_profile_stage.yaml
+					printf '{"ok":false,"error":"invalid profile path"}\n'
+					exit 0
+				fi
+				rflag="0"
+				case "$do_reload" in 1|true) rflag="1" ;; esac
+				"$CTL" apply-profile "/tmp/prism_rs_profile_stage.yaml" "$target" "$rflag"
+				;;
+			validate_profile)
+				read_input_json
+				json_get_var req_path path
+				json_cleanup
+				if ! target="$(safe_profile_path "$req_path")"; then
+					printf '{"ok":false,"error":"invalid profile path"}\n'
+					exit 0
+				fi
+				"$CTL" validate-profile "$target"
+				;;
+			check_update)
+				read_input_json
+				gh_repo=""
+				gh_channel=""
+				gh_proxy=""
+				ptype=""
+				json_get_var gh_repo repo
+				json_get_var gh_channel channel
+				json_get_type ptype proxy
+				json_get_var gh_proxy proxy
+				json_cleanup
+				if [ "$ptype" = "string" ] && [ -z "$gh_proxy" ]; then
+					gh_proxy="__NONE__"
+				fi
+				"$CTL" check-update "$gh_repo" "$gh_channel" "$gh_proxy"
+				;;
+			download_core)
+				read_input_json
+				do_restart=""
+				gh_repo=""
+				gh_channel=""
+				gh_proxy=""
+				ptype=""
+				json_get_var do_restart restart
+				json_get_var gh_repo repo
+				json_get_var gh_channel channel
+				json_get_type ptype proxy
+				json_get_var gh_proxy proxy
+				json_cleanup
+				rflag="0"
+				case "$do_restart" in 1|true) rflag="1" ;; esac
+				if [ "$ptype" = "string" ] && [ -z "$gh_proxy" ]; then
+					gh_proxy="__NONE__"
+				fi
+				"$CTL" download-core "$rflag" "$gh_repo" "$gh_channel" "$gh_proxy"
+				;;
+			download_core_start)
+				read_input_json
+				do_restart=""
+				gh_repo=""
+				gh_channel=""
+				gh_proxy=""
+				ptype=""
+				json_get_var do_restart restart
+				json_get_var gh_repo repo
+				json_get_var gh_channel channel
+				json_get_type ptype proxy
+				json_get_var gh_proxy proxy
+				json_cleanup
+				rflag="0"
+				case "$do_restart" in 1|true) rflag="1" ;; esac
+				if [ "$ptype" = "string" ] && [ -z "$gh_proxy" ]; then
+					gh_proxy="__NONE__"
+				fi
+				"$CTL" download-core-start "$rflag" "$gh_repo" "$gh_channel" "$gh_proxy"
+				;;
+			download_core_status)
+				"$CTL" download-core-status
+				;;
+			install_core)
+				read_input_json
+				json_get_var orig_name orig_name
+				json_get_var do_restart restart
+				json_cleanup
+				rflag="0"
+				case "$do_restart" in 1|true) rflag="1" ;; esac
+				"$CTL" install-core "/tmp/prism_rs_core_upload.bin" "$orig_name" "$rflag"
+				;;
+			logs)
+				read_input_json
+				json_get_var n lines
+				json_cleanup
+				case "$n" in ''|*[!0-9]*) n=120 ;; esac
+				[ "$n" -gt 400 ] && n=400
+				out="$(logread 2>/dev/null | grep -Ei 'prism|mihomo|npu_tun|sec|tun:' | tail -n "$n" || true)"
+				if [ -z "$out" ] && [ -s /var/run/prism-rs/prism.log ]; then
+					out="$(tail -n "$n" /var/run/prism-rs/prism.log 2>/dev/null || true)"
+				fi
+				json_init
+				json_add_boolean ok 1
+				json_add_string logs "$out"
+				json_dump
+				echo ""
+				;;
+			diag)
+				out="$("$CTL" diag 2>&1 || true)"
+				json_init
+				json_add_boolean ok 1
+				json_add_string diag "$out"
+				json_dump
+				echo ""
+				;;
+			cpuinfo)
+				json_init
+				json_add_boolean ok 1
+				ci_count="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)"
+				case "$ci_count" in ''|*[!0-9]*) ci_count=1 ;; esac
+				json_add_int count "$ci_count"
+				json_add_array cpus
+				ci=0
+				while [ "$ci" -lt "$ci_count" ]; do
+					json_add_string "" "$ci"
+					ci=$((ci + 1))
+				done
+				json_close_array
+				ci_pid="$(pidof concord 2>/dev/null | awk '{print $1}')"
+				[ -n "$ci_pid" ] || ci_pid="$(ps w 2>/dev/null | awk '/[c]oncord/ && /\/core\// {print $1; exit}')"
+				[ -n "$ci_pid" ] || ci_pid="$(pidof mihomo 2>/dev/null | awk '{print $1}')"
+				ci_aff=""
+				if [ -n "$ci_pid" ] && [ -r "/proc/$ci_pid/status" ]; then
+					ci_aff="$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' "/proc/$ci_pid/status" | head -n 1)"
+				fi
+				json_add_string affinity "$ci_aff"
+				json_add_string pid "$ci_pid"
+				json_dump
+				echo ""
+				;;
+			core_sched_speedtest_start)
+				json_init
+				if [ -d /tmp/prism-core-sched-speedtest.lock ]; then
+					sp_pid="$(cat /tmp/prism-core-sched-speedtest.lock/pid 2>/dev/null)"
+					if [ -n "$sp_pid" ] && [ -d "/proc/$sp_pid" ]; then
+						json_add_boolean ok 0
+						json_add_string error "测速正在进行中"
+						json_dump; echo ""; exit 0
+					fi
+					rm -rf /tmp/prism-core-sched-speedtest.lock
+				fi
+				if ps w 2>/dev/null | grep -E 'prism-rs-speedtest run' | grep -v grep >/dev/null; then
+					json_add_boolean ok 0
+					json_add_string error "节点测速进行中，请稍后再试"
+					json_dump; echo ""; exit 0
+				fi
+				if [ ! -x /usr/libexec/prism-rs/core-sched-speedtest ]; then
+					json_add_boolean ok 0
+					json_add_string error "测速脚本缺失"
+					json_dump; echo ""; exit 0
+				fi
+				rm -f /tmp/prism-core-sched-speedtest.status /tmp/prism-core-sched-speedtest.results /tmp/prism-core-sched-speedtest.log
+				setsid /usr/libexec/prism-rs/core-sched-speedtest >/dev/null 2>&1 &
+				json_add_boolean ok 1
+				json_add_boolean started 1
+				json_dump
+				echo ""
+				;;
+			core_sched_speedtest_status)
+				json_init
+				json_add_boolean ok 1
+				stt_state="idle"; stt_running=0; stt_pid=""; stt_done=0; stt_total=0
+				stt_cur=""; stt_cur_label=""; stt_win=""; stt_win_label=""
+				stt_win_en=""; stt_win_cpus=""; stt_win_mbps=""; stt_error=""
+				stt_file="/tmp/prism-core-sched-speedtest.status"
+				if [ -f "$stt_file" ]; then
+					while IFS='=' read -r stt_k stt_v; do
+						case "$stt_k" in
+							state) stt_state="$stt_v" ;;
+							running) stt_running="$stt_v" ;;
+							pid) stt_pid="$stt_v" ;;
+							done) stt_done="$stt_v" ;;
+							total) stt_total="$stt_v" ;;
+							current) stt_cur="$stt_v" ;;
+							current_label) stt_cur_label="$stt_v" ;;
+							winner) stt_win="$stt_v" ;;
+							winner_label) stt_win_label="$stt_v" ;;
+							winner_enabled) stt_win_en="$stt_v" ;;
+							winner_cpus) stt_win_cpus="$stt_v" ;;
+							winner_mbps) stt_win_mbps="$stt_v" ;;
+							error) stt_error="$stt_v" ;;
+						esac
+					done < "$stt_file"
+				fi
+				if [ "$stt_running" = "1" ]; then
+					if [ -z "$stt_pid" ] || [ ! -d "/proc/$stt_pid" ]; then
+						stt_running=0; stt_state="error"; stt_error="测速进程已退出"
+					fi
+				elif [ -d /tmp/prism-core-sched-speedtest.lock ]; then
+					stt_running=1; stt_state="running"; stt_cur_label="启动中"
+				fi
+				case "$stt_running" in 1) stt_running=1 ;; *) stt_running=0 ;; esac
+				json_add_string state "$stt_state"
+				json_add_boolean running "$stt_running"
+				json_add_int done "${stt_done:-0}"
+				json_add_int total "${stt_total:-0}"
+				json_add_string current "$stt_cur"
+				json_add_string current_label "$stt_cur_label"
+				json_add_string winner "$stt_win"
+				json_add_string winner_label "$stt_win_label"
+				json_add_string winner_enabled "$stt_win_en"
+				json_add_string winner_cpus "$stt_win_cpus"
+				json_add_string winner_mbps "$stt_win_mbps"
+				json_add_string error "$stt_error"
+				json_add_array results
+				stt_res="/tmp/prism-core-sched-speedtest.results"
+				if [ -f "$stt_res" ]; then
+					while IFS="$(printf '\t')" read -r sr_label sr_en sr_cpus sr_mbps sr_ok; do
+						[ -n "$sr_label" ] || continue
+						[ "$sr_cpus" = "-" ] && sr_cpus=""
+						json_add_object
+						json_add_string label "$sr_label"
+						json_add_string enabled "$sr_en"
+						json_add_string cpus "$sr_cpus"
+						json_add_string mbps "$sr_mbps"
+						json_add_boolean ok "${sr_ok:-0}"
+						json_close_object
+					done < "$stt_res"
+				fi
+				json_close_array
+				json_add_string log "$(tail -n 1 /tmp/prism-core-sched-speedtest.log 2>/dev/null || true)"
+				json_dump
+				echo ""
+				;;
+			core_sched_autodetect)
+				json_init
+				json_add_boolean ok 1
+				auto_count="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)"
+				case "$auto_count" in ''|*[!0-9]*) auto_count=1 ;; esac
+				irq_sample() {
+					awk -v n="$auto_count" '
+						/^[[:space:]]*[0-9]+:/ {
+							sub(/^[[:space:]]*[0-9]+:[[:space:]]*/, "");
+							m=split($0,a,/[[:space:]]+/);
+							for (i=1; i<=n && i<=m; i++) if (a[i] ~ /^[0-9]+$/) sum[i-1]+=a[i]+0;
+						}
+						END { for (i=0; i<n; i++) printf "%d %d\n", i, sum[i]+0 }
+					' /proc/interrupts
+				}
+				s1="$(irq_sample)"
+				sleep 1
+				s2="$(irq_sample)"
+				rows="$(printf '%s\n---\n%s\n' "$s1" "$s2" | awk '
+					$1=="---" { phase=1; next }
+					{ if (phase==0) a[$1]=$2; else b[$1]=$2 }
+					END { for (i in b) { d=b[i]-a[i]; if (d<0) d=0; printf "%d %d\n", i, d } }
+				' | sort -n)"
+				auto_best="$(printf '%s\n' "$rows" | awk 'NR==1 || $2<min { min=$2; best=$1 } END { print best+0 }')"
+				json_add_int count "$auto_count"
+				json_add_string best_cpu "$auto_best"
+				json_add_array deltas
+				auto_i=0
+				while [ "$auto_i" -lt "$auto_count" ]; do
+					auto_d="$(printf '%s\n' "$rows" | awk -v c="$auto_i" '$1==c { print $2; exit }')"
+					json_add_object
+					json_add_string cpu "$auto_i"
+					json_add_int irq_delta "${auto_d:-0}"
+					json_close_object
+					auto_i=$((auto_i + 1))
+				done
+				json_close_array
+				json_dump
+				echo ""
+				;;
+			zxsec)
+				"$CTL" zxsec
+				;;
+			zxsec_reset)
+				"$CTL" zxsec-reset
+				;;
+			zxsec_stats)
+				"$CTL" zxsec-stats
+				;;
+			speedtest_cron)
+				/etc/init.d/prism-rs-speedtest reload >/dev/null 2>&1 || true
+				json_init
+				json_add_boolean ok 1
+				json_dump
+				echo ""
+				;;
+			speedtest_tpl_list)
+				json_init
+				json_add_boolean ok 1
+				json_add_array templates
+				if [ -d "$TPL_DIR" ]; then
+					for tpl_f in "$TPL_DIR"/*.tpl; do
+						[ -f "$tpl_f" ] || continue
+						tpl_slug="$(basename "$tpl_f" .tpl)"
+						tpl_name="$(sed -n 's/^name=//p' "$tpl_f" | head -1)"
+						json_add_object
+						json_add_string slug "$tpl_slug"
+						json_add_string name "${tpl_name:-$tpl_slug}"
+						json_add_string pick_n "$(sed -n 's/^pick_n=//p' "$tpl_f" | head -1)"
+						json_add_string pick_key "$(sed -n 's/^pick_key=//p' "$tpl_f" | head -1)"
+						json_add_string ratio "$(sed -n 's/^ratio=//p' "$tpl_f" | head -1)"
+						json_add_string mode "$(sed -n 's/^mode=//p' "$tpl_f" | head -1)"
+						json_add_string budget_val "$(sed -n 's/^budget_val=//p' "$tpl_f" | head -1)"
+						json_add_string budget_unit "$(sed -n 's/^budget_unit=//p' "$tpl_f" | head -1)"
+						json_add_string budget_auto "$(sed -n 's/^budget_auto=//p' "$tpl_f" | head -1)"
+						json_add_string cap_val "$(sed -n 's/^cap_val=//p' "$tpl_f" | head -1)"
+						json_add_string cap_unit "$(sed -n 's/^cap_unit=//p' "$tpl_f" | head -1)"
+						json_add_string min_kb "$(sed -n 's/^min_kb=//p' "$tpl_f" | head -1)"
+						json_add_string inc "$(sed -n 's/^inc=//p' "$tpl_f" | head -1)"
+						json_add_string exc "$(sed -n 's/^exc=//p' "$tpl_f" | head -1)"
+						json_add_string group_types "$(sed -n 's/^group_types=//p' "$tpl_f" | head -1)"
+						json_add_string group_prefer "$(sed -n 's/^group_prefer=//p' "$tpl_f" | head -1)"
+						json_close_object
+					done
+				fi
+				json_close_array
+				json_dump
+				echo ""
+				;;
+			speedtest_tpl_get)
+				read_input_json
+				tpl_slug=""
+				json_get_var tpl_slug name
+				json_cleanup
+				tpl_safe "$tpl_slug" || { printf '{"ok":false,"error":"invalid template name"}\n'; exit 0; }
+				tpl_f="$TPL_DIR/$tpl_slug.tpl"
+				[ -s "$tpl_f" ] || { printf '{"ok":false,"error":"template not found"}\n'; exit 0; }
+				json_init
+				json_add_boolean ok 1
+				json_add_string slug "$tpl_slug"
+				json_add_string data "$(cat "$tpl_f" 2>/dev/null)"
+				json_dump
+				echo ""
+				;;
+			speedtest_tpl_save)
+				read_input_json
+				tpl_slug=""; tpl_data=""
+				json_get_var tpl_slug name
+				json_get_var tpl_data data
+				json_cleanup
+				tpl_safe "$tpl_slug" || { printf '{"ok":false,"error":"invalid template name"}\n'; exit 0; }
+				[ -n "$tpl_data" ] || { printf '{"ok":false,"error":"empty template"}\n'; exit 0; }
+				mkdir -p "$TPL_DIR" 2>/dev/null || true
+				tpl_f="$TPL_DIR/$tpl_slug.tpl"
+				{
+					printf 'name=%s\n' "$tpl_slug"
+					printf '%s\n' "$tpl_data" | tr -d '\r' | \
+						grep -E '^(mode|ratio|budget_val|budget_unit|budget_auto|cap_val|cap_unit|min_kb|inc|exc|pick_n|pick_key|group_types|group_prefer)=' || true
+				} > "$tpl_f.tmp" 2>/dev/null
+				mv -f "$tpl_f.tmp" "$tpl_f"
+				json_init
+				json_add_boolean ok 1
+				json_add_string slug "$tpl_slug"
+				json_add_string name "$tpl_slug"
+				json_dump
+				echo ""
+				;;
+			speedtest_tpl_delete)
+				read_input_json
+				tpl_slug=""
+				json_get_var tpl_slug name
+				json_cleanup
+				tpl_safe "$tpl_slug" || { printf '{"ok":false,"error":"invalid template name"}\n'; exit 0; }
+				rm -f "$TPL_DIR/$tpl_slug.tpl"
+				json_init
+				json_add_boolean ok 1
+				json_dump
+				echo ""
+				;;
+			speedtest_group)
+				read_input_json
+				st_sub=""; st_name=""; st_type=""; st_n=""; st_k=""; st_nodes=""; st_types=""; st_prefer=""
+				json_get_var st_sub sub
+				json_get_var st_name name
+				json_get_var st_type type
+				json_get_var st_n n
+				json_get_var st_k k
+				json_get_var st_nodes nodes
+				json_get_var st_types types
+				json_get_var st_prefer prefer
+				json_cleanup
+				case "$st_n" in ''|*[!0-9]*) st_n="" ;; esac
+				case "$st_k" in latency|speed|loss|jitter|score) ;; *) st_k="" ;; esac
+				st_nodes="$(printf '%s' "$st_nodes" | tr -d '\r\n')"
+				case "$st_sub" in
+					''|*[!A-Za-z0-9_-]*) printf '{"ok":false,"error":"invalid sub"}\n'; exit 0 ;;
+				esac
+				case "$st_type" in select|url-test|fallback|load-balance) ;; *) st_type="select" ;; esac
+				case "$st_prefer" in select|url-test|fallback|load-balance) ;; *) st_prefer="$st_type" ;; esac
+				# types：勾选的生成类型（逗号分隔），只留白名单
+				if [ -n "$st_types" ]; then
+					clean=""
+					oldifs="$IFS"; IFS=','
+					for t in $st_types; do
+						case "$t" in
+							url-test|fallback|load-balance|select) clean="$clean${clean:+,}$t" ;;
+						esac
+					done
+					IFS="$oldifs"
+					st_types="$clean"
+				fi
+				if [ ! -x /usr/libexec/prism-rs/prism-rs-group ]; then
+					printf '{"ok":false,"error":"group helper missing"}\n'
+					exit 0
+				fi
+				if [ -n "$st_types" ]; then
+					# 多类型：一个类型一个组，prefer 那个排「🚀节点选择」第一
+					/usr/libexec/prism-rs/prism-rs-group apply-multi "$st_sub" "$st_types" "$st_prefer" "$st_n" "$st_k" "$st_nodes"
+				else
+					/usr/libexec/prism-rs/prism-rs-group apply "$st_sub" "$st_name" "$st_type" "$st_n" "$st_k" "$st_nodes"
+				fi
+				;;
+			speedtest_run)
+				read_input_json
+				st_sub=""
+				json_get_var st_sub sub
+				json_cleanup
+				case "$st_sub" in
+					''|*[!A-Za-z0-9_-]*) printf '{"ok":false,"error":"invalid sub"}\n'; exit 0 ;;
+				esac
+				if [ ! -x /usr/libexec/prism-rs/prism-rs-speedtest ]; then
+					printf '{"ok":false,"error":"speedtest engine missing"}\n'
+					exit 0
+				fi
+				# 手动点「立即测速」：加 FORCE，订阅 enabled=0 也照跑（定时任务仍只跑启用的）
+				rm -f "/tmp/prism-speedtest/pause.$st_sub"
+				setsid env PRISM_SPEEDTEST_FORCE=1 /usr/libexec/prism-rs/prism-rs-speedtest run "$st_sub" >/tmp/prism-speedtest-$st_sub.log 2>&1 &
+				printf '{"ok":true,"sub":"%s"}\n' "$st_sub"
+				;;
+			speedtest_remark)
+				read_input_json
+				st_sub=""; st_en=""; st_val=""; st_unit=""
+				json_get_var st_sub sub
+				json_get_var st_en enabled
+				json_get_var st_val val
+				json_get_var st_unit unit
+				json_cleanup
+				case "$st_sub" in
+					''|*[!A-Za-z0-9_-]*) printf '{"ok":false,"error":"invalid sub"}\n'; exit 0 ;;
+				esac
+				# 测速进行中不改 .tsv.tmp，避免与正在追加的结果冲突
+				if ! pgrep -f "prism-rs-speedtest run $st_sub" >/dev/null 2>&1; then
+					st_tsvf="/etc/prism-rs/speedtest/$st_sub.tsv"
+					if [ -f "$st_tsvf" ]; then
+						[ -n "$st_en" ] || st_en="$(uci -q get prism_rs.speedtest.skip_enabled || echo 0)"
+						[ -n "$st_val" ] || st_val="$(uci -q get prism_rs.speedtest.skip_val || echo 0)"
+						[ -n "$st_unit" ] || st_unit="$(uci -q get prism_rs.speedtest.skip_unit || echo kb)"
+						st_skipkb="$(speedtest_skip_kb "$st_en" "$st_val" "$st_unit")"
+						speedtest_remark_tsv "$st_tsvf" "$st_skipkb" || true
+					fi
+				fi
+				printf '{"sub":"%s"}\n' "$st_sub" | "$0" call speedtest_results
+				;;
+			speedtest_results)
+				read_input_json
+				st_sub=""
+				json_get_var st_sub sub
+				json_cleanup
+				case "$st_sub" in
+					''|*[!A-Za-z0-9_-]*) printf '{"ok":false,"error":"invalid sub"}\n'; exit 0 ;;
+				esac
+				st_file="/etc/prism-rs/speedtest/$st_sub.tsv"
+				st_tmp="/etc/prism-rs/speedtest/$st_sub.tsv.tmp"
+				st_running=0
+				pgrep -f "prism-rs-speedtest run $st_sub" >/dev/null 2>&1 && st_running=1
+				# 测速进行中结果还在 .tsv.tmp 里：此时优先读 tmp，
+				# 否则面板会把上一轮的旧表当成本轮结果（进度在走、表格不变）
+				if [ -f "$st_tmp" ] && [ "$st_running" = "1" ]; then
+					st_file="$st_tmp"
+				elif [ -f "$st_tmp" ] && [ ! -f "$st_file" ]; then
+					st_file="$st_tmp"
+				fi
+				json_init
+				json_add_boolean ok 1
+				json_add_string sub "$st_sub"
+				json_add_array rows
+				if [ -f "$st_file" ]; then
+					while IFS="$ST_TAB" read -r st_name st_lat st_dl st_ul st_loss st_jit st_ban st_note; do
+						[ -n "$st_name" ] || continue
+						case "$st_ban" in 1) ;; *) st_ban=0 ;; esac
+						json_add_object
+						json_add_string name "$st_name"
+						json_add_int latency "${st_lat:--1}"
+						json_add_int download "${st_dl:--1}"
+						json_add_int upload "${st_ul:--1}"
+						json_add_int loss "${st_loss:--1}"
+						json_add_int jitter "${st_jit:--1}"
+						json_add_int banned "$st_ban"
+						json_add_string ban "$st_note"
+						json_close_object
+					done < "$st_file"
+				fi
+				json_close_array
+				st_meta="/etc/prism-rs/speedtest/$st_sub.meta"
+				st_total=0; st_done=0; st_finished=0; st_ts=0; st_start=0; st_err=""; st_paused=0
+				if [ -f "$st_meta" ]; then
+					st_total=$(sed -n 's/^total=//p' "$st_meta" | head -1)
+					st_done=$(sed -n 's/^done=//p' "$st_meta" | head -1)
+					st_finished=$(sed -n 's/^finished=//p' "$st_meta" | head -1)
+					st_ts=$(sed -n 's/^ts=//p' "$st_meta" | head -1)
+					st_start=$(sed -n 's/^start=//p' "$st_meta" | head -1)
+					st_err=$(sed -n 's/^error=//p' "$st_meta" | head -1)
+					st_paused=$(sed -n 's/^paused=//p' "$st_meta" | head -1)
+				fi
+				case "$st_paused" in 1) ;; *) st_paused=0 ;; esac
+				case "$st_total" in ''|*[!0-9]*) st_total=0 ;; esac
+				case "$st_done" in ''|*[!0-9]*) st_done=0 ;; esac
+				case "$st_finished" in ''|*[!0-9]*) st_finished=0 ;; esac
+				case "$st_ts" in ''|*[!0-9]*) st_ts=0 ;; esac
+				case "$st_start" in ''|*[!0-9]*) st_start=0 ;; esac
+				json_add_int total "$st_total"
+				json_add_int done "$st_done"
+				json_add_boolean finished "$st_finished"
+				json_add_string error "$st_err"
+				json_add_boolean paused "$st_paused"
+				json_add_int ts "$st_ts"
+				json_add_int start "$st_start"
+				json_add_array best
+				st_best="/etc/prism-rs/speedtest/$st_sub.best"
+				if [ -f "$st_best" ]; then
+					while IFS="$ST_TAB" read -r st_rank st_name st_lat st_dl st_loss st_jit; do
+						[ -n "$st_name" ] || continue
+						json_add_object
+						json_add_int rank "${st_rank:--1}"
+						json_add_string name "$st_name"
+						json_add_int latency "${st_lat:--1}"
+						json_add_int download "${st_dl:--1}"
+						json_add_int loss "${st_loss:--1}"
+						json_add_int jitter "${st_jit:--1}"
+						json_close_object
+					done < "$st_best"
+				fi
+				json_close_array
+				st_mtime=0
+				if [ -f "$st_file" ]; then
+					st_mtime=$(stat -L -c %Y "$st_file" 2>/dev/null)
+					case "$st_mtime" in ''|*[!0-9]*) st_mtime=0 ;; esac
+				fi
+				[ "$st_mtime" -gt 0 ] || st_mtime="$st_ts"
+				json_add_int mtime "$st_mtime"
+				if [ "$st_running" = "1" ]; then
+					json_add_boolean running 1
+				else
+					json_add_boolean running 0
+				fi
+				json_add_string log "$(tail -n 2 /tmp/prism-speedtest-$st_sub.log 2>/dev/null | tr '\n' ' ')"
+				json_dump
+				echo ""
+				;;
+			speedtest_clear)
+				read_input_json
+				st_sub=""
+				json_get_var st_sub sub
+				json_cleanup
+				case "$st_sub" in
+					''|*[!A-Za-z0-9_-]*) printf '{"ok":false,"error":"invalid sub"}\n'; exit 0 ;;
+				esac
+				# 只清这个订阅的测速记录，不动 groups.tsv（策略组清单）和别的订阅
+				rm -f "/etc/prism-rs/speedtest/$st_sub.tsv" \
+				      "/etc/prism-rs/speedtest/$st_sub.tsv.tmp" \
+				      "/etc/prism-rs/speedtest/$st_sub.meta" \
+				      "/etc/prism-rs/speedtest/$st_sub.best" \
+				      "/tmp/prism-speedtest-$st_sub.log" \
+				      "/tmp/prism-speedtest/pause.$st_sub"
+				printf '{"ok":true,"sub":"%s"}\n' "$st_sub"
+				;;
+			speedtest_pause)
+				read_input_json
+				st_sub=""
+				st_paused="1"
+				json_get_var st_sub sub
+				json_get_var st_paused paused
+				json_cleanup
+				case "$st_sub" in
+					''|*[!A-Za-z0-9_-]*) printf '{"ok":false,"error":"invalid sub"}\n'; exit 0 ;;
+				esac
+				case "$st_paused" in 0|1) ;; *) st_paused="1" ;; esac
+				mkdir -p /tmp/prism-speedtest
+				if [ "$st_paused" = "1" ]; then
+					: > "/tmp/prism-speedtest/pause.$st_sub"
+				else
+					rm -f "/tmp/prism-speedtest/pause.$st_sub"
+				fi
+				printf '{"ok":true,"sub":"%s","paused":%s}\n' "$st_sub" "$([ "$st_paused" = "1" ] && echo true || echo false)"
+				;;
+			speedtest_pull_lite)
+				read_input_json
+				st_sub=""
+				json_get_var st_sub sub
+				json_cleanup
+				if [ -n "${st_sub:-}" ]; then
+					case "$st_sub" in *[!A-Za-z0-9_-]*) printf '{"ok":false,"error":"invalid sub"}\n'; exit 0 ;; esac
+				fi
+				lhost=$(uci -q get prism_rs.speedtest.lite_host)
+				[ -n "${lhost:-}" ] || { printf '{"ok":false,"error":"先在「自动跟进 lite」里填写 lite 地址"}\n'; exit 0; }
+				case "$lhost" in
+					*[!A-Za-z0-9._:-]*) printf '{"ok":false,"error":"lite 地址格式不正确（只填 IP 或主机名，不要带 http://）"}\n'; exit 0 ;;
+				esac
+				lport=$(uci -q get prism_rs.speedtest.lite_port)
+				case "${lport:-}" in ''|*[!0-9]*) lport=80 ;; esac
+				ltok=$(cat /etc/prism-rs/push.token 2>/dev/null | tr -d '\r\n')
+				[ -n "${ltok:-}" ] || { printf '{"ok":false,"error":"缺少推送令牌（/etc/prism-rs/push.token）"}\n'; exit 0; }
+				lbase="http://$lhost:$lport/cgi-bin/prism-lite-results"
+				ptmp="/tmp/prism-lite-pull.$$"
+				rm -rf "$ptmp"
+				mkdir -p "$ptmp" || { printf '{"ok":false,"error":"创建临时目录失败"}\n'; exit 0; }
+				list=$(curl -fsS --connect-timeout 3 --max-time 12 "$lbase?action=list&tok=$ltok" 2>/dev/null) || {
+					rm -rf "$ptmp"
+					printf '{"ok":false,"error":"连不上 lite 结果端点（检查 lite 地址/端口，主路由需有 /cgi-bin/prism-lite-results）"}\n'
+					exit 0
+				}
+				case "$list" in
+					ERR*)
+						em=$(printf '%s' "$list" | head -1 | tr -d '"\\')
+						rm -rf "$ptmp"
+						printf '{"ok":false,"error":"lite 返回错误（%s）"}\n' "${em:-ERR}"
+						exit 0
+						;;
+				esac
+				printf '%s\n' "$list" > "$ptmp/list"
+				D="/etc/prism-rs/speedtest"
+				mkdir -p "$D"
+				pulled=0; changed=0; skipped=0; found=0
+				while IFS="$ST_TAB" read -r pn pts pdn pfin; do
+					[ -n "${pn:-}" ] || continue
+					case "$pn" in *[!A-Za-z0-9_-]*) continue ;; esac
+					found=$((found + 1))
+					if [ -n "${st_sub:-}" ] && [ "$pn" != "$st_sub" ]; then continue; fi
+					curl -fsS --connect-timeout 3 --max-time 12 "$lbase?action=get&sub=$pn&name=meta&tok=$ltok" -o "$ptmp/$pn.meta" 2>/dev/null || { skipped=$((skipped + 1)); continue; }
+					curl -fsS --connect-timeout 3 --max-time 15 "$lbase?action=get&sub=$pn&name=tsv&tok=$ltok" -o "$ptmp/$pn.tsv" 2>/dev/null || { skipped=$((skipped + 1)); continue; }
+					grep -q '^total=' "$ptmp/$pn.meta" 2>/dev/null || { skipped=$((skipped + 1)); continue; }
+					grep -q "$ST_TAB" "$ptmp/$pn.tsv" 2>/dev/null || { skipped=$((skipped + 1)); continue; }
+					msz=$(wc -c < "$ptmp/$pn.meta" 2>/dev/null | tr -d ' \t\r\n')
+					tsz=$(wc -c < "$ptmp/$pn.tsv" 2>/dev/null | tr -d ' \t\r\n')
+					case "${msz:-0}" in ''|*[!0-9]*) msz=0 ;; esac
+					case "${tsz:-0}" in ''|*[!0-9]*) tsz=0 ;; esac
+					if [ "$msz" -le 0 ] || [ "$msz" -gt 2097152 ] || [ "$tsz" -le 0 ] || [ "$tsz" -gt 2097152 ]; then
+						skipped=$((skipped + 1)); continue
+					fi
+					pulled=$((pulled + 1))
+					if [ -f "$D/$pn.tsv" ] && [ -f "$D/$pn.meta" ] && \
+					   cmp -s "$ptmp/$pn.tsv" "$D/$pn.tsv" && cmp -s "$ptmp/$pn.meta" "$D/$pn.meta"; then
+						continue
+					fi
+					cp "$ptmp/$pn.tsv" "$D/.$pn.tsv.pull.$$" && chmod 644 "$D/.$pn.tsv.pull.$$" && mv -f "$D/.$pn.tsv.pull.$$" "$D/$pn.tsv" && \
+					cp "$ptmp/$pn.meta" "$D/.$pn.meta.pull.$$" && chmod 644 "$D/.$pn.meta.pull.$$" && mv -f "$D/.$pn.meta.pull.$$" "$D/$pn.meta" && \
+						changed=$((changed + 1)) || {
+						rm -f "$D/.$pn.tsv.pull.$$" "$D/.$pn.meta.pull.$$"
+						skipped=$((skipped + 1))
+					}
+				done < "$ptmp/list"
+				rm -rf "$ptmp"
+				if [ "$pulled" = "0" ]; then
+					if [ "$found" = "0" ]; then
+						printf '{"ok":false,"error":"lite 上还没有已完成的测速结果"}\n'
+					elif [ -n "${st_sub:-}" ]; then
+						printf '{"ok":false,"error":"lite 上没有「%s」的已完成测速结果"}\n' "$st_sub"
+					else
+						printf '{"ok":false,"error":"拉取失败（结果文件校验没通过，检查令牌或重试）"}\n'
+					fi
+					exit 0
+				fi
+				reapplied=0; reapply_err=""
+				# follow_lite=1 时，结果变化就重排已注册策略组，不再要求同时开启「定时自动测试」
+				if [ "$(uci -q get prism_rs.speedtest.follow_lite)" != "0" ] && \
+				   [ -s "$D/groups.tsv" ] && \
+				   [ -x /usr/libexec/prism-rs/prism-rs-group ]; then
+					h=$(cat $(ls "$D"/*.tsv 2>/dev/null | grep -v '/groups.tsv$') 2>/dev/null | md5sum | cut -d' ' -f1)
+					if [ -n "${h:-}" ] && [ "$h" != "$(cat "$D/.follow.md5" 2>/dev/null)" ]; then
+						if /usr/libexec/prism-rs/prism-rs-group reapply >/tmp/prism-pull-reapply.json 2>&1; then
+							echo "$h" > "$D/.follow.md5"
+							reapplied=1
+						else
+							reapply_err=$(tail -n 2 /tmp/prism-pull-reapply.json 2>/dev/null | tr '\n' ' ' | tr -d '"\\')
+						fi
+					fi
+				fi
+				if [ "$reapplied" = "1" ]; then rap=true; else rap=false; fi
+				printf '{"ok":true,"pulled":%s,"changed":%s,"skipped":%s,"reapplied":%s,"reapply_error":"%s"}\n' \
+					"$pulled" "$changed" "$skipped" "$rap" "$reapply_err"
+				;;
+			speedtest_upload)
+				read_input_json
+				st_sub=""
+				st_data=""
+				json_get_var st_sub sub
+				json_get_var st_data data
+				json_cleanup
+				[ -n "${st_sub:-}" ] || st_sub=VwEI
+				case "$st_sub" in *[!A-Za-z0-9_-]*) printf '{"ok":false,"error":"订阅名不合法（仅限字母、数字、下划线、横线）"}\n'; exit 0 ;; esac
+				if [ "${#st_sub}" -gt 32 ]; then printf '{"ok":false,"error":"订阅名最长 32 个字符"}\n'; exit 0; fi
+				[ -x /usr/libexec/prism-rs/prism-rs-import-tsv ] || { printf '{"ok":false,"error":"缺少导入器 /usr/libexec/prism-rs/prism-rs-import-tsv"}\n'; exit 0; }
+				utmp="/tmp/prism-rs-upload-rpc.$$"
+				if ! printf '%s' "${st_data:-}" > "$utmp" 2>/dev/null; then
+					rm -f "$utmp"
+					printf '{"ok":false,"error":"写入上传临时文件失败"}\n'
+					exit 0
+				fi
+				/usr/libexec/prism-rs/prism-rs-import-tsv "$st_sub" "$utmp"
+				urc=$?
+				rm -f "$utmp"
+				exit $urc
+				;;
+			lite_status)
+				# 主路由 lite 探针：结果由它 ssh 推过来，这里只按文件新鲜度判断在不在线
+				st_dir="/etc/prism-rs/speedtest"
+				now=$(date +%s)
+				newest=0; lname=""; lrows=0; ltot=0; lfin=0; cnt=0
+				json_init
+				json_add_boolean ok 1
+				json_add_array subs
+				for m in "$st_dir"/*.meta; do
+					[ -s "$m" ] || continue
+					n=${m##*/}; n=${n%.meta}
+					[ -f "$st_dir/$n.tsv" ] || [ -f "$st_dir/$n.tsv.tmp" ] || continue
+					l_ts=$(sed -n 's/^ts=//p' "$m" | head -1)
+					case "$l_ts" in ''|*[!0-9]*) l_ts=0 ;; esac
+					l_tot=$(sed -n 's/^total=//p' "$m" | head -1)
+					l_dn=$(sed -n 's/^done=//p' "$m" | head -1)
+					l_fin=$(sed -n 's/^finished=//p' "$m" | head -1)
+					l_rows=$(grep -c '' "$st_dir/$n.tsv" 2>/dev/null)
+					case "${l_rows:-}" in ''|*[!0-9]*) l_rows=0 ;; esac
+					cnt=$((cnt + 1))
+					json_add_object
+					json_add_string name "$n"
+					json_add_int ts "$l_ts"
+					json_add_int rows "$l_rows"
+					json_add_int total "${l_tot:-0}"
+					json_add_int done "${l_dn:-0}"
+					json_add_int finished "${l_fin:-0}"
+					json_close_object
+					if [ "$l_ts" -ge "$newest" ]; then
+						newest=$l_ts; lname=$n; lrows=$l_rows; ltot=${l_tot:-0}; lfin=${l_fin:-0}
+					fi
+				done
+				json_close_array
+				age=0
+				online=0
+				# 超时窗口与可选探活地址都从 uci 取，lite 装哪台都行
+				lw=$(uci -q get prism_rs.speedtest.lite_window_h)
+				case "${lw:-}" in ''|*[!0-9]*|0) lw=2 ;; esac
+				lwin=$((lw * 3600))
+				lhost=$(uci -q get prism_rs.speedtest.lite_host)
+				lprobe=-1
+				if [ -n "$lhost" ]; then
+					lprobe=0
+					for lp in 80 22; do
+						nc -w 2 "$lhost" "$lp" </dev/null >/dev/null 2>&1 && { lprobe=1; break; }
+					done
+					[ "$lprobe" = "1" ] || { ping -c 1 -W 2 "$lhost" >/dev/null 2>&1 && lprobe=1; }
+				fi
+				if [ "$newest" -gt 0 ]; then
+					age=$((now - newest))
+					[ "$age" -le "$lwin" ] && online=1
+					if [ "$online" = "1" ] && [ "$lprobe" = "0" ]; then
+						online=0
+					fi
+				fi
+				json_add_int count "$cnt"
+				json_add_int last_ts "$newest"
+				json_add_int age "$age"
+				json_add_boolean online "$online"
+				json_add_int window "$lwin"
+				json_add_int window_h "$lw"
+				json_add_string host "$lhost"
+				json_add_int probe "$lprobe"
+				json_add_string last "$lname"
+				json_add_int last_rows "$lrows"
+				json_add_int last_total "$ltot"
+				json_add_int last_finished "$lfin"
+				json_dump
+				;;
+			guard_groups)
+				json_init
+				json_add_array groups
+				gg_out="/tmp/guard_groups.$$"
+				: > "$gg_out"
+				if [ -f /var/run/prism-rs/config.yaml ]; then
+					awk '
+						function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+						/^proxy-groups[ \t]*:/ { inpg = 1; next }
+						inpg && /^[A-Za-z0-9_][A-Za-z0-9_-]*[ \t]*:/ { inpg = 0 }
+						inpg && match($0, /name[ \t]*:/) {
+							s = trim(substr($0, RSTART + RLENGTH))
+							if (substr(s, 1, 1) == "\047") {
+								s = substr(s, 2); q = index(s, "\047"); if (q > 0) s = substr(s, 1, q - 1)
+							} else if (substr(s, 1, 1) == "\"") {
+								s = substr(s, 2); q = index(s, "\""); if (q > 0) s = substr(s, 1, q - 1)
+							} else {
+								sub(/[,}].*$/, "", s); s = trim(s)
+							}
+							name = s
+							if (name == "" || name == "🎯防BAN检测") next
+							t = ""
+							if (match($0, /type[ \t]*:/)) {
+								s = trim(substr($0, RSTART + RLENGTH))
+								if (substr(s, 1, 1) == "\047" || substr(s, 1, 1) == "\"") {
+									qch = substr(s, 1, 1); s = substr(s, 2); q = index(s, qch); if (q > 0) s = substr(s, 1, q - 1)
+								} else {
+									sub(/[ ,}].*$/, "", s); s = trim(s)
+								}
+								t = s
+							}
+							if (name != "") printf "%s\t%s\n", name, t
+						}
+					' /var/run/prism-rs/config.yaml > "$gg_out" 2>/dev/null
+				fi
+				while IFS="$(printf '\t')" read -r gg_name gg_type; do
+					[ -n "$gg_name" ] || continue
+					json_add_object
+					json_add_string name "$gg_name"
+					json_add_string type "$gg_type"
+					json_close_object
+				done < "$gg_out"
+				rm -f "$gg_out"
+				json_close_array
+				json_dump
+				;;
+			guard_status)
+				json_init
+				gs_f="/var/run/prism-rs-banguard.status"
+				gs_ts=""; gs_res=""; gs_node=""; gs_det=""; gs_grp=""; gs_gm=""; gs_fix=""
+				if [ -f "$gs_f" ]; then
+					gs_ts="$(sed -n 's/^ts=//p' "$gs_f" | head -1)"
+					gs_res="$(sed -n 's/^result=//p' "$gs_f" | head -1)"
+					gs_node="$(sed -n 's/^node=//p' "$gs_f" | head -1)"
+					gs_det="$(sed -n 's/^detail=//p' "$gs_f" | head -1)"
+					gs_grp="$(sed -n 's/^group=//p' "$gs_f" | head -1)"
+					gs_gm="$(sed -n 's/^group_mode=//p' "$gs_f" | head -1)"
+					gs_fix="$(sed -n 's/^fixed=//p' "$gs_f" | head -1)"
+				fi
+				json_add_string ts "$gs_ts"
+				json_add_string result "$gs_res"
+				json_add_string node "$gs_node"
+				json_add_string detail "$gs_det"
+				json_add_string group "$gs_grp"
+				json_add_string group_mode "$gs_gm"
+				json_add_string fixed "$gs_fix"
+				json_add_string group_requested "$(uci -q get prism_rs.config.ban_guard_group)"
+				if pgrep -f "/usr/libexec/prism-rs/banguard.uc" >/dev/null 2>&1; then
+					json_add_boolean ticking 1
+				else
+					json_add_boolean ticking 0
+				fi
+				if pgrep -f "prism-rs-banguard" >/dev/null 2>&1; then
+					json_add_boolean daemon 1
+				else
+					json_add_boolean daemon 0
+				fi
+				json_add_string enabled "$(uci -q get prism_rs.config.ban_guard_enabled)"
+				json_add_string interval "$(uci -q get prism_rs.config.ban_guard_interval)"
+				json_add_string unit "$(uci -q get prism_rs.config.ban_guard_unit)"
+				json_add_string mode "$(uci -q get prism_rs.config.ban_guard_mode)"
+				json_add_string rules "$(uci -q show prism_rs.speedtest.ban_urls 2>/dev/null | sed "s/^[^=]*=//; s/' '/\n/g; s/^'//; s/'$//" | grep -c "^https\?://" 2>/dev/null)"
+				json_add_string relax_enabled "$(uci -q get prism_rs.config.ban_guard_relax)"
+				json_add_string relax_after "$(uci -q get prism_rs.config.ban_guard_relax_after)"
+				json_add_string relax_unit "$(uci -q get prism_rs.config.ban_guard_relax_unit)"
+				gs_rl_f="/var/run/prism-rs-banguard.relax"
+				gs_rl_state="idle"; gs_rl_node=""; gs_rl_ts=""
+				if [ -f "$gs_rl_f" ]; then
+					gs_rl_state="relaxed"
+					gs_rl_node="$(sed -n 's/^node=//p' "$gs_rl_f" | head -1)"
+					gs_rl_ts="$(sed -n 's/^ts=//p' "$gs_rl_f" | head -1)"
+				fi
+				json_add_string relax_state "$gs_rl_state"
+				json_add_string relax_node "$gs_rl_node"
+				json_add_string relax_since "$gs_rl_ts"
+				gs_ls_f="/var/run/prism-rs-banguard.lastseen"
+				gs_ls_ts=""
+				[ -f "$gs_ls_f" ] && gs_ls_ts="$(sed -n 's/^ts=//p' "$gs_ls_f" | head -1)"
+				json_add_string last_seen "$gs_ls_ts"
+				gs_ls_host=""
+				[ -f "$gs_ls_f" ] && gs_ls_host="$(sed -n 's/^host=//p' "$gs_ls_f" | head -1)"
+				json_add_string last_seen_host "$gs_ls_host"
+				json_dump
+				echo ""
+				;;
+			guard_tick)
+				json_init
+				if pgrep -f "/usr/libexec/prism-rs/banguard.uc" >/dev/null 2>&1; then
+					json_add_boolean ok 0
+					json_add_string msg "已在检测中"
+				else
+					( if command -v setsid >/dev/null 2>&1; then
+						setsid ucode /usr/libexec/prism-rs/banguard.uc >/dev/null 2>&1 &
+					  else
+						ucode /usr/libexec/prism-rs/banguard.uc >/dev/null 2>&1 &
+					  fi ) &
+					json_add_boolean ok 1
+					json_add_string msg "已触发检测"
+				fi
+				json_dump
+				echo ""
+				;;
+			ban_traffic)
+				json_init
+				bt_f="/etc/prism-rs/ban_traffic.tsv"
+				bt_tab="$(printf '\t')"
+				json_add_array rules
+				bt_total=0
+				bt_cnt=0
+				if [ -f "$bt_f" ]; then
+					awk -F"$bt_tab" '{s[$1]+=$2; c[$1]++} END {for (k in s) printf "%s\t%d\t%d\n", k, s[k], c[k]}' "$bt_f" > /tmp/bt.agg 2>/dev/null
+					while IFS="$bt_tab" read -r u b n; do
+						[ -n "$u" ] || continue
+						case "$b" in ''|*[!0-9]*) b=0 ;; esac
+						case "$n" in ''|*[!0-9]*) n=0 ;; esac
+						json_add_object
+						json_add_string url "$u"
+						json_add_int bytes "$b"
+						json_add_int count "$n"
+						json_close_object
+						bt_total=$((bt_total + b))
+						bt_cnt=$((bt_cnt + n))
+					done < /tmp/bt.agg
+				fi
+				json_close_array
+				json_add_int total "$bt_total"
+				json_add_int count "$bt_cnt"
+				bt_lt=0
+				if [ -f "$bt_f" ]; then
+					bt_lt="$(tail -n 1 "$bt_f" 2>/dev/null | awk -F"$bt_tab" '{print $3}')"
+					case "$bt_lt" in ''|*[!0-9]*) bt_lt=0 ;; esac
+				fi
+				json_add_int last_ts "$bt_lt"
+				json_dump
+				echo ""
+				;;
+			ban_traffic_reset)
+				json_init
+				: > /etc/prism-rs/ban_traffic.tsv
+				json_add_boolean ok 1
+				json_dump
+				echo ""
+				;;
+		esac
+		;;
+esac

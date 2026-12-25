@@ -1,0 +1,349 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+STOP=15
+USE_PROCD=1
+
+PROG_CTL="/usr/libexec/prism-rs/prism-rs-ctl"
+RUNTIME_DIR="/var/run/prism-rs"
+POSTUP_PID_FILE="/var/run/prism-rs/postup.pid"
+
+kill_stale_postup() {
+	if [ -f "$POSTUP_PID_FILE" ]; then
+		local old_pid
+		old_pid="$(cat "$POSTUP_PID_FILE" 2>/dev/null || true)"
+		rm -f "$POSTUP_PID_FILE"
+		case "$old_pid" in
+			''|*[!0-9]*) ;;
+			*)
+				if kill -0 "$old_pid" 2>/dev/null; then
+					kill "$old_pid" 2>/dev/null || true
+					wait "$old_pid" 2>/dev/null || true
+				fi
+				;;
+		esac
+	fi
+}
+
+prism_core_pids() {
+	local p comm
+	for p in $(pgrep -f "[-][d] ${RUNTIME_DIR} [-][f] ${RUNTIME_DIR}/[c]onfig[.]yaml" 2>/dev/null || true); do
+		[ "$p" != "$$" ] && [ "$p" != "${PPID:-0}" ] || continue
+		if [ -r "/proc/$p/comm" ]; then
+			comm="$(cat "/proc/$p/comm" 2>/dev/null || true)"
+			case "$comm" in
+				sh|ash|bash|busybox|pgrep|pkill|prism-rs-ctl|luci-sysupgrade*) continue ;;
+			esac
+		fi
+		printf '%s\n' "$p"
+	done
+}
+
+wait_core_stopped() {
+	local tun_dev pids i=0
+	tun_dev="$(uci -q get prism_rs.config.tun_device || echo 'prismrs0')"
+	while [ "$i" -lt 6 ]; do
+		pids="$(prism_core_pids)"
+		if [ -z "$pids" ] && [ ! -d "/sys/class/net/$tun_dev" ]; then
+			return 0
+		fi
+		if [ "$i" -eq 4 ] && [ -n "$pids" ]; then
+			kill $pids 2>/dev/null || true
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	return 0
+}
+
+boot() {
+	start "$@"
+}
+
+start_service() {
+	local enabled core_bin npu_offload hw_sec quic_rx_batch quic_stream_borrow quic_tx_arena ktls ktls_splice tls13_hello tls13_ciphers tls13_cipher_mode role
+	local memory_limit_mode memory_limit_mb mem_args=""
+	kill_stale_postup
+
+	config_load prism_rs
+	# 角色开关：router（默认，标准数据面）| gateway（主路由，只跑核心、不劫持局域网）。
+	# gateway 分支见 /usr/libexec/prism-rs/start-gateway.sh。
+	config_get role config role 'router'
+	if [ "$role" = "gateway" ]; then
+		. /usr/libexec/prism-rs/start-gateway.sh
+		return $?
+	fi
+	rm -f "$RUNTIME_DIR/no-ctl"
+
+	config_get_bool enabled config enabled 0
+	if [ "$enabled" -ne 1 ]; then
+		"$PROG_CTL" down >/dev/null 2>&1 || true
+		return 0
+	fi
+
+	# 核心内存上限（r90）：off=不传 --memory-limit；auto=--memory-limit auto；
+	# custom=按 MB 填写的字节数（默认 100MB）。
+	config_get memory_limit_mode config memory_limit_mode 'custom'
+	config_get memory_limit_mb config memory_limit_mb '100'
+	case "$memory_limit_mode" in
+		off|auto|custom) ;;
+		*) memory_limit_mode='custom' ;;
+	esac
+	case "$memory_limit_mb" in
+		''|*[!0-9]*) memory_limit_mb=100 ;;
+	esac
+	if [ "$memory_limit_mb" -lt 16 ]; then
+		memory_limit_mb=16
+	elif [ "$memory_limit_mb" -gt 4096 ]; then
+		memory_limit_mb=4096
+	fi
+	case "$memory_limit_mode" in
+		off) mem_args="" ;;
+		auto) mem_args="--memory-limit auto --memory-report-only" ;;
+		custom) mem_args="--memory-limit $((memory_limit_mb * 1048576)) --memory-report-only" ;;
+	esac
+
+	config_get_bool npu_offload config npu_offload 1
+	# Prism Rs: NPU TUN 直通与 SEC 硬件加密是两件事，分别由 npu_offload / hw_sec 控制。
+	# 缺省 hw_sec=1 保持旧行为（旧版 npu_offload=1 时 SEC 也是开启的）。
+	config_get_bool hw_sec config hw_sec 1
+	# QUIC SEC 硬件加速实验开关（与 SB 对齐，默认关闭；需匹配的定制核心）
+	config_get_bool quic_rx_batch config quic_rx_batch 0
+	config_get_bool quic_stream_borrow config quic_stream_borrow 0
+	config_get_bool quic_tx_arena config quic_tx_arena 0
+	# kTLS：握手后把 TLS 记录层交给内核（本机由 SEC 通过 crypto API 完成 AES-GCM），
+	# 省掉用户态的每记录加解密与拷贝；内核不接受时核心自动回落，不会断连。
+	config_get_bool ktls config ktls 1
+	# ktls_splice=1 打开 splice 直通。默认关闭：splice 绕过核心的读路径，会话中途
+	# 到达的控制记录（KeyUpdate）就没人解析，之后每条记录都会解不开；实测省下的那次
+	# 拷贝在 SEC 已接管的前提下测不出差别（335MB 传输 26-28 MB/CPU-s，开关都一样）。
+	config_get_bool ktls_splice config ktls_splice 0
+	# tls13_hello=1 时，带 uTLS 指纹的节点改由核心自带的 TLS 1.3 栈发 hello（与 REALITY
+	# 同一套代码），而不是 BoringSSL。区别只在套件顺序：浏览器预设是 AES-128 → AES-256 →
+	# ChaCha20，而 BoringSSL 按 EVP_has_aes_hardware() 重排，本机 CPU 无 aes 特性就打头
+	# 发 ChaCha20，服务端照单全收，内核又没有 chacha20poly1305，kTLS 于是永远用不上。
+	# 走自己的 hello 后服务端选 AES-GCM，记录层就能交给内核。默认关闭：这是换掉了整条
+	# 握手实现，只对验证过的节点开。
+	config_get_bool tls13_hello config tls13_hello 0
+	# tls13_ciphers 决定这个 hello 里 TLS1.3 套件的顺序，三种写法（逗号/冒号/空格/加号分隔）：
+	#   'auto'                       按本机能力自动排：能硬件加速就把 AES-GCM 放前面，
+	#                                整机没有 AES 能力就把 ChaCha20 放前面
+	#   'aes256,aes128,chacha'       自己指定顺序，名字或码点都行（'1302 1301 1303'）
+	#   'auto,aes256'                自动顺序，但点名的套件提到最前
+	# 没点名的套件按浏览器预设顺序跟在后面（不会丢套件），认不出的名字打警告后忽略。
+	# 只在 tls13_hello=1 时有用：BoringSSL 那条路改不了顺序。留空 = 浏览器预设顺序。
+	config_get tls13_ciphers config tls13_ciphers ''
+	# 空格换成逗号：核心只认一个参数，procd 会按空格切分 env
+	tls13_ciphers=$(printf '%s' "$tls13_ciphers" | tr ' ' ',')
+	# tls13_cipher_mode 决定「只是优先」还是「只准 AES-GCM」：
+	#   prefer（默认）按上面的顺序发，服务端仍可能挑 ChaCha20
+	#   force         hello 里只留 AES-GCM，服务端只能选 AES-GCM，否则握手失败（节点不可用）
+	# force 需要 tls13_hello=1（BoringSSL 改不了自己的 TLS1.3 套件表），且指纹会比真浏览器
+	# 少一个套件；它的用处是保证每条记录都能进内核/BTTL，而不是"看起来像浏览器"。
+	config_get tls13_cipher_mode config tls13_cipher_mode 'prefer'
+	case "$tls13_cipher_mode" in
+		force|forced|aes|aes-gcm|aes_gcm|strict) tls13_cipher_mode='force' ;;
+		*) tls13_cipher_mode='prefer' ;;
+	esac
+	# RS 的 SEC 与 NPU 独立：QUIC SEC 加速依赖 hw_sec，而非 npu_offload
+	if [ "$hw_sec" -eq 0 ]; then
+		quic_rx_batch=0
+		quic_stream_borrow=0
+		quic_tx_arena=0
+	fi
+
+	if [ ! -c /dev/net/tun ]; then
+		modprobe tun >/dev/null 2>&1 || insmod tun >/dev/null 2>&1 || true
+		if [ ! -c /dev/net/tun ]; then
+			logger -t prism "error: /dev/net/tun device not available (is kmod-npu-tun/kmod-tun loaded?)"
+		fi
+	fi
+
+	# 大流量代理的默认 socket 缓冲区太小：出厂 rmem_max/wmem_max 各 4MB、
+	# default 1MB，实测把单流压在 20-30Mbps。提到 16MB 后同一条线单流 130Mbps+。
+	# 每次启动写一遍，不依赖 /etc/sysctl.conf 在升级/恢复时是否被保留。
+	sysctl -w net.core.rmem_max=16777216 >/dev/null 2>&1
+	sysctl -w net.core.wmem_max=16777216 >/dev/null 2>&1
+	sysctl -w net.core.rmem_default=1048576 >/dev/null 2>&1
+	sysctl -w net.core.wmem_default=1048576 >/dev/null 2>&1
+	sysctl -w net.ipv4.tcp_rmem="4096 131072 16777216" >/dev/null 2>&1
+	sysctl -w net.ipv4.tcp_wmem="4096 65536 16777216" >/dev/null 2>&1
+	sysctl -w net.ipv4.tcp_slow_start_after_idle=0 >/dev/null 2>&1
+
+	if ! "$PROG_CTL" prepare; then
+		"$PROG_CTL" down >/dev/null 2>&1 || true
+		logger -t prism "prepare failed (missing core binary, invalid profile, or flowproxy DNS conflict)"
+		return 1
+	fi
+
+	core_bin="$("$PROG_CTL" resolve-core)"
+	[ -n "$core_bin" ] && [ -x "$core_bin" ] || {
+		"$PROG_CTL" down >/dev/null 2>&1 || true
+		"$PROG_CTL" set-error "core binary not found or not executable (upload or download core in Core tab)" >/dev/null 2>&1 || true
+		logger -t prism "core binary not found or not executable"
+		return 1
+	}
+
+	logger -t prism "starting core: $core_bin -d $RUNTIME_DIR -f $RUNTIME_DIR/config.yaml $mem_args (npu_offload=$npu_offload hw_sec=$hw_sec quic_rx_batch=$quic_rx_batch quic_stream_borrow=$quic_stream_borrow quic_tx_arena=$quic_tx_arena ktls=$ktls ktls_splice=$ktls_splice tls13_hello=$tls13_hello tls13_ciphers=$tls13_ciphers tls13_cipher_mode=$tls13_cipher_mode memory_limit=$memory_limit_mode/$memory_limit_mb)"
+
+	procd_open_instance "core"
+	cpu_count="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)"
+	case "$cpu_count" in ''|*[!0-9]*) cpu_count=1 ;; esac
+	config_get core_sched_enabled config core_sched_enabled ''
+	config_get core_sched_cpus config core_sched_cpus ''
+	if [ -z "$core_sched_enabled" ]; then
+		if [ "$cpu_count" -eq 2 ]; then
+			core_sched_enabled=1
+			[ -n "$core_sched_cpus" ] || core_sched_cpus=0
+		else
+			core_sched_enabled=0
+		fi
+	fi
+	task_cpus=""
+	if [ "$core_sched_enabled" = "1" ]; then
+		for c in $(printf '%s' "$core_sched_cpus" | tr ',' ' '); do
+			case "$c" in ''|*[!0-9]*) continue ;; esac
+			[ "$c" -lt "$cpu_count" ] || continue
+			case ",$task_cpus," in
+				*",$c,"*) ;;
+				*) task_cpus="${task_cpus:+$task_cpus,}$c" ;;
+			esac
+		done
+	fi
+	if [ "$core_sched_enabled" = "1" ] && [ -n "$task_cpus" ] && [ -x /usr/bin/taskset ]; then
+		logger -t prism "core scheduling: taskset -c $task_cpus (cpus=$cpu_count)"
+		procd_set_param command /usr/bin/taskset -c "$task_cpus" "$core_bin" -d "$RUNTIME_DIR" -f "$RUNTIME_DIR/config.yaml" $mem_args
+	else
+		logger -t prism "core scheduling: default (cpus=$cpu_count enabled=$core_sched_enabled)"
+		procd_set_param command "$core_bin" -d "$RUNTIME_DIR" -f "$RUNTIME_DIR/config.yaml" $mem_args
+	fi
+	# 本地状态/热重载 socket（仅 root 0600，供 ctl 做 /health 与 preserve_tun 热重载）。
+	# 只有 hw_sec 关闭才禁用 SEC；npu_offload 现在只管 TUN 零拷贝直通。
+	local core_env="CONCORD_STATUS_SOCKET=$RUNTIME_DIR/status.sock"
+	[ "$hw_sec" -eq 0 ] && core_env="$core_env CONCORD_ZXSEC=0"
+	# QUIC SEC 硬件加速环境变量（与 SB 一致，便于匹配核心读取）
+	[ "$quic_rx_batch" -eq 1 ] && core_env="$core_env ZXSEC_QUIC_RX_BATCH=1"
+	[ "$quic_stream_borrow" -eq 1 ] && core_env="$core_env ZXSEC_QUIC_STREAM_BORROW=1"
+	[ "$quic_tx_arena" -eq 1 ] && core_env="$core_env ZXSEC_QUIC_TX_ARENA=1"
+	[ "$ktls" -eq 1 ] && core_env="$core_env CONCORD_KTLS=1"
+	[ "$ktls" -eq 1 ] && [ "$ktls_splice" -eq 1 ] && core_env="$core_env CONCORD_KTLS_SPLICE=1"
+	[ "$tls13_hello" -eq 1 ] && core_env="$core_env CONCORD_TLS13_HELLO=1"
+	[ -n "$tls13_ciphers" ] && core_env="$core_env CONCORD_TLS13_CIPHERS=$tls13_ciphers"
+	[ "$tls13_cipher_mode" = "force" ] && core_env="$core_env CONCORD_TLS13_CIPHER_MODE=force"
+	procd_set_param env $core_env
+	procd_set_param limits nofile="65535 65535"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	mkdir -p "$RUNTIME_DIR"
+	(
+		exec 5>&- 6>&- 7>&- 8>&- 9>&- </dev/null >/dev/null 2>&1
+		if ( exec 1000>&- ); then
+			exec 1000>&-
+			exec "$PROG_CTL" post-up
+		elif [ -x /bin/busybox ]; then
+			exec /bin/busybox ash -c 'exec 1000>&-; exec "$@"' -- "$PROG_CTL" post-up
+		elif [ -x /bin/bash ]; then
+			exec /bin/bash -c 'exec 1000>&-; exec "$@"' -- "$PROG_CTL" post-up
+		else
+			exec "$PROG_CTL" post-up
+		fi
+	) &
+}
+
+stop_service() {
+	kill_stale_postup
+	config_load prism_rs
+	config_get role config role 'router'
+	# gateway 单元没有 ctl 管理的数据面，别让 down 去动 fw4/路由
+	[ "$role" = "gateway" ] && return 0
+	"$PROG_CTL" down >/dev/null 2>&1 || true
+}
+
+reload_service() {
+	config_load prism_rs
+	config_get_bool enabled config enabled 0
+	config_get role config role 'router'
+	if [ "$enabled" -ne 1 ]; then
+		stop
+		wait_core_stopped
+		"$PROG_CTL" guard-disarm >/dev/null 2>&1 || true
+		return 0
+	fi
+	if [ "$role" = "gateway" ]; then
+		stop
+		wait_core_stopped
+		start
+		return $?
+	fi
+
+	local cls="" _keep="" reverted=0
+	cls="$("$PROG_CTL" reload-classify 2>/dev/null | head -n 1)"
+	case "$cls" in
+		hot)
+			if "$PROG_CTL" reload-hot; then
+				return 0
+			fi
+			logger -t prism "hot reload failed; falling back to guarded full restart"
+			;;
+		firewall)
+			if "$PROG_CTL" reload-firewall; then
+				return 0
+			fi
+			logger -t prism "firewall reload failed; falling back to guarded full restart"
+			;;
+	esac
+
+	if "$PROG_CTL" reload-begin-restart; then
+		_keep="${PRISM_KEEP_GUARD:-}"
+		export PRISM_KEEP_GUARD=1
+		stop
+		export PRISM_KEEP_GUARD="$_keep"
+		wait_core_stopped
+		start
+		if "$PROG_CTL" wait-ready 45; then
+			"$PROG_CTL" reload-commit-restart >/dev/null 2>&1 || true
+			return 0
+		fi
+		logger -t prism "reload restart failed; rolling back previous configuration"
+		if "$PROG_CTL" reload-rollback-restart; then
+			export PRISM_KEEP_GUARD=1
+			stop
+			export PRISM_KEEP_GUARD="$_keep"
+			wait_core_stopped
+			start
+			if "$PROG_CTL" wait-ready 45; then
+				"$PROG_CTL" reload-commit-restart >/dev/null 2>&1 || true
+				"$PROG_CTL" set-error "reload failed; previous configuration restored" >/dev/null 2>&1 || true
+				return 1
+			fi
+		fi
+		"$PROG_CTL" reload-restore-nft >/dev/null 2>&1 || true
+		"$PROG_CTL" set-error "reload failed and rollback service is not ready; transition guard active; fix config and run /etc/init.d/prism-rs stop" >/dev/null 2>&1 || true
+		return 1
+	fi
+
+	_keep="${PRISM_KEEP_GUARD:-}"
+	export PRISM_KEEP_GUARD=1
+	stop
+	export PRISM_KEEP_GUARD="$_keep"
+	wait_core_stopped
+	start
+	"$PROG_CTL" wait-ready 45 || return 1
+	"$PROG_CTL" reload-commit-restart >/dev/null 2>&1 || true
+	return 0
+}
+
+service_stopped() {
+	wait_core_stopped
+	"$PROG_CTL" flush-mem >/dev/null 2>&1 || true
+	procd_open_service "$(basename "${basescript:-$initscript}")" "$initscript"
+	service_triggers
+	procd_close_service
+}
+
+service_triggers() {
+	procd_add_reload_trigger "prism"
+}

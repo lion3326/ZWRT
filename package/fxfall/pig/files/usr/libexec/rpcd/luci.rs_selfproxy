@@ -1,0 +1,236 @@
+#!/bin/sh
+# rpcd ubus backend for luci-app-rs-selfproxy-detect
+
+if [ "$1" = "list" ]; then
+	cat <<'EOF'
+{
+	"status": {},
+	"run_once": {},
+	"probe": { "ip": "str" },
+	"exempt": { "ip": "str" },
+	"release": { "ip": "str" },
+	"clear_log": {}
+}
+EOF
+	exit 0
+fi
+
+. /usr/share/libubox/jshn.sh
+
+SCRIPT="/usr/bin/rs-selfproxy-detect.sh"
+MARK="auto-selfproxy"
+
+cfg() {
+	uci -q get "rs_selfproxy_detect.settings.$1" 2>/dev/null || printf '%s' "$2"
+}
+
+STATE_DIR="$(cfg state_dir /tmp/rs-selfproxy-detect)"
+LOG="$STATE_DIR/detect.log"
+
+read_input_json() {
+	local tmp="/tmp/rs_selfproxy_rpc_in.$$"
+	cat > "$tmp" 2>/dev/null || true
+	if [ -s "$tmp" ]; then
+		json_load_file "$tmp" 2>/dev/null || true
+	fi
+	rm -f "$tmp"
+}
+
+is_ipv4() {
+	echo "$1" | awk -F. 'NF == 4 { for (i = 1; i <= 4; i++) { if ($i !~ /^[0-9]+$/ || $i < 0 || $i > 255) exit 1 } exit 0 } { exit 1 }'
+}
+
+emit_status() {
+	local enabled running state_enabled mode interval min_flows min_top_flows top_share hit_streak miss_streak unreachable_streak
+	local lan_cidr infra_ips proxy_ports debug
+	local ip f hits miss exempt manual down pids
+
+	enabled="$(cfg enabled 0)"
+	mode="$(cfg mode monitor)"
+	interval="$(cfg interval 30)"
+	min_flows="$(cfg min_flows 6)"
+	min_top_flows="$(cfg min_top_flows 12)"
+	top_share="$(cfg top_share 55)"
+	hit_streak="$(cfg hit_streak 3)"
+	miss_streak="$(cfg miss_streak 10)"
+	unreachable_streak="$(cfg unreachable_streak 0)"
+	lan_cidr="$(cfg lan_cidr '')"
+	infra_ips="$(cfg infra_ips '')"
+	proxy_ports="$(cfg proxy_ports '443 8443 2053 2083 2087 2096 8080 8880 10000 10443 80')"
+	debug="$(cfg debug 0)"
+
+	pids="$(pgrep -f 'rs-selfproxy-detect.sh loop' 2>/dev/null | tr '\n' ' ')"
+	[ -n "$pids" ] && running=1 || running=0
+	if /etc/init.d/rs-selfproxy-detect enabled 2>/dev/null; then
+		state_enabled=1
+	else
+		state_enabled=0
+	fi
+
+	json_init
+	json_add_object "config"
+	json_add_string enabled "$enabled"
+	json_add_string mode "$mode"
+	json_add_string interval "$interval"
+	json_add_string min_flows "$min_flows"
+	json_add_string min_top_flows "$min_top_flows"
+	json_add_string top_share "$top_share"
+	json_add_string hit_streak "$hit_streak"
+	json_add_string miss_streak "$miss_streak"
+	json_add_string unreachable_streak "$unreachable_streak"
+	json_add_string lan_cidr "$lan_cidr"
+	json_add_string infra_ips "$infra_ips"
+	json_add_string proxy_ports "$proxy_ports"
+	json_add_string debug "$debug"
+	json_close_object
+
+	json_add_object "service"
+	json_add_boolean running "$running"
+	json_add_boolean enabled "$state_enabled"
+	json_close_object
+
+	json_add_array "candidates"
+	if [ -d "$STATE_DIR/s" ]; then
+		for f in "$STATE_DIR/s"/*; do
+			[ -f "$f" ] || continue
+			ip="${f##*/}"
+			read hits miss exempt manual down < "$f" 2>/dev/null
+			case "$hits" in ''|*[!0-9]*) hits=0 ;; esac
+			case "$miss" in ''|*[!0-9]*) miss=0 ;; esac
+			case "$down" in ''|*[!0-9]*) down=0 ;; esac
+			[ "$exempt" = "1" ] && continue
+			[ "$hits" -gt 0 ] || continue
+			json_add_object ""
+			json_add_string ip "$ip"
+			json_add_int hits "$hits"
+			json_add_int miss "$miss"
+			json_add_int down "$down"
+			json_close_object
+		done
+	fi
+	json_close_array
+
+	json_add_array "exempt"
+	if [ -d "$STATE_DIR/s" ]; then
+		for f in "$STATE_DIR/s"/*; do
+			[ -f "$f" ] || continue
+			ip="${f##*/}"
+			read hits miss exempt manual down < "$f" 2>/dev/null
+			case "$hits" in ''|*[!0-9]*) hits=0 ;; esac
+			case "$miss" in ''|*[!0-9]*) miss=0 ;; esac
+			case "$down" in ''|*[!0-9]*) down=0 ;; esac
+			[ "$exempt" = "1" ] || continue
+			json_add_object ""
+			json_add_string ip "$ip"
+			json_add_int hits "$hits"
+			json_add_int miss "$miss"
+			json_add_int down "$down"
+			json_close_object
+		done
+	fi
+	json_close_array
+
+	json_add_string "log" "$(tail -n 120 "$LOG" 2>/dev/null)"
+	json_dump
+	json_cleanup
+}
+
+case "$1" in
+	call)
+		case "$2" in
+			status)
+				emit_status
+				;;
+			run_once)
+				out="$("$SCRIPT" once 2>&1)"
+				json_init
+				json_add_boolean ok 1
+				json_add_string output "$out"
+				json_add_string log "$(tail -n 120 "$LOG" 2>/dev/null)"
+				json_dump
+				json_cleanup
+				;;
+			probe)
+				read_input_json
+				json_get_var ip ip
+				json_cleanup
+				if ! is_ipv4 "$ip"; then
+					json_init
+					json_add_boolean ok 0
+					json_add_string ip "$ip"
+					json_add_string message "invalid ip"
+					json_dump
+					json_cleanup
+					exit 0
+				fi
+				out="$("$SCRIPT" probe "$ip" 2>&1)"
+				eligible=0
+				case "$out" in *"eligible=1"*) eligible=1 ;; esac
+				json_init
+				json_add_boolean ok 1
+				json_add_string ip "$ip"
+				json_add_boolean eligible "$eligible"
+				json_add_string detail "$out"
+				json_dump
+				json_cleanup
+				;;
+			exempt)
+				read_input_json
+				json_get_var ip ip
+				json_cleanup
+				if ! is_ipv4 "$ip"; then
+					json_init
+					json_add_boolean ok 0
+					json_add_string message "invalid ip"
+					json_dump
+					json_cleanup
+					exit 0
+				fi
+				out="$("$SCRIPT" exempt "$ip" 2>&1)"
+				case "$out" in
+					exempted*) ok=1 ;;
+					*) ok=0 ;;
+				esac
+				json_init
+				json_add_boolean ok "$ok"
+				json_add_string message "$out"
+				json_dump
+				json_cleanup
+				;;
+			release)
+				read_input_json
+				json_get_var ip ip
+				json_cleanup
+				if ! is_ipv4 "$ip"; then
+					json_init
+					json_add_boolean ok 0
+					json_add_string message "invalid ip"
+					json_dump
+					json_cleanup
+					exit 0
+				fi
+				out="$("$SCRIPT" release "$ip" 2>&1)"
+				case "$out" in
+					released*) ok=1 ;;
+					*) ok=0 ;;
+				esac
+				json_init
+				json_add_boolean ok "$ok"
+				json_add_string message "$out"
+				json_dump
+				json_cleanup
+				;;
+			clear_log)
+				: > "$LOG" 2>/dev/null
+				json_init
+				json_add_boolean ok 1
+				json_dump
+				json_cleanup
+				;;
+			*)
+				echo '{"ok":false,"message":"unknown method"}' >&2
+				exit 1
+				;;
+		esac
+		;;
+esac

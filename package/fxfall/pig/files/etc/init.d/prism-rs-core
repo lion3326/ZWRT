@@ -1,0 +1,134 @@
+#!/bin/sh /etc/rc.common
+# Prism RS —— 核心存放位置（r17：内存盘 / 闪存 二选一，面板可切）
+#
+# 背景：concord 主程序 31MB，而小设备的 /overlay 只有 40MB。核心常驻闪存 =
+# 只剩几百 KB 可用，一旦写满，ubifs/jffs2 的 GC 会把整个 overlay 的写入卡成
+# 不可中断(D)状态——连 uci commit 都做不了，但转发面还在跑，极易误判成网络问题。
+#
+# 内存盘模式（core_tmpfs=1，默认）：闪存只留 core.gz（gzip -9，约 15MB），
+# 开机把 core/ 挂成 tmpfs 再解压，运行期完全不碰闪存。
+# 闪存模式（core_tmpfs=0）：保持原样，核心直接放闪存（需要 ~32MB 空闲）。
+#
+# 开关在面板「基础设置 → 核心存放位置」，对应 uci prism_rs.config.core_tmpfs。
+
+START=20
+STOP=96
+
+CORE=/etc/prism-rs/core
+GZ=/etc/prism-rs/core.gz
+STAGE=/tmp/core-boot
+
+is_mounted() {
+	awk -v d="$CORE" '$2==d && $3=="tmpfs"{f=1} END{exit(f?0:1)}' /proc/mounts 2>/dev/null
+}
+
+gz_bytes() {
+	local n
+	n="$(ls -l "$GZ" 2>/dev/null | awk '{print $5}')"
+	case "$n" in ''|*[!0-9]*) echo 0 ;; *) echo "$n" ;; esac
+}
+
+gz_valid() {
+	[ -s "$GZ" ] && gzip -t "$GZ" 2>/dev/null
+}
+
+# 把 tmpfs 里的核心解压出来，先写临时文件再校验大小，避免留下半个二进制
+materialize() {
+	local tmp="$CORE/.concord.new" n
+	[ -s "$GZ" ] || return 1
+	# gunzip 退出码 0 = 整条流 CRC 校验通过（比比较大小更可靠）；再用"至少 1MB"
+	# 挡住空文件/半截文件。BusyBox 没有 gzip -l / od，读不了 ISIZE。
+	if ! gunzip -c "$GZ" > "$tmp" 2>/dev/null; then
+		rm -f "$tmp"
+		logger -t prism "core: gunzip failed (crc)"
+		return 1
+	fi
+	n="$(ls -l "$tmp" 2>/dev/null | awk '{print $5}')"
+	case "$n" in ''|*[!0-9]*) rm -f "$tmp"; return 1 ;; esac
+	if [ "$n" -le 1048576 ]; then
+		rm -f "$tmp"
+		logger -t prism "core: gunzip produced ${n:-0}B, keep flash layout"
+		return 1
+	fi
+	mv -f "$tmp" "$CORE/concord" && chmod 0755 "$CORE/concord"
+	return $?
+}
+
+core_tmpfs_mode() {
+	local size="$1"
+	if is_mounted; then
+		[ -x "$CORE/concord" ] && return 0
+		materialize && return 0
+		return 1
+	fi
+	# 闪存里没有压缩包，也没法从明文核心生成（开机路径里不做 31MB 压缩），
+	# 那就老老实实留在闪存：宁可多占空间，也不能让核心起不来。
+	if ! gz_valid; then
+		logger -t prism "core: core.gz missing/invalid, stay on flash"
+		[ -x "$CORE/concord" ] && return 0
+		return 1
+	fi
+	# 挂载后闪存目录会被遮住，壳/库/版本先暂存到内存
+	mkdir -p "$STAGE"
+	[ -f "$CORE/mihomo" ] && cp -f "$CORE/mihomo" "$STAGE/" 2>/dev/null
+	[ -f "$CORE/concord.version" ] && cp -f "$CORE/concord.version" "$STAGE/" 2>/dev/null
+	[ -d "$CORE/lib" ] && cp -a "$CORE/lib" "$STAGE/" 2>/dev/null
+
+	# size 必须写死：不写的话 tmpfs 默认上限是内存的一半（205MB），
+	# 真被写满会和 /tmp 抢内存导致 OOM。
+	if ! mount -t tmpfs -o "size=${size},mode=0755,nosuid,nodev" tmpfs "$CORE"; then
+		logger -t prism "core: tmpfs mount failed, fallback to flash core"
+		rm -rf "$STAGE"
+		[ -x "$CORE/concord" ] && return 0
+		return 1
+	fi
+	cp -a "$STAGE/." "$CORE/" 2>/dev/null
+	rm -rf "$STAGE"
+
+	if materialize; then
+		# 解压成功才删闪存里的明文核心（此时它已被挂载遮住，删也删不到，
+		# 所以真正的清理在上面的 rm 之前由 ctl 的 core-sync 负责；这里只做兜底）
+		logger -t prism "core: materialized to tmpfs (${size})"
+		return 0
+	fi
+	umount "$CORE" 2>/dev/null || true
+	logger -t prism "core: materialize failed, rolled back to flash"
+	[ -x "$CORE/concord" ] && return 0
+	return 1
+}
+
+core_flash_mode() {
+	# 闪存模式：核心必须在闪存里。缺了就从 core.gz 解出来（要先腾空间）
+	is_mounted && umount "$CORE" 2>/dev/null
+	[ -x "$CORE/concord" ] && return 0
+	if ! gz_valid; then
+		logger -t prism "core: flash mode but no core (core.gz invalid)"
+		return 1
+	fi
+	materialize || return 1
+	logger -t prism "core: materialized to flash"
+	return 0
+}
+
+start() {
+	/usr/libexec/prism-rs/prism-rs-trim-libs "$CORE" >/dev/null 2>&1 || true
+	local want size
+	config_load prism_rs
+	config_get_bool want config core_tmpfs 1
+	config_get size config core_tmpfs_size "64m"
+	case "$size" in
+		[0-9]*m|[0-9]*M|[0-9]*g|[0-9]*G) ;;
+		*) size="64m" ;;
+	esac
+
+	if [ "$want" -eq 1 ]; then
+		core_tmpfs_mode "$size"
+	else
+		core_flash_mode
+	fi
+}
+
+stop() {
+	# 不卸载：卸载会让正在运行的核心的路径消失
+	return 0
+}

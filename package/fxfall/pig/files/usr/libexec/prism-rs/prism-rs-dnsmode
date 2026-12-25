@@ -1,0 +1,61 @@
+#!/bin/sh
+# prism-rs-dnsmode — DNS 归属开关：adh（AdGuard Home 当主 DNS）/ core（核心接管）
+#   prism-rs-dnsmode adh    关接管，dnsmasq 上游回到 AdGuard Home
+#   prism-rs-dnsmode core   核心接管，dnsmasq 上游指向 127.0.0.1#dns_port
+#   prism-rs-dnsmode show   看当前状态
+set -u
+CTL=/usr/libexec/prism-rs/prism-rs-ctl
+[ -f /etc/config/prism_rs ] || { echo "不是 Prism RS 环境"; exit 1; }
+
+show() {
+	echo "dns_hijack         $(uci -q get prism_rs.config.dns_hijack)"
+	echo "dns_port           $(uci -q get prism_rs.config.dns_port)"
+	echo "off_dns_upstream   $(uci -q get prism_rs.config.off_dns_upstream)"
+	echo "prism_rs.enabled   $(uci -q get prism_rs.config.enabled)"
+	echo "dnsmasq 上游       $(uci -q get dhcp.@dnsmasq[0].server)"
+	echo "dnsmasq noresolv   $(uci -q get dhcp.@dnsmasq[0].noresolv)"
+	if nft list chain inet prism dstnat >/dev/null 2>&1; then
+		echo "nft dstnat 53      $(nft list chain inet prism dstnat 2>/dev/null | grep -c 'dport 53') 条"
+	else
+		echo "nft dstnat 53      无（核心未运行）"
+	fi
+}
+
+case "${1:-show}" in
+	adh)
+		if [ -z "$(uci -q get prism_rs.config.off_dns_upstream)" ]; then
+			echo "先配置外部 DNS：uci set prism_rs.config.off_dns_upstream='<IP>' && uci commit prism_rs" >&2
+			exit 1
+		fi
+		uci set prism_rs.config.dns_hijack='0'
+		uci commit prism_rs
+		$CTL dns-sync >/dev/null 2>&1 || true
+		/etc/init.d/prism-rs reload >/dev/null 2>&1
+		i=0
+		while [ $i -lt 15 ]; do
+			[ -d /sys/class/net/"$(uci -q get prism_rs.config.tun_device || echo prism0)" ] && break
+			i=$((i+1)); sleep 1
+		done
+		sleep 2
+		$CTL fw-reload >/dev/null 2>&1 || true
+		echo "[ok] adh 模式：核心不接管 DNS，dnsmasq 上游 = $(uci -q get dhcp.@dnsmasq[0].server)"
+		;;
+	core)
+		uci set prism_rs.config.dns_hijack='1'
+		uci commit prism_rs
+		$CTL dns-sync >/dev/null 2>&1 || true
+		/etc/init.d/prism-rs reload >/dev/null 2>&1
+		i=0
+		while [ $i -lt 15 ]; do
+			[ -d /sys/class/net/"$(uci -q get prism_rs.config.tun_device || echo prism0)" ] && break
+			i=$((i+1)); sleep 1
+		done
+		sleep 2
+		$CTL fw-reload >/dev/null 2>&1 || true
+		echo "[ok] core 模式：dnsmasq 上游 = $(uci -q get dhcp.@dnsmasq[0].server)"
+		[ "$(uci -q get prism_rs.config.enabled)" = "1" ] || echo "[!!] prism_rs.config.enabled=0，核心没跑，接管不生效"
+		echo "[!!] 客户端网关也要指向本机，否则 198.18.x.x 无处可去"
+		;;
+	show) show ;;
+	*) echo "用法: $0 {adh|core|show}"; exit 1 ;;
+esac

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Return the LAN IP of the browser/client calling this CGI
+echo "Content-Type: application/json"
+echo "Cache-Control: no-store"
+echo ""
+ip="${REMOTE_ADDR:-}"
+case "$ip" in
+	''|*[!0-9.]*|*..*|.*|*.) ip="" ;;
+esac
+printf '{"ip":"%s"}\n' "$ip"

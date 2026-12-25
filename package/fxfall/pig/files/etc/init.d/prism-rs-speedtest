@@ -1,0 +1,52 @@
+#!/bin/sh /etc/rc.common
+# Prism RS —— 自动测速定时任务（r24）
+# 读 uci：prism_rs.speedtest.speedtest_enabled / speedtest_interval_h / follow_lite
+# 在 /etc/crontabs/root 里维护一行带 #prism-speedtest / #prism-follow-lite 标记的任务。
+# 「自动跟进 lite」开启时（follow_lite=1）始终每小时拉起跟随任务，任务内部会先定时主动拉取 lite 结果。
+
+START=95
+
+CRONFILE=/etc/crontabs/root
+TAG="#prism-speedtest"
+TAGF="#prism-follow-lite"
+
+write_cron() {
+	local en iv fl
+	uci -q get prism_rs.speedtest.speedtest_enabled >/dev/null 2>&1 || return 0
+	en=$(uci -q get prism_rs.speedtest.speedtest_enabled)
+	iv=$(uci -q get prism_rs.speedtest.speedtest_interval_h)
+	case "$iv" in ''|*[!0-9]*) iv=12 ;; esac
+	fl=$(uci -q get prism_rs.speedtest.follow_lite)
+	case "${fl:-}" in 0) fl=0 ;; *) fl=1 ;; esac
+
+	mkdir -p /etc/crontabs
+	touch "$CRONFILE"
+	grep -v -e "$TAG" -e "$TAGF" "$CRONFILE" > "$CRONFILE.tmp" 2>/dev/null
+	mv "$CRONFILE.tmp" "$CRONFILE"
+
+	if [ "$fl" = "1" ]; then
+		# 跟进 lite：每小时先主动拉取一次 lite 最新结果；开启定时自动测试时按结果重排组，停推超时才自己测
+		echo "5 * * * * /usr/libexec/prism-rs/prism-rs-follow-lite >/dev/null 2>&1 $TAGF" >> "$CRONFILE"
+	elif [ "$en" = "1" ] && [ "$iv" -gt 0 ]; then
+		echo "0 */$iv * * * PRISM_SPEEDTEST_AUTOGROUP=1 /usr/libexec/prism-rs/prism-rs-speedtest run-all >/dev/null 2>&1 $TAG" >> "$CRONFILE"
+	fi
+	chmod 600 "$CRONFILE"
+	/etc/init.d/cron restart >/dev/null 2>&1 || true
+}
+
+remove_cron() {
+	[ -f "$CRONFILE" ] || return 0
+	mkdir -p /etc/crontabs
+	grep -v -e "$TAG" -e "$TAGF" "$CRONFILE" > "$CRONFILE.tmp" 2>/dev/null || : > "$CRONFILE.tmp"
+	if cmp -s "$CRONFILE.tmp" "$CRONFILE"; then
+		rm -f "$CRONFILE.tmp"
+		return 0
+	fi
+	mv "$CRONFILE.tmp" "$CRONFILE"
+	chmod 600 "$CRONFILE"
+	/etc/init.d/cron reload >/dev/null 2>&1 || /etc/init.d/cron restart >/dev/null 2>&1 || true
+}
+
+start() { write_cron; }
+stop() { remove_cron; }
+reload() { write_cron; }

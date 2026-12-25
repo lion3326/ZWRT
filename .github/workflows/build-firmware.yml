@@ -1,4 +1,4 @@
-name: Build ZWRT Firmware (F7005MV3 + SG350H)
+name: Build ZWRT Firmware (F7005MV3 + G7615AV5 + SG350H)
 
 on:
   push:
@@ -7,6 +7,7 @@ on:
     paths:
       - '.github/workflows/build-firmware.yml'
       - 'feeds.conf.default'
+      - 'package/fxfall/pig/**'
   workflow_dispatch:
 
 permissions:
@@ -27,6 +28,8 @@ jobs:
         include:
           - device: zte_f7005mv3
             slug: f7005mv3
+          - device: zte_g7615av5
+            slug: g7615av5
           - device: star_sg350h
             slug: sg350h
     steps:
@@ -72,7 +75,10 @@ jobs:
           CONFIG_PACKAGE_kmod-zte-fnoffload=y
           CONFIG_PACKAGE_kmod-npu-tun=y
           CONFIG_PACKAGE_zte-core=y
-          CONFIG_PACKAGE_luci-app-prism=y
+          CONFIG_PACKAGE_pig=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_ca-bundle=y
+          CONFIG_PACKAGE_luci-app-prism=n
           CONFIG_PACKAGE_luci-app-passwall=n
           CONFIG_PACKAGE_luci-app-passwall2=n
           CONFIG_PACKAGE_qmodem=y
@@ -87,7 +93,8 @@ jobs:
           echo '=== Initramfs options ==='
           grep -E '^CONFIG_TARGET_ROOTFS_INITRAMFS' .config || true
           echo '=== NPU & Prism options ==='
-          grep -E '^CONFIG_PACKAGE_(kmod-zte-npu|kmod-zte-fnoffload|kmod-npu-tun|zte-core|luci-app-prism)=' .config
+          grep -E '^CONFIG_PACKAGE_(kmod-zte-npu|kmod-zte-fnoffload|kmod-npu-tun|zte-core|pig|curl|ca-bundle|luci-app-prism)=' .config
+          grep -E '^# CONFIG_PACKAGE_luci-app-prism is not set$' .config || true
           echo '=== QModem options ==='
           grep -E '^CONFIG_PACKAGE_(qmodem|luci-app-qmodem-next|luci-app-qmodem-monitor|luci-app-qmodem-uplink|luci-app-qmodem-ttlfw4|qmodem-smsd|sms-forwarder-next)=' .config
           echo '=== passwall options (must be n) ==='
@@ -95,12 +102,13 @@ jobs:
           COUNT=$(grep -c '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y$' .config)
           test "$COUNT" -eq 1 || { echo "ERROR: expected exactly 1 device profile, got $COUNT"; exit 1; }
           grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y$" .config || { echo "ERROR: device ${DEVICE} not selected"; exit 1; }
-          grep -q '^CONFIG_PACKAGE_luci-app-prism=y$' .config || { echo 'ERROR: luci-app-prism not selected'; exit 1; }
+          grep -q '^CONFIG_PACKAGE_pig=y$' .config || { echo 'ERROR: pig (Prism-RS-WZFX 2.0.0-r108) not selected'; exit 1; }
+          if grep -qE '^CONFIG_PACKAGE_luci-app-prism=y$' .config; then echo 'ERROR: legacy luci-app-prism must be disabled'; exit 1; fi
           grep -q '^CONFIG_PACKAGE_kmod-zte-npu=y$' .config || { echo 'ERROR: kmod-zte-npu not selected'; exit 1; }
           grep -q '^CONFIG_PACKAGE_qmodem=y$' .config || { echo 'ERROR: qmodem not selected'; exit 1; }
           grep -q '^CONFIG_PACKAGE_luci-app-qmodem-next=y$' .config || { echo 'ERROR: luci-app-qmodem-next not selected'; exit 1; }
           if grep -qE '^CONFIG_PACKAGE_luci-app-passwall2?=y$' .config; then echo 'ERROR: passwall must be disabled'; exit 1; fi
-          echo "OK: device=${DEVICE}, prism, NPU, QModem confirmed, passwall disabled"
+          echo "OK: device=${DEVICE}, Prism-RS-WZFX (pig 2.0.0-r108), NPU, QModem confirmed, legacy prism & passwall disabled"
 
       - name: Download source packages
         run: |
@@ -158,11 +166,11 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
         run: |
           TAG=zwrt-firmware-auto
-          NOTES="Auto-built from commit $COMMIT_SHA. Includes luci-app-prism, pinned ZTE NPU packages and QModem suite (core + next UI + monitor + uplink + ttlfw4); luci-app-passwall explicitly disabled. Devices: ZTE ZXHN F7005MV3 and STAR SG350H."
-          TITLE='ZWRT firmware: F7005MV3 + SG350H (Prism + NPU + QModem, no passwall)'
+          NOTES="Auto-built from commit $COMMIT_SHA. Includes Prism-RS-WZFX 2.0.0-r108 (pig, replacing legacy luci-app-prism), pinned ZTE NPU packages and QModem suite (core + next UI + monitor + uplink + ttlfw4); luci-app-passwall explicitly disabled. Devices: ZTE ZXHN F7005MV3, ZTE ZXHN G7615AV5 and STAR SG350H."
+          TITLE='ZWRT firmware: F7005MV3 + G7615AV5 + SG350H (Prism-RS-WZFX 2.0.0-r108 + NPU + QModem, no passwall)'
           echo '=== Collected artifacts ==='
           ls -lh artifacts/
-          test "$(ls -1 artifacts | wc -l)" -ge 4 || { echo 'ERROR: expected 4 firmware images (2 devices x 2 files)'; exit 1; }
+          test "$(ls -1 artifacts | wc -l)" -ge 6 || { echo 'ERROR: expected 6 firmware images (3 devices x 2 files)'; exit 1; }
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --target "$COMMIT_SHA" --title "$TITLE" --notes "$NOTES"
           else

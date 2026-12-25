@@ -1,0 +1,281 @@
+#!/bin/sh
+# Prism RS core scheduling auto speedtest
+# Tests unbound + each CPU core by restarting prism-rs and downloading through mixed-port.
+set -u
+
+LOCK=/tmp/prism-core-sched-speedtest.lock
+STATUS=/tmp/prism-core-sched-speedtest.status
+RESULTS=/tmp/prism-core-sched-speedtest.results
+LOG=/tmp/prism-core-sched-speedtest.log
+VALFILE=/tmp/prism-core-sched-vals.$$
+
+mkdir -p /etc/prism-rs/core-sched 2>/dev/null || true
+
+log() {
+	printf '%s %s\n' "$(date '+%H:%M:%S')" "$*" >> "$LOG"
+}
+
+if ! mkdir "$LOCK" 2>/dev/null; then
+	oldpid="$(cat "$LOCK/pid" 2>/dev/null)"
+	if [ -n "${oldpid:-}" ] && [ -d "/proc/$oldpid" ]; then
+		log "already running pid=$oldpid"
+		exit 0
+	fi
+	rm -rf "$LOCK"
+	mkdir "$LOCK" 2>/dev/null || { log "lock busy"; exit 0; }
+fi
+echo $$ > "$LOCK/pid"
+cleanup() { rm -rf "$LOCK" "$VALFILE"; }
+trap cleanup EXIT INT TERM HUP
+
+: > "$LOG"
+: > "$RESULTS"
+
+CPU_COUNT="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)"
+case "$CPU_COUNT" in ''|*[!0-9]*) CPU_COUNT=1 ;; esac
+MIXED_PORT="$(uci -q get prism_rs.config.mixed_port)"
+[ -n "${MIXED_PORT:-}" ] || MIXED_PORT=7890
+TEST_URL="$(uci -q get prism_rs.speedtest.speedtest_url 2>/dev/null | tr ' ' '\n' | grep -v '^$' | head -n 1)"
+[ -n "${TEST_URL:-}" ] || TEST_URL='https://speed.cloudflare.com/__down?bytes='
+case "$TEST_URL" in
+	*=) DOWN_URL="${TEST_URL}4194304"; WARM_URL="${TEST_URL}1048576" ;;
+	*) DOWN_URL="$TEST_URL"; WARM_URL="$TEST_URL" ;;
+esac
+TEST_BYTES=4194304
+TEST_ROUNDS=3
+TEST_MAX_TIME=10
+
+ORIG_ENABLED="$(uci -q get prism_rs.config.core_sched_enabled)"
+ORIG_CPUS="$(uci -q get prism_rs.config.core_sched_cpus)"
+ORIG_HAS_ENABLED=0
+ORIG_HAS_CPUS=0
+uci -q get prism_rs.config.core_sched_enabled >/dev/null 2>&1 && ORIG_HAS_ENABLED=1
+uci -q get prism_rs.config.core_sched_cpus >/dev/null 2>&1 && ORIG_HAS_CPUS=1
+CTRL_PORT="$(uci -q get prism_rs.config.ctrl_port)"
+[ -n "${CTRL_PORT:-}" ] || CTRL_PORT=9090
+
+resolve_group_node() {
+	grp="$1"; depth=0
+	while [ "$depth" -lt 6 ]; do
+		enc="$(printf '%s' "$grp" | jq -sRr @uri 2>/dev/null)"
+		[ -n "$enc" ] || return 1
+		data="$(curl -s --max-time 4 "http://127.0.0.1:$CTRL_PORT/proxies/$enc" 2>/dev/null)"
+		typ="$(printf '%s' "$data" | jq -r '.type // empty' 2>/dev/null)"
+		now="$(printf '%s' "$data" | jq -r '.now // empty' 2>/dev/null)"
+		case "$typ" in
+			Selector|URLTest|Fallback|LoadBalance)
+				[ -n "$now" ] || return 1
+				grp="$now"; depth=$((depth + 1))
+				;;
+			"") return 1 ;;
+			*) printf '%s' "$grp"; return 0 ;;
+		esac
+	done
+	return 1
+}
+
+set_group_node() {
+	[ -n "$PIN_GROUP" ] && [ -n "$1" ] || return 0
+	enc_g="$(printf '%s' "$PIN_GROUP" | jq -sRr @uri 2>/dev/null)"
+	[ -n "$enc_g" ] || return 1
+	payload="$(jq -n --arg n "$1" '{name:$n}' 2>/dev/null)"
+	[ -n "$payload" ] || return 1
+	i=0
+	while [ "$i" -lt 6 ]; do
+		curl -s --max-time 4 -X PUT -H 'Content-Type: application/json' --data "$payload" \
+			"http://127.0.0.1:$CTRL_PORT/proxies/$enc_g" >/dev/null 2>&1 || true
+		cur="$(curl -s --max-time 4 "http://127.0.0.1:$CTRL_PORT/proxies/$enc_g" 2>/dev/null | jq -r '.now // empty' 2>/dev/null)"
+		[ "$cur" = "$1" ] && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+PIN_GROUP=""; PIN_NODE=""; PIN_ORIG=""
+if which jq >/dev/null 2>&1 && [ -r /var/run/prism-rs/config.yaml ]; then
+	PIN_GROUP="$(sed -n 's/.*MATCH,//p' /var/run/prism-rs/config.yaml 2>/dev/null | tail -n 1 | sed "s/['\"]//g" | tr -d '\r' | sed 's/[[:space:]]*$//')"
+	if [ -n "$PIN_GROUP" ]; then
+		enc_pg="$(printf '%s' "$PIN_GROUP" | jq -sRr @uri 2>/dev/null)"
+		PIN_ORIG="$(curl -s --max-time 4 "http://127.0.0.1:$CTRL_PORT/proxies/$enc_pg" 2>/dev/null | jq -r '.now // empty' 2>/dev/null)"
+		PIN_NODE="$(resolve_group_node "$PIN_GROUP" || true)"
+	fi
+fi
+
+TOTAL=$((CPU_COUNT + 1))
+DONE=0
+CURRENT=""
+CURRENT_LABEL=""
+WINNER=""
+WINNER_LABEL=""
+WINNER_ENABLED=""
+WINNER_CPUS=""
+WINNER_MBPS=""
+ERROR=""
+
+write_status() {
+	tmp="$STATUS.tmp"
+	{
+		printf 'state=%s\n' "$1"
+		printf 'running=%s\n' "$2"
+		printf 'pid=%s\n' "$$"
+		printf 'done=%s\n' "$DONE"
+		printf 'total=%s\n' "$TOTAL"
+		printf 'current=%s\n' "$CURRENT"
+		printf 'current_label=%s\n' "$CURRENT_LABEL"
+		printf 'winner=%s\n' "$WINNER"
+		printf 'winner_label=%s\n' "$WINNER_LABEL"
+		printf 'winner_enabled=%s\n' "$WINNER_ENABLED"
+		printf 'winner_cpus=%s\n' "$WINNER_CPUS"
+		printf 'winner_mbps=%s\n' "$WINNER_MBPS"
+		printf 'error=%s\n' "$ERROR"
+	} > "$tmp"
+	mv -f "$tmp" "$STATUS"
+}
+
+apply_candidate() {
+	en="$1"; cps="$2"
+	if [ "$en" = "1" ]; then
+		uci set prism_rs.config.core_sched_enabled='1'
+		uci set prism_rs.config.core_sched_cpus="$cps"
+	else
+		uci set prism_rs.config.core_sched_enabled='0'
+		uci -q delete prism_rs.config.core_sched_cpus
+	fi
+	uci commit prism_rs
+	/etc/init.d/prism-rs restart >/dev/null 2>&1 || true
+}
+
+wait_core() {
+	i=0
+	while [ "$i" -lt 30 ]; do
+		if (pidof concord >/dev/null 2>&1 || pidof mihomo >/dev/null 2>&1) && \
+		   netstat -lnt 2>/dev/null | grep -q ":$MIXED_PORT "; then
+			sleep 1
+			return 0
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+restore_orig() {
+	if [ "$ORIG_HAS_ENABLED" = "1" ]; then
+		uci set prism_rs.config.core_sched_enabled="$ORIG_ENABLED"
+	else
+		uci -q delete prism_rs.config.core_sched_enabled
+	fi
+	if [ "$ORIG_HAS_CPUS" = "1" ]; then
+		uci set prism_rs.config.core_sched_cpus="$ORIG_CPUS"
+	else
+		uci -q delete prism_rs.config.core_sched_cpus
+	fi
+	uci commit prism_rs
+	/etc/init.d/prism-rs restart >/dev/null 2>&1 || true
+	wait_core || true
+}
+
+calc_mbps() {
+	awk -v s="$1" 'BEGIN {
+		split(s, a, " ");
+		code = a[1] + 0; st = a[2] + 0; tt = a[3] + 0; sz = a[4] + 0;
+		body = tt - st;
+		if (body <= 0) body = tt;
+		if ((code == 200 || code == 206 || sz > 1048576) && sz > 0 && body > 0)
+			printf "%.1f", sz * 8 / body / 1000000;
+		else
+			print "0";
+	}'
+}
+
+run_candidate() {
+	key="$1"; label="$2"; en="$3"; cps="$4"
+	res_cps="$cps"; [ -n "$res_cps" ] || res_cps="-"
+	CURRENT="$key"
+	CURRENT_LABEL="$label"
+	write_status running 1
+	log "testing $label (enabled=$en cpus=$cps)"
+	apply_candidate "$en" "$cps"
+	if ! wait_core; then
+		ERROR="核心未就绪：$label"
+		printf '%s\t%s\t%s\t0\t0\n' "$label" "$en" "$res_cps" >> "$RESULTS"
+		DONE=$((DONE + 1))
+		write_status running 1
+		return 1
+	fi
+	if [ -n "$PIN_GROUP" ] && [ -n "$PIN_NODE" ]; then
+		if set_group_node "$PIN_NODE"; then
+			log "  pinned node=$PIN_NODE (group=$PIN_GROUP)"
+		else
+			log "  WARN pin failed node=$PIN_NODE (group=$PIN_GROUP)"
+		fi
+		sleep 1
+	fi
+	log "  $label warmup (node=$PIN_NODE)"
+	curl -s -o /dev/null --max-time 8 -x "http://127.0.0.1:$MIXED_PORT" \
+		-H "Range: bytes=0-1048575" "$WARM_URL" 2>/dev/null || true
+	: > "$VALFILE"
+	round=1
+	while [ "$round" -le "$TEST_ROUNDS" ]; do
+		raw="$(curl -s -o /dev/null --max-time "$TEST_MAX_TIME" -x "http://127.0.0.1:$MIXED_PORT" \
+			-H "Range: bytes=0-$((TEST_BYTES - 1))" \
+			-w '%{http_code} %{time_starttransfer} %{time_total} %{size_download}' "$DOWN_URL" 2>/dev/null || true)"
+		mb="$(calc_mbps "$raw")"
+		log "  $label round $round: $raw -> $mb Mbps"
+		if awk -v v="$mb" 'BEGIN { exit !(v + 0 > 0) }'; then
+			printf '%s\n' "$mb" >> "$VALFILE"
+		fi
+		round=$((round + 1))
+	done
+	best_r="$(sort -n "$VALFILE" 2>/dev/null | awk '{ a[NR] = $1 + 0 } END { if (NR == 0) print 0; else if (NR % 2 == 1) printf "%.1f", a[(NR + 1) / 2]; else printf "%.1f", (a[NR / 2] + a[NR / 2 + 1]) / 2 }')"
+	if awk -v v="$best_r" 'BEGIN { exit !(v + 0 > 0) }'; then
+		printf '%s\t%s\t%s\t%s\t1\n' "$label" "$en" "$res_cps" "$best_r" >> "$RESULTS"
+		if [ -z "$WINNER" ] || awk -v v="$best_r" -v w="$WINNER_MBPS" 'BEGIN { exit !(v + 0 > w + 0) }'; then
+			WINNER="$key"; WINNER_LABEL="$label"; WINNER_ENABLED="$en"; WINNER_CPUS="$cps"; WINNER_MBPS="$best_r"
+		fi
+	else
+		ERROR="测速失败：$label"
+		printf '%s\t%s\t%s\t0\t0\n' "$label" "$en" "$res_cps" >> "$RESULTS"
+	fi
+	DONE=$((DONE + 1))
+	write_status running 1
+	return 0
+}
+
+log "start: cpus=$CPU_COUNT port=$MIXED_PORT url=$DOWN_URL bytes=$TEST_BYTES rounds=$TEST_ROUNDS"
+write_status running 1
+
+run_candidate "none" "默认调度（不绑核）" "0" ""
+c=0
+while [ "$c" -lt "$CPU_COUNT" ]; do
+	run_candidate "cpu$c" "CPU$c" "1" "$c"
+	c=$((c + 1))
+done
+
+if [ -n "$WINNER" ]; then
+	log "winner=$WINNER_LABEL ($WINNER_MBPS Mbps)"
+	if [ "$WINNER" = "none" ]; then
+		apply_candidate "0" ""
+	else
+		apply_candidate "1" "$WINNER_CPUS"
+	fi
+	if ! wait_core; then
+		ERROR="已应用最优方案，但核心未就绪"
+		write_status error 0
+		log "$ERROR"
+		exit 1
+	fi
+	if [ -n "$PIN_GROUP" ] && [ -n "$PIN_ORIG" ]; then
+		set_group_node "$PIN_ORIG"
+		sleep 1
+	fi
+	log "applied winner $WINNER_LABEL"
+	write_status done 0
+else
+	[ -n "$ERROR" ] || ERROR="所有候选均测速失败"
+	log "no valid result: $ERROR; restoring original config"
+	restore_orig
+	write_status error 0
+fi
+exit 0

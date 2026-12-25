@@ -1,0 +1,118 @@
+#!/bin/sh
+# Concord <-> luci-app-prism 兼容壳
+#
+# 安装到 /etc/prism-rs/core/mihomo（覆盖或替代原 mihomo 二进制），
+# 真正的 concord 放在 /etc/prism-rs/core/concord。
+#
+# 作用：把 prism 使用的 mihomo 命令行契约翻译成 concord 的契约。
+#   prism:   core -d <runtime> -f <runtime>/config.yaml     (无子命令)
+#   concord: core run -d <runtime> -f <runtime>/config.yaml
+#   prism:   core -v | grep '^(Mihomo|Clash)'               (版本探测)
+#   concord: 没有 -v，首参不是 run/-t 会被当成 IPC socket 地址并读 stdin
+#   prism:   core -t -d <dir> -f <dir>/config.yaml           (配置校验)
+#   concord: core -t -c <file>，且 -t 不接受 -d
+#
+# 用 exec 收尾，进程号/命令行保持不变，prism-ctl 里
+# pgrep -f "[-][d] /var/run/prism [-][f] /var/run/prism/config.yaml"
+# 依然能命中。
+
+REAL="${CONCORD_BIN:-/etc/prism-rs/core/concord}"
+VER_FILE="${CONCORD_VERSION_FILE:-/etc/prism-rs/core/concord.version}"
+
+# BoringSSL 的 C++ 部分会让 concord 依赖 libstdc++.so.6 / libgcc_s.so.1，
+# 而 ZWRT 原厂固件不带。随包把 musl 版运行库放在 lib/ 下，这里用
+# LD_LIBRARY_PATH 指过去（musl 的 ld.so 同样认这个变量）。
+CONCORD_LIB="${CONCORD_LIB:-/etc/prism-rs/core/lib}"
+if [ -d "$CONCORD_LIB" ]; then
+	LD_LIBRARY_PATH="$CONCORD_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+	export LD_LIBRARY_PATH
+fi
+
+# TLS1.3 套件顺序开关。
+# ZX279133 是 Cortex-A53，没有 AES 指令，软件 AES-GCM 只有 ~35MB/s，
+# 而 ChaCha20-Poly1305 能到 ~215MB/s。建一个空的
+#   /etc/prism-rs/core/chacha-on
+# 就打开 CONCORD_TLS13_CHACHA=1：concord 会把 ChaCha20 排到 TLS1.3 首位，
+# 并让「带 client-fingerprint 但非 REALITY」的节点改用 rustls hello
+# （REALITY 节点完全不受影响）。删掉该文件并重启服务即恢复。
+CHACHA_FLAG="${CONCORD_CHACHA_FLAG:-/etc/prism-rs/core/chacha-on}"
+if [ -z "${CONCORD_TLS13_CHACHA:-}" ] && [ -f "$CHACHA_FLAG" ]; then
+	CONCORD_TLS13_CHACHA=1
+	export CONCORD_TLS13_CHACHA
+fi
+
+# ZX279133 SEC 硬件 AES-GCM 开关。
+# 只有「路由器自己终止 TLS 且协商到 AES-GCM」时才有用：
+#   - REALITY + xtls-rprx-vision 节点在握手后直通记录，路由器不解密，用不上；
+#   - 带 client-fingerprint 的 WS 节点走 ChaCha20，设备只支持 AES-GCM，用不上；
+#   - HY2 走 QUIC 逐包 AEAD，也不在这条栈上。
+# 默认开启（设备在就自动用）。建一个空的
+#   /etc/prism-rs/core/zxsec-off
+# 就 export CONCORD_ZXSEC=0，回退 aws-lc 软件 AES。删掉该文件并重启服务即恢复。
+ZXSEC_FLAG="${CONCORD_ZXSEC_FLAG:-/etc/prism-rs/core/zxsec-off}"
+if [ -z "${CONCORD_ZXSEC:-}" ] && [ -f "$ZXSEC_FLAG" ]; then
+	CONCORD_ZXSEC=0
+	export CONCORD_ZXSEC
+fi
+
+if [ ! -x "$REAL" ]; then
+	echo "prism: concord binary not found or not executable: $REAL" >&2
+	exit 127
+fi
+
+case "$1" in
+	-v|--version|-version)
+		v="$(cat "$VER_FILE" 2>/dev/null)"
+		[ -n "$v" ] || v="0.1.0"
+		# 对齐作者的 mihomo-zte 输出格式：
+		#   Mihomo Meta %s %s %s with %s %s   (版本 系统 架构 go 标签)
+		# prism 用 awk '{print $3}' 取版本号，所以第 3 段必须是版本
+		echo "Mihomo Meta v${v} linux arm64 with concord"
+		exit 0
+		;;
+	-t)
+		# 丢掉 mihomo 才有的 -d，只留 -c
+		shift
+		cfg=""
+		while [ $# -gt 0 ]; do
+			case "$1" in
+				-f|-c|--config) cfg="$2"; shift 2 ;;
+				-h|--help) exec "$REAL" -t --help ;;
+				*) shift ;;
+			esac
+		done
+		[ -n "$cfg" ] || { echo "prism: -t needs a profile" >&2; exit 1; }
+		# concord -t 的 home 固定为 $HOME/.config/concord，看不到 test_dir 里的
+		# geodata；只影响提示信息，不影响语法校验结果。
+		exec "$REAL" -t -c "$cfg"
+		;;
+	run)
+		shift
+		exec "$REAL" run "$@"
+		;;
+	*)
+		# 正常启动：prism 传 -d <runtime> -f <runtime>/config.yaml
+		#
+		# 面板：mihomo 把 external-ui 当相对 -d 目录的名字，自己拼绝对路径托管；
+		# concord 不读该键，只认 CONCORD_UI_DIR。这里从命令行还原 -d（没有就用
+		# -f 的目录），拼出 <dir>/ui 交给它。
+		ui_home=""
+		ui_cfg=""
+		prev=""
+		for arg in "$@"; do
+			case "$prev" in
+				-d|--directory) ui_home="$arg" ;;
+				-f|--config) ui_cfg="$arg" ;;
+			esac
+			prev="$arg"
+		done
+		if [ -z "$ui_home" ] && [ -n "$ui_cfg" ]; then
+			ui_home="$(dirname "$ui_cfg")"
+		fi
+		if [ -n "$ui_home" ] && [ -d "$ui_home/ui" ]; then
+			CONCORD_UI_DIR="$ui_home/ui"
+			export CONCORD_UI_DIR
+		fi
+		exec "$REAL" run "$@"
+		;;
+esac

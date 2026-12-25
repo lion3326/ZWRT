@@ -1,0 +1,46 @@
+#!/bin/sh
+# Prism RS 测速结果上传端点（uhttpd CGI，装在旁路由 /www/cgi-bin/prism-rs-upload）
+# 鉴权：?tok=< /etc/prism-rs/push.token >（uhttpd 不透传自定义头，令牌必须放查询串）
+# 请求：POST ?sub=<订阅>&tok=<令牌>，请求体 = Prism RS 8 列 TSV
+# 响应：JSON，由 /usr/libexec/prism-rs/prism-rs-import-tsv 校验、写入、重标备注并重应用优选组
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -u
+TOKF=/etc/prism-rs/push.token
+IMPORTER=/usr/libexec/prism-rs/prism-rs-import-tsv
+MAX=2097152
+
+hdr() { printf 'Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n\r\n'; }
+fail() { hdr; printf '{"ok":false,"error":"%s"}\n' "$1"; exit 0; }
+
+tok=$(cat "$TOKF" 2>/dev/null | tr -d '\r\n')
+[ -n "${tok:-}" ] || fail "缺少推送令牌（检查 /etc/prism-rs/push.token）"
+case "${REMOTE_ADDR:-}" in ''|*[!0-9.]*) fail "remote" ;; esac
+
+qs=${QUERY_STRING:-}
+qval() { printf '%s' "$qs" | tr '&' '\n' | sed -n "s/^$1=//p" | head -1; }
+req_tok=$(qval tok)
+[ -n "${req_tok:-}" ] || req_tok=${HTTP_X_PRISM_TOKEN:-}
+[ "$req_tok" = "$tok" ] || fail "令牌错误"
+[ "${REQUEST_METHOD:-}" = "POST" ] || fail "只支持 POST"
+
+sub=$(qval sub)
+[ -n "${sub:-}" ] || sub=VwEI
+case "$sub" in
+	*[!A-Za-z0-9_-]*) fail "订阅名不合法（仅限字母、数字、下划线、横线）" ;;
+esac
+[ "${#sub}" -le 32 ] || fail "订阅名最长 32 个字符"
+[ -x "$IMPORTER" ] || fail "缺少导入器 $IMPORTER"
+
+tmp="/tmp/prism-rs-upload-cgi.$$"
+head -c $((MAX + 1)) > "$tmp" 2>/dev/null || { rm -f "$tmp"; fail "读取上传内容失败"; }
+sz=$(wc -c < "$tmp" 2>/dev/null | tr -d ' \t\r\n')
+case "${sz:-0}" in ''|*[!0-9]*) sz=0 ;; esac
+if [ "$sz" -le 0 ]; then rm -f "$tmp"; fail "上传内容为空"; fi
+if [ "$sz" -gt "$MAX" ]; then rm -f "$tmp"; fail "文件太大（上限 2MB）"; fi
+
+hdr
+"$IMPORTER" "$sub" "$tmp"
+rc=$?
+rm -f "$tmp"
+exit $rc

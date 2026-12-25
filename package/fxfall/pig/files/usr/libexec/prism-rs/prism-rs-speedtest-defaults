@@ -1,0 +1,96 @@
+#!/bin/sh
+# 幂等补齐测速 / 优选规则配置（r39：+ 节点筛选 包含/排除（提示写在输入框下面））
+CFG=/etc/config/prism_rs
+
+add_sub() {
+	local name="$1" url="$2" mode="$3" budget="$4"
+	uci -q get "prism_rs.$name" >/dev/null 2>&1 && return 0
+	local id
+	id=$(uci add prism_rs speedtest_sub)
+	uci rename "prism_rs.$id" "$name"
+	uci set "prism_rs.$name.name=$name"
+	uci set "prism_rs.$name.enabled=0"
+	uci set "prism_rs.$name.mode=$mode"
+	uci set "prism_rs.$name.budget_val=$budget"
+	uci set "prism_rs.$name.budget_unit=mb"
+	uci set "prism_rs.$name.node_cap_val=8"
+	uci set "prism_rs.$name.node_cap_unit=mb"
+	uci set "prism_rs.$name.node_min_kb=256"
+	uci set "prism_rs.$name.budget_ratio=70"
+	uci set "prism_rs.$name.budget_auto=0"
+	uci set "prism_rs.$name.pick_n=5"
+	uci set "prism_rs.$name.pick_key=latency"
+	# 包含留空 = 不启用；uci 里不存在这个键时前端读到的就是空
+	uci set "prism_rs.$name.filter_exclude=剩余流量,套餐,到期,过期,官网,公告,订阅,客服,重置,邀请,群组,节点异常,有效期"
+	uci set "prism_rs.$name.url=$url"
+}
+
+uci -q get prism_rs.speedtest >/dev/null 2>&1 || {
+	id=$(uci add prism_rs speedtest)
+	uci rename "prism_rs.$id" speedtest
+	uci set prism_rs.speedtest.speedtest_enabled='0'
+	uci set prism_rs.speedtest.speedtest_interval_h='12'
+	uci set prism_rs.speedtest.speedtest_timeout='8'
+	uci set prism_rs.speedtest.speedtest_url='https://speed.cloudflare.com/__down?bytes='
+	uci set prism_rs.speedtest.speedtest_upload_url='https://speed.cloudflare.com/__up'
+	uci set prism_rs.speedtest.speedtest_latency_url='http://google.com/generate_204'
+	uci set prism_rs.speedtest.speedtest_lat_samples='3'
+}
+
+# 三个端点：缺就补默认（已有值，不管单值还是列表，都保留）
+uci -q get prism_rs.speedtest.speedtest_url >/dev/null 2>&1 || \
+	uci set prism_rs.speedtest.speedtest_url='https://speed.cloudflare.com/__down?bytes='
+uci -q get prism_rs.speedtest.speedtest_upload_url >/dev/null 2>&1 || \
+	uci set prism_rs.speedtest.speedtest_upload_url='https://speed.cloudflare.com/__up'
+uci -q get prism_rs.speedtest.speedtest_latency_url >/dev/null 2>&1 || \
+	uci set prism_rs.speedtest.speedtest_latency_url='http://google.com/generate_204'
+uci -q get prism_rs.speedtest.speedtest_lat_samples >/dev/null 2>&1 || \
+	uci set prism_rs.speedtest.speedtest_lat_samples='3'
+# 跳过低速节点（0=关）；低于阈值的节点下一轮不再测速
+uci -q get prism_rs.speedtest.skip_enabled >/dev/null 2>&1 || \
+	uci set prism_rs.speedtest.skip_enabled='0'
+uci -q get prism_rs.speedtest.skip_val >/dev/null 2>&1 || \
+	uci set prism_rs.speedtest.skip_val='100'
+uci -q get prism_rs.speedtest.skip_unit >/dev/null 2>&1 || \
+	uci set prism_rs.speedtest.skip_unit='kb'
+uci -q get prism_rs.speedtest.skip_sec >/dev/null 2>&1 || \
+uci set prism_rs.speedtest.skip_sec='5'
+# 延迟预筛：先并发测延迟，只给靠前节点跑下载
+uci -q get prism_rs.speedtest.prescreen >/dev/null 2>&1 || \
+	uci set prism_rs.speedtest.prescreen='0'
+uci -q get prism_rs.speedtest.prescreen_mult >/dev/null 2>&1 || \
+	uci set prism_rs.speedtest.prescreen_mult='2'
+uci -q get prism_rs.speedtest.prescreen_min >/dev/null 2>&1 || \
+	uci set prism_rs.speedtest.prescreen_min='8'
+
+# 分享版：不预置任何订阅（各人装好后在「优选」页自己加）
+
+# 老配置（budget_mb / node_cap_mb）迁移成 数值+单位
+for sec in $(uci show prism_rs 2>/dev/null | sed -n "s/^prism_rs\.\([^.]*\)=speedtest_sub$/\1/p"); do
+	if ! uci -q get "prism_rs.$sec.budget_val" >/dev/null 2>&1; then
+		v=$(uci -q get "prism_rs.$sec.budget_mb"); [ -n "${v:-}" ] || v=20
+		uci set "prism_rs.$sec.budget_val=$v"
+		uci set "prism_rs.$sec.budget_unit=mb"
+		uci del "prism_rs.$sec.budget_mb" >/dev/null 2>&1 || true
+	fi
+	uci -q get "prism_rs.$sec.budget_ratio" >/dev/null 2>&1 || uci set "prism_rs.$sec.budget_ratio=70"
+	uci -q get "prism_rs.$sec.budget_auto" >/dev/null 2>&1 || uci set "prism_rs.$sec.budget_auto=0"
+	uci -q get "prism_rs.$sec.pick_n" >/dev/null 2>&1 || uci set "prism_rs.$sec.pick_n=5"
+	uci -q get "prism_rs.$sec.pick_key" >/dev/null 2>&1 || uci set "prism_rs.$sec.pick_key=latency"
+	uci -q get "prism_rs.$sec.filter_exclude" >/dev/null 2>&1 || uci set "prism_rs.$sec.filter_exclude=剩余流量,套餐,到期,过期,官网,公告,订阅,客服,重置,邀请,群组,节点异常,有效期"
+	if ! uci -q get "prism_rs.$sec.node_cap_val" >/dev/null 2>&1; then
+		v=$(uci -q get "prism_rs.$sec.node_cap_mb"); [ -n "${v:-}" ] || v=8
+		uci set "prism_rs.$sec.node_cap_val=$v"
+		uci set "prism_rs.$sec.node_cap_unit=mb"
+		uci del "prism_rs.$sec.node_cap_mb" >/dev/null 2>&1 || true
+	fi
+done
+
+uci -q get prism_rs.config.prefer_backend >/dev/null 2>&1 || uci set prism_rs.config.prefer_backend=''
+uci -q get prism_rs.config.prefer_remote >/dev/null 2>&1 || uci set prism_rs.config.prefer_remote=''
+uci -q get prism_rs.config.prefer_include >/dev/null 2>&1 || uci set prism_rs.config.prefer_include=''
+uci -q get prism_rs.config.prefer_exclude >/dev/null 2>&1 || uci set prism_rs.config.prefer_exclude=''
+uci -q get prism_rs.config.prefer_filename >/dev/null 2>&1 || uci set prism_rs.config.prefer_filename=''
+
+uci commit prism_rs
+exit 0

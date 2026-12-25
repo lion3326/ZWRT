@@ -1,0 +1,812 @@
+#!/bin/sh
+# Prism RS —— 节点优选 / 测速（r39）
+#
+# 相对 r28：
+#   - 测速地址/上传地址/延迟地址都支持多个（uci list），逐条试，取第一个可用的
+#   - 每轮预算与单节点上限改为「数值 + 单位（KB/MB/GB）」
+#
+# 相对 r35：
+#   - 结果改成「先写 .tsv.tmp，跑完再 mv」：中途被打断不会再留下半截表
+#   - 订阅里夹带的「剩余流量 / 套餐到期」这类信息条目会被过滤，不再当节点测
+#   - 延迟改成多采样：顺带得到丢包率与抖动，结果表多两列
+#   - budget_auto=1 时总预算自动 = 节点数 × 单节点上限
+#   - pick_n / pick_key：先按下载速率取前 N，再按延迟/速率/丢包/抖动排「优先使用」顺序
+#   - filter_include / filter_exclude：节点筛选。排除优先（默认滤掉「剩余流量 / 套餐到期」这类假节点），
+#     包含非空时只保留命中的节点（例如填「0.1倍 0.01倍」就只测这两种)
+# 一个订阅一条规则（uci: prism_rs.<section>，type=speedtest_sub）：
+#   url / mode(download|upload|both) / budget_val+budget_unit / node_cap_val+node_cap_unit / node_min_kb / enabled
+# 分配：每节点字节 = clamp(预算KB/节点数, node_min_kb, 上限KB)；both 模式 7:3 拆下载/上传。
+set -u
+
+CORE_DIR=/etc/prism-rs/core
+WORK=/tmp/prism-speedtest
+RESDIR=/etc/prism-rs/speedtest
+PORT=18099
+APIPORT=19099
+APISECRET=prismtest
+TPL_DIR=/etc/prism-rs/picktemplates
+
+log() { logger -t prism-speedtest "$*"; }
+
+# 暂停：面板写 $WORK/pause.<订阅名>，引擎在每个节点开测前等它消失
+# 1 订阅名 2 总数 3 已完成 4 开始时间
+pause_gate() {
+	[ -f "$WORK/pause.$1" ] || return 0
+	log "$1: 已暂停，等面板点「继续」（当前节点测完才停）"
+	while [ -f "$WORK/pause.$1" ]; do
+		printf 'total=%s\ndone=%s\nfinished=0\nstart=%s\nts=%s\npaused=1\n' \
+			"$2" "$3" "$4" "$(date +%s)" > "$RESDIR/$1.meta"
+		sleep 2
+	done
+	log "$1: 继续测速"
+}
+
+# 失败也要留一份 finished=1 的 meta，否则面板会一直停在「测速中」看不到原因
+fail_run() {
+	mkdir -p "$RESDIR"
+	printf 'total=0\ndone=0\nfinished=1\nstart=%s\nts=%s\npaused=0\nerror=%s\n' \
+	"$(date +%s)" "$(date +%s)" "$2" > "$RESDIR/$1.meta"
+	rm -rf "$WORK/run.$1.lock"
+	log "$1: $2"
+	return 1
+}
+
+uci_get() { uci -q get "prism_rs.$1" 2>/dev/null; }
+
+# 精选模板：返回模板文件路径；未选/文件不存在时返回 1
+tpl_file() {
+	local t
+	t="$(uci_get speedtest.speedtest_template)"
+	[ -n "${t:-}" ] || return 1
+	[ -s "$TPL_DIR/$t.tpl" ] || return 1
+	printf '%s' "$TPL_DIR/$t.tpl"
+}
+
+to_kb() {
+	awk -v v="$1" -v u="$2" 'BEGIN {
+		if (v == "") v = 0;
+		if (u == "kb") f = 1; else if (u == "gb") f = 1048576; else f = 1024;
+		printf "%d", v * f
+	}'
+}
+
+load_globals() {
+	rm -f "$WORK/urls_dl.txt" "$WORK/urls_ul.txt" "$WORK/urls_lat.txt"
+	mkdir -p "$WORK"
+	uci_get speedtest.speedtest_url | tr ' ' '\n' | grep -v '^$' > "$WORK/urls_dl.txt" 2>/dev/null || true
+	uci_get speedtest.speedtest_upload_url | tr ' ' '\n' | grep -v '^$' > "$WORK/urls_ul.txt" 2>/dev/null || true
+	uci_get speedtest.speedtest_latency_url | tr ' ' '\n' | grep -v '^$' > "$WORK/urls_lat.txt" 2>/dev/null || true
+	[ -s "$WORK/urls_dl.txt" ] || echo "https://speed.cloudflare.com/__down?bytes=" > "$WORK/urls_dl.txt"
+	[ -s "$WORK/urls_ul.txt" ] || echo "https://speed.cloudflare.com/__up" > "$WORK/urls_ul.txt"
+	[ -s "$WORK/urls_lat.txt" ] || echo "http://google.com/generate_204" > "$WORK/urls_lat.txt"
+	G_TIMEOUT=$(uci_get speedtest.speedtest_timeout)
+	[ -n "${G_TIMEOUT:-}" ] || G_TIMEOUT=8
+	G_LAT_SAMPLES=$(uci_get speedtest.speedtest_lat_samples)
+	case "${G_LAT_SAMPLES:-}" in ''|*[!0-9]*) G_LAT_SAMPLES=3 ;; esac
+	[ "$G_LAT_SAMPLES" -lt 1 ] && G_LAT_SAMPLES=1
+	[ "$G_LAT_SAMPLES" -gt 10 ] && G_LAT_SAMPLES=10
+	G_LOSS_HIGH=$(uci_get speedtest.loss_high)
+	case "${G_LOSS_HIGH:-}" in ''|*[!0-9]*) G_LOSS_HIGH=30 ;; esac
+	[ "$G_LOSS_HIGH" -lt 1 ] && G_LOSS_HIGH=1
+	[ "$G_LOSS_HIGH" -gt 100 ] && G_LOSS_HIGH=100
+}
+
+# ---- 延迟预筛（借鉴 v2rayNG 的做法：先并发测延迟，再只给前面几个跑下载）----
+# 用 mihomo 的 /group/T/delay 一次并发测完组内节点，204 请求几乎不耗流量；
+# 然后只让延迟靠前的 N 个节点进下载/上传阶段，其余只记延迟。
+# uci：prescreen 0|1 / prescreen_mult 倍数（默认 2×精选数）/ prescreen_min 触发节点数
+load_prescreen() {
+	PRESCREEN="$(uci_get speedtest.prescreen)"
+	[ -n "${PRESCREEN:-}" ] || PRESCREEN=0
+	PRESCREEN_MULT="$(uci_get speedtest.prescreen_mult)"
+	case "${PRESCREEN_MULT:-}" in ''|*[!0-9]*) PRESCREEN_MULT=2 ;; esac
+	[ "$PRESCREEN_MULT" -lt 1 ] && PRESCREEN_MULT=2
+	[ "$PRESCREEN_MULT" -gt 10 ] && PRESCREEN_MULT=10
+	PRESCREEN_MIN="$(uci_get speedtest.prescreen_min)"
+	case "${PRESCREEN_MIN:-}" in ''|*[!0-9]*) PRESCREEN_MIN=8 ;; esac
+}
+
+# 调 mihomo 的整组延迟测试：一次请求，核心内部并发。
+# 输出 "name<TAB>ms"，失败节点是 -1；接口不可用时返回 1（调用方回落老逻辑）
+api_group_delay() { # $1=组名 $2=探测地址 $3=超时毫秒
+	local raw
+	raw=$(curl -s --max-time 40 -H "Authorization: Bearer $APISECRET" \
+		--get --data-urlencode "url=$2" --data "timeout=$3" \
+		"http://127.0.0.1:$APIPORT/group/$1/delay" 2>/dev/null)
+	case "$raw" in \{*) ;; *) return 1 ;; esac
+	# busybox 的 sed 换行替换不可靠，改用 awk 拆 JSON（值都是数字，名字里没有 "}" ）
+	printf '%s\n' "$raw" | tr ',' '\n' | sed -e 's/^{//' -e 's/}$//' -e 's/"//g' -e 's/:/	/'
+	return 0
+}
+
+# 采样 G_LAT_SAMPLES 轮，汇总成 name<TAB>avg<TAB>loss<TAB>jitter
+collect_lat_batch() {
+	local s u ok
+	u=$(head -1 "$WORK/urls_lat.txt")
+	[ -n "$u" ] || return 1
+	: > "$WORK/lat_raw.txt"
+	s=1
+	while [ "$s" -le "$1" ]; do
+		api_group_delay T "$u" "$((G_TIMEOUT * 1000))" >> "$WORK/lat_raw.txt" || return 1
+		s=$((s + 1))
+	done
+	[ -s "$WORK/lat_raw.txt" ] || return 1
+	awk -F'\t' -v n="$1" '
+		$1 != "" && $2 != "" {
+			c[$1]++
+			ms = $2 + 0
+			if (ms > 0) { ok[$1]++; sum[$1] += ms
+				if (!( $1 in mn) || ms < mn[$1]) mn[$1] = ms
+				if (!( $1 in mx) || ms > mx[$1]) mx[$1] = ms }
+		}
+		END {
+			for (k in c) {
+				a = (ok[k] > 0) ? sum[k] / ok[k] : -1
+				l = (n > 0) ? (n - ok[k]) * 100 / n : -1
+				j = (ok[k] > 1) ? mx[k] - mn[k] : 0
+				printf "%s\t%d\t%d\t%d\n", k, a, l, j
+			}
+		}
+	' "$WORK/lat_raw.txt" > "$WORK/lat.tsv"
+	[ -s "$WORK/lat.tsv" ] || return 1
+	return 0
+}
+
+# 按延迟挑出要真正下载测速的节点；$1=节点总数 $2=精选数
+build_test_set() {
+	: > "$WORK/test_set.txt"
+	local want
+	[ "${PRESCREEN:-0}" = "1" ] || return 1
+	[ "$1" -ge "${PRESCREEN_MIN:-8}" ] || return 1
+	[ "$2" -gt 0 ] || return 1
+	[ -s "$WORK/lat.tsv" ] || return 1
+	want=$(( $2 * ${PRESCREEN_MULT:-2} ))
+	[ "$want" -lt 4 ] && want=4
+	[ "$want" -gt "$1" ] && want="$1"
+	# 可用性优先、延迟其次：丢包/抖动惩罚压进综合分，再按综合分取前 N
+	awk -F'\t' '$2 > 0 { s = $2 + ($3 > 0 ? $3 * 20 : 0) + ($4 > 0 ? $4 : 0); print s "\t" $1 }' "$WORK/lat.tsv" | sort -n \
+		| head -n "$want" | cut -f2 > "$WORK/test_set.txt"
+	[ -s "$WORK/test_set.txt" ] || return 1
+	return 0
+}
+
+# ---- 防 BAN ----------------------------------------------------------------
+# uci（都在 speedtest 段里）：
+#   ban_enabled 0|1
+#   ban_action  exclude|mark     命中后：exclude=不进精选/策略组，mark=只标注
+#   ban_timeout 秒
+#   ban_urls    list，每条 "url|关键词1,关键词2"
+load_bans() {
+	BAN_ACTION="$(uci_get speedtest.ban_action)"
+	case "${BAN_ACTION:-}" in mark) ;; *) BAN_ACTION=exclude ;; esac
+	BAN_TIMEOUT="$(uci_get speedtest.ban_timeout)"
+	case "${BAN_TIMEOUT:-}" in ''|*[!0-9]*) BAN_TIMEOUT=6 ;; esac
+	BAN_UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+	: > "$WORK/bans.txt"
+	[ "$(uci_get speedtest.ban_enabled)" = "1" ] || return 0
+	# uci show 把多条值打在同一行（'a' 'b' 'c'），按单引号切字段取偶数位；
+	# 原来那条 sed 会把整行当成一条规则，curl 拿到带引号的非法 URL，防 BAN 实际从未生效。
+	uci -q show prism_rs.speedtest.ban_urls 2>/dev/null \
+		| awk -F"'" '{ for (i = 2; i <= NF; i += 2) if ($i ~ /^https?:\/\//) print $i }' > "$WORK/bans.txt"
+	if [ -s "$WORK/bans.txt" ]; then
+		log "防BAN：$(grep -c '' "$WORK/bans.txt") 条检测规则，命中动作 $BAN_ACTION"
+	fi
+}
+
+# 单条检测：echo "flag|说明"
+ban_probe_one() {
+	local url kw code hit kwre body
+	url=$(printf '%s' "$1" | sed 's/|.*$//')
+	kw=$(printf '%s' "$1" | sed 's/^[^|]*|//')
+	case "$url" in http*://*) ;; *) printf '0|'; return 0 ;; esac
+	body="$WORK/ban.body"
+	code=$(curl -s --compressed -o "$body" --max-time "$BAN_TIMEOUT" -A "$BAN_UA" \
+		-x "http://127.0.0.1:$PORT" -w '%{http_code}' "$url" 2>/dev/null)
+	host=$(printf '%s' "$url" | sed 's#^https*://##; s#/.*$##')
+	case "$code" in
+		403|429|451|503)
+			printf '1|%s/%s' "$host" "$code"; return 0 ;;
+	esac
+	if [ -n "$kw" ] && [ -s "$body" ]; then
+		kwre=$(printf '%s' "$kw" | tr ',' '|')
+		hit=$(grep -o -i -m1 -E "$kwre" "$body" 2>/dev/null | head -1)
+		if [ -n "$hit" ]; then
+			printf '1|%s/%s' "$host" "$hit"; return 0
+		fi
+	fi
+	printf '0|'
+}
+
+# 当前节点跑一遍所有规则：echo "0|" 或 "1|站点/原因,站点/原因"
+ban_check() {
+	local line out flag note=""
+	[ -s "$WORK/bans.txt" ] || { printf '0|'; return 0; }
+	while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		out=$(ban_probe_one "$line")
+		flag=${out%%|*}
+		[ "$flag" = "1" ] && note="$note${note:+,}${out#*|}"
+	done < "$WORK/bans.txt"
+	if [ -n "$note" ]; then printf '1|%s' "$note"; else printf '0|'; fi
+}
+
+sub_sections() {
+	uci show prism_rs 2>/dev/null | sed -n "s/^prism_rs\.\([^.]*\)=speedtest_sub$/\1/p"
+}
+
+# ---- 低速中断（实时） ------------------------------------------------------
+# uci：skip_enabled 0|1 / skip_val 数值 / skip_unit kb|mb / skip_sec 秒
+# 测任何一个节点时实时盯速度：连续 skip_sec 秒低于阈值就中断该节点，
+# 把已经测到的速度写进结果并在 note 标「低速跳过」。不看上一轮的历史数据。
+load_skip() {
+	local v u s
+	SKIP_KB=0
+	SKIP_SEC=5
+	[ "$(uci_get speedtest.skip_enabled)" = "1" ] || return 0
+	v="$(uci_get speedtest.skip_val)"
+	case "${v:-}" in ''|*[!0-9]*) return 0 ;; esac
+	u="$(uci_get speedtest.skip_unit)"; [ -n "${u:-}" ] || u=kb
+	SKIP_KB=$(to_kb "$v" "$u")
+	case "${SKIP_KB:-0}" in ''|*[!0-9]*) SKIP_KB=0 ;; esac
+	[ "$SKIP_KB" -gt 0 ] || { SKIP_KB=0; return 0; }
+	s="$(uci_get speedtest.skip_sec)"
+	case "${s:-}" in ''|*[!0-9]*|0) s=5 ;; esac
+	SKIP_SEC=$s
+	return 0
+}
+
+kw_re() {
+	# "0.1倍,0.01倍 剩余流量" -> "0.1倍|0.01倍|剩余流量"，逗号/空格都当分隔
+	local raw="$1" w out=""
+	for w in $(printf '%s' "$raw" | tr ',' ' '); do
+		[ -n "$w" ] || continue
+		if [ -n "$out" ]; then out="$out|$w"; else out="$w"; fi
+	done
+	printf '%s' "$out"
+}
+
+split_proxies() {
+	# $1 订阅文件，$2 排除正则，$3 包含正则（空 = 不启用）
+	awk '
+		/^proxies:[[:space:]]*$/ { inp = 1; next }
+		inp && /^[^[:space:]#]/ { inp = 0 }
+		inp { print }
+	' "$1" > "$WORK/proxies.raw"
+
+	# 排除优先：订阅里常夹「剩余流量 / 套餐到期」这类假节点
+	# 包含非空时：只保留名字命中的节点（例如只留 0.1倍、0.01倍）
+	awk -v exc="$2" -v inc="$3" '
+		/^[[:space:]]*-[[:space:]]*(\{[[:space:]]*name:|name:)/ {
+			if (printing) print buf
+			buf = $0
+			if (exc != "" && $0 ~ exc) keep = 0
+			else if (inc != "" && $0 !~ inc) keep = 0
+			else keep = 1
+			printing = keep
+			next
+		}
+		printing { buf = buf "\n" $0 }
+		END { if (printing) print buf }
+	' "$WORK/proxies.raw" > "$WORK/proxies.list"
+
+	awk '
+		/^[[:space:]]*-[[:space:]]*(\{[[:space:]]*name:|name:)/ { n++ }
+		END { print n + 0 }
+	' "$WORK/proxies.list"
+}
+
+extract_node() {
+	awk -v want="$1" '
+		/^[[:space:]]*-[[:space:]]*(\{[[:space:]]*name:|name:)/ {
+			idx++
+			if (idx > want) exit
+			printing = (idx == want)
+		}
+		printing { print }
+	' "$WORK/proxies.list"
+}
+
+node_name() {
+	local n
+	n=$(printf '%s\n' "$1" | sed -n "s/.*name:[[:space:]]*'\([^']*\)'.*/\1/p" | head -1)
+	if [ -z "$n" ]; then
+		n=$(printf '%s\n' "$1" | sed -n 's/^[[:space:]]*-[[:space:]]*name:[[:space:]]*\(.*\)$/\1/p' | head -1)
+	fi
+	if [ -z "$n" ]; then
+		n=$(printf '%s\n' "$1" | sed -n 's/.*{[[:space:]]*name:[[:space:]]*\([^,}]*\).*/\1/p' | head -1)
+	fi
+	printf '%s' "$n" | sed 's/[[:space:]]*$//'
+}
+
+build_all_cfg() {
+	local cnt="$1" i n entry
+	{
+		echo "mixed-port: $PORT"
+		echo "allow-lan: false"
+		echo "external-controller: 127.0.0.1:$APIPORT"
+		echo "secret: '$APISECRET'"
+		echo "mode: rule"
+		echo "log-level: silent"
+		echo "proxies:"
+		cat "$WORK/proxies.list"
+		echo "proxy-groups:"
+		echo "  - name: T"
+		echo "    type: select"
+		echo "    proxies:"
+		i=1
+		while [ "$i" -le "$cnt" ]; do
+			entry=$(extract_node "$i")
+			n=$(node_name "$entry")
+			n=$(printf '%s' "$n" | sed "s/'/''/g")
+			[ -n "$n" ] || n="node$i"
+			printf "      - '%s'\n" "$n"
+			i=$((i + 1))
+		done
+		echo "rules:"
+		echo "  - MATCH,T"
+	} > "$WORK/all.yaml"
+}
+
+switch_node() {
+	local esc
+	esc=$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')
+	curl -s -o /dev/null --max-time 5 -X PUT \
+		-H "Authorization: Bearer $APISECRET" \
+		-H 'Content-Type: application/json' \
+		--data "{\"name\":\"$esc\"}" \
+		"http://127.0.0.1:$APIPORT/proxies/T"
+}
+
+# 延迟：多采样，返回 "平均延迟 丢包率(%) 抖动(ms)"
+# 单次探测抖动没有意义，所以每个节点打 G_LAT_SAMPLES 次，顺便把失败次数当丢包。
+# 只有 HTTP 2xx 才算成功（502/503 不再是低延迟好节点）；lat_urls 依次试，
+# 全部失败时第 4 列输出原因：timeout / no_conn / http_<code>（成功为 ok）
+probe_latency_multi() {
+	local n p ok sum mn mx ms s code rc u why lastwhy=""
+	n=${G_LAT_SAMPLES:-3}
+	while read -r u; do
+		[ -n "$u" ] || continue
+		ok=0; sum=0; mn=-1; mx=-1; p=0
+		while [ "$p" -lt "$n" ]; do
+			rc=0
+			s=$(curl -s -o /dev/null --max-time "$G_TIMEOUT" -x "http://127.0.0.1:$PORT" \
+				-w '%{http_code} %{time_starttransfer}' "$u" 2>/dev/null) || rc=$?
+			code=${s%% *}; s=${s#* }
+			ms=$(awk -v s="$s" 'BEGIN { printf "%d", (s == "" ? -1 : s * 1000) }')
+			case "$code" in
+				2??)
+					if [ "$ms" -gt 0 ]; then
+						ok=$((ok + 1)); sum=$((sum + ms))
+						[ "$mn" -lt 0 ] && mn=$ms
+						[ "$ms" -lt "$mn" ] && mn=$ms
+						[ "$ms" -gt "$mx" ] && mx=$ms
+					fi
+					;;
+				*)
+					if [ "$rc" = "28" ]; then why=timeout
+					elif [ "$rc" != "0" ]; then why=no_conn
+					else why=http_$code
+					fi
+					lastwhy=$why
+					;;
+			esac
+			p=$((p + 1))
+		done
+		if [ "$ok" -gt 0 ]; then
+			awk -v sum="$sum" -v ok="$ok" -v n="$n" -v mn="$mn" -v mx="$mx" \
+				'BEGIN { printf "%d %d %d ok", sum / ok, (n - ok) * 100 / n, mx - mn }'
+			return 0
+		fi
+	done < "$WORK/urls_lat.txt"
+	printf '%s' "-1 -1 -1 ${lastwhy:-bad_status}"
+}
+
+# 下载：逐条地址试，拿到第一个有效样本
+probe_download() {
+	local bytes="$1" u durl dl rc lim
+	lim=""
+	[ "${SKIP_KB:-0}" -gt 0 ] && lim="--speed-limit $((SKIP_KB * 1024)) --speed-time ${SKIP_SEC:-5}"
+	while read -r u; do
+		[ -n "$u" ] || continue
+		durl="$u"
+		case "$durl" in
+			*=) durl="${durl}${bytes}" ;;
+		esac
+		rc=0
+		dl=$(curl -s -o /dev/null --max-time "$G_TIMEOUT" -x "http://127.0.0.1:$PORT" \
+			$lim \
+			-H "Range: bytes=0-$((bytes - 1))" \
+			-w '%{time_starttransfer} %{time_total} %{size_download}' "$durl" 2>/dev/null) || rc=$?
+		local kb
+		kb=$(awk -v s="$dl" 'BEGIN {
+			split(s, a, " ");
+			tt = a[2] + 0; st = a[1] + 0; sz = a[3] + 0;
+			body = tt - st;
+			if (sz > 0 && body > 0) printf "%d", sz / 1024 / body;
+			else print 0;
+		}')
+		if [ "${kb:-0}" -gt 0 ]; then
+			# 28 = curl 因「连续 SKIP_SEC 秒低于 SKIP_KB」主动中断；
+			# 但每节点只下一小段预算字节，慢节点常在窗口到点前就下完（rc=0），
+			# 所以再用「实测均速 < 阈值」兜底，否则低速节点永远不会被标跳过。
+			local low=0
+			[ "$rc" = "28" ] && low=1
+			[ "${SKIP_KB:-0}" -gt 0 ] && [ "$kb" -lt "$SKIP_KB" ] && low=1
+			printf '%s %s' "$kb" "$low"
+			return 0
+		fi
+	done < "$WORK/urls_dl.txt"
+	printf '%s 0' "0"
+}
+
+# 上传：逐条地址试
+probe_upload() {
+	local up_kb="$1" u sz ul kb rc lim
+	lim=""
+	[ "${SKIP_KB:-0}" -gt 0 ] && lim="--speed-limit $((SKIP_KB * 1024)) --speed-time ${SKIP_SEC:-5}"
+	[ -f "$WORK/up.bin" ] || dd if=/dev/zero of="$WORK/up.bin" bs=1024 count="$up_kb" 2>/dev/null
+	sz=$(ls -l "$WORK/up.bin" 2>/dev/null | awk '{print $5}')
+	[ "$sz" = "$((up_kb * 1024))" ] || dd if=/dev/zero of="$WORK/up.bin" bs=1024 count="$up_kb" 2>/dev/null
+	while read -r u; do
+		[ -n "$u" ] || continue
+		rc=0
+		ul=$(curl -s -o /dev/null --max-time "$G_TIMEOUT" -x "http://127.0.0.1:$PORT" \
+			$lim \
+			-X POST --data-binary "@$WORK/up.bin" -H 'Content-Type: application/octet-stream' \
+			-w '%{speed_upload}' "$u" 2>/dev/null) || rc=$?
+		ul=${ul%%.*}
+		[ -n "$ul" ] || ul=0
+		kb=$(( ul / 1024 ))
+		if [ "$kb" -gt 0 ]; then
+			low=0
+			[ "$rc" = "28" ] && low=1
+			[ "${SKIP_KB:-0}" -gt 0 ] && [ "$kb" -lt "$SKIP_KB" ] && low=1
+			printf '%s %s' "$kb" "$low"
+			return 0
+		fi
+	done < "$WORK/urls_ul.txt"
+	printf '%s 0' "0"
+}
+
+run_one() {
+	local sec enabled url mode name cnt budget_kb cap_kb min per_kb down_kb up_kb i entry nname lat_ms dl_kb ul_kb cpid bval bunk cval cunit
+	local auto pick_n pick_key loss_pct jitter_ms best_first
+	local inc exc ban_flag ban_note banout dl_low ul_low row_note lat_note
+	sec="$1"
+	enabled=$(uci_get "$sec.enabled")
+	# 定时任务走 run-all：只跑 enabled=1 的订阅
+	# 面板「立即测速」走 run 并带 PRISM_SPEEDTEST_FORCE=1：手点就算订阅关着也照跑
+	if [ "$enabled" != "1" ] && [ "${PRISM_SPEEDTEST_FORCE:-}" != "1" ]; then
+		return 0
+	fi
+	url=$(uci_get "$sec.url")
+	mode=$(uci_get "$sec.mode"); [ -n "${mode:-}" ] || mode=download
+	ratio=$(uci_get "$sec.budget_ratio"); [ -n "${ratio:-}" ] || ratio=70
+	case "$ratio" in ""|*[!0-9]*) ratio=70 ;; esac
+	[ "$ratio" -lt 1 ] && ratio=1
+	[ "$ratio" -gt 99 ] && ratio=99
+	name=$(uci_get "$sec.name"); [ -n "${name:-}" ] || name="$sec"
+
+	bval=$(uci_get "$sec.budget_val"); bunk=$(uci_get "$sec.budget_unit")
+	if [ -z "${bval:-}" ]; then
+		bval=$(uci_get "$sec.budget_mb"); [ -n "${bval:-}" ] || bval=20
+		bunk=mb
+	fi
+	[ -n "${bunk:-}" ] || bunk=mb
+	budget_kb=$(to_kb "$bval" "$bunk")
+
+	cval=$(uci_get "$sec.node_cap_val"); cunit=$(uci_get "$sec.node_cap_unit")
+	if [ -z "${cval:-}" ]; then
+		cval=$(uci_get "$sec.node_cap_mb"); [ -n "${cval:-}" ] || cval=8
+		cunit=mb
+	fi
+	[ -n "${cunit:-}" ] || cunit=mb
+	cap_kb=$(to_kb "$cval" "$cunit")
+
+	min=$(uci_get "$sec.node_min_kb"); [ -n "${min:-}" ] || min=256
+
+	# 精选模板：选中模板后，模式/预算/上限/保底/筛选/精选参数一律以模板为准
+	tf="$(tpl_file)" || tf=""
+	if [ -n "$tf" ]; then
+		tg() { sed -n "s/^$1=//p" "$tf" | head -1; }
+		v="$(tg mode)"; [ -n "$v" ] && mode="$v"
+		v="$(tg ratio)"; [ -n "$v" ] && ratio="$v"
+		v="$(tg budget_val)"; [ -n "$v" ] && bval="$v"
+		v="$(tg budget_unit)"; [ -n "$v" ] && bunk="$v"
+		v="$(tg cap_val)"; [ -n "$v" ] && cval="$v"
+		v="$(tg cap_unit)"; [ -n "$v" ] && cunit="$v"
+		v="$(tg min_kb)"; [ -n "$v" ] && min="$v"
+		case "$mode" in download|upload|both) ;; *) mode=download ;; esac
+		case "$ratio" in ''|*[!0-9]*) ratio=70 ;; esac
+		[ "$ratio" -lt 1 ] && ratio=1
+		[ "$ratio" -gt 99 ] && ratio=99
+		budget_kb=$(to_kb "$bval" "$bunk")
+		cap_kb=$(to_kb "$cval" "$cunit")
+		log "$name: 套用精选模板 $(basename "$tf" .tpl)"
+	fi
+
+	mkdir -p "$WORK" "$RESDIR"
+	# 互斥：同一个订阅同时只允许一轮，否则两份进程会互相覆盖 meta/tsv
+	LOCK="$WORK/run.$name.lock"
+	if ! mkdir "$LOCK" 2>/dev/null; then
+		oldpid=$(cat "$LOCK/pid" 2>/dev/null)
+		if [ -n "${oldpid:-}" ] && kill -0 "$oldpid" 2>/dev/null; then
+			log "$name: 已有一轮在跑（pid $oldpid），跳过"
+			return 0
+		fi
+		rm -rf "$LOCK"; mkdir "$LOCK" 2>/dev/null
+	fi
+	echo $$ > "$LOCK/pid"
+	rm -f "$WORK/pause.$name"
+	load_bans
+	log "== $name: 拉取订阅 =="
+	curl -fsSL --max-time 30 -A 'clash-meta/2.0' "$url" -o "$WORK/sub.yaml" || {
+		fail_run "$name" "订阅拉取失败（检查订阅链接 / 网络）"; return 1
+	}
+
+	inc=$(uci_get "$sec.filter_include")
+	exc=$(uci_get "$sec.filter_exclude")
+	[ -n "${exc:-}" ] || exc="剩余流量,套餐,到期,过期,官网,公告,订阅,客服,重置,邀请,群组,节点异常,有效期"
+	if [ -n "$tf" ]; then
+		v="$(tg inc)"; inc="$v"
+		v="$(tg exc)"; [ -n "$v" ] && exc="$v"
+	fi
+	cnt=$(split_proxies "$WORK/sub.yaml" "$(kw_re "$exc")" "$(kw_re "$inc")")
+	log "$name: 筛选 排除=[$exc] 包含=[$inc] -> 命中 $cnt 个"
+	log "$name: 节点数 $cnt"
+	[ "$cnt" -gt 0 ] || { fail_run "$name" "没解析到节点（检查订阅内容或排除关键词）"; return 1; }
+
+	# 总预算「自动」= 节点数 × 单节点上限，订阅增减节点都不用再改预算
+	auto=$(uci_get "$sec.budget_auto"); [ -n "${auto:-}" ] || auto=0
+	[ -n "$tf" ] && { v="$(tg budget_auto)"; [ -n "$v" ] && auto="$v"; }
+	if [ "$auto" = "1" ]; then
+		[ "$cap_kb" -gt 0 ] || cap_kb=8192
+		per_kb=$cap_kb
+		budget_kb=$(( cnt * cap_kb ))
+	else
+		per_kb=$(( budget_kb / cnt ))
+		[ "$per_kb" -gt "$cap_kb" ] && per_kb=$cap_kb
+		[ "$per_kb" -lt "$min" ] && per_kb=$min
+	fi
+	down_kb=$per_kb
+	up_kb=0
+	if [ "$mode" = "both" ]; then
+		down_kb=$(( per_kb * ratio / 100 ))
+		up_kb=$(( per_kb - down_kb ))
+	elif [ "$mode" = "upload" ]; then
+		down_kb=0
+		up_kb=$per_kb
+	fi
+	log "$name: 预算 ${budget_kb}KB（auto=${auto}），每节点 ${per_kb}KB（下 ${down_kb}KB / 上 ${up_kb}KB），模式 $mode，下载占比 ${ratio}%"
+
+	build_all_cfg "$cnt"
+
+	for p in $(pgrep -f "concord run -f $WORK/all.yaml" 2>/dev/null); do
+		kill -9 "$p" 2>/dev/null
+	done
+	sleep 1
+
+	LD_LIBRARY_PATH="$CORE_DIR/lib" "$CORE_DIR/concord" run -f "$WORK/all.yaml" \
+		-d "$WORK" >"$WORK/core.log" 2>&1 &
+	cpid=$!
+	sleep 2
+	curl -s -o /dev/null --max-time 3 -H "Authorization: Bearer $APISECRET" \
+		"http://127.0.0.1:$APIPORT/version" || log "$name: API 未就绪"
+
+	# 先写 .tmp，跑完才 mv：中途被服务重启 / 装包打断也不会留下半截表
+	: > "$RESDIR/$name.tsv.tmp"
+	st_start="$(date +%s)"
+	printf 'total=%s\ndone=0\nfinished=0\nstart=%s\nts=%s\npaused=0\n' "$cnt" "$st_start" "$st_start" > "$RESDIR/$name.meta"
+	load_skip
+	[ "${SKIP_KB:-0}" -gt 0 ] && log "$name: 低速中断启用：连续 ${SKIP_SEC}s 低于 ${SKIP_KB}KB/s 就记录并跳过该节点"
+
+	# 延迟预筛：先并发测延迟，只有靠前的节点才进下载阶段（省流量、省时间）
+	PRESCREEN_ON=0
+	pick_n=$(uci_get "$sec.pick_n"); [ -n "${pick_n:-}" ] || pick_n=0
+	if [ -n "$tf" ]; then
+		v="$(tg pick_n)"; [ -n "$v" ] && pick_n="$v"
+	fi
+	case "$pick_n" in ''|*[!0-9]*) pick_n=0 ;; esac
+	load_prescreen
+	if [ "$PRESCREEN" = "1" ] && [ "$pick_n" -gt 0 ] && [ "$cnt" -ge "$PRESCREEN_MIN" ]; then
+		if collect_lat_batch "$G_LAT_SAMPLES" && build_test_set "$cnt" "$pick_n"; then
+			PRESCREEN_ON=1
+			log "$name: 延迟预筛开启，$(grep -c '' "$WORK/test_set.txt")/$cnt 个节点进下载测速（其余只记延迟）"
+		else
+			log "$name: 预筛接口不可用，回落为逐节点测延迟"
+		fi
+	fi
+
+	i=1
+	while [ "$i" -le "$cnt" ]; do
+		pause_gate "$name" "$cnt" "$((i - 1))" "$st_start"
+		entry=$(extract_node "$i") || break
+		nname=$(node_name "$entry")
+		[ -n "$nname" ] || nname="#$i"
+
+		# 预筛没选中的节点：只落延迟行（低速中断不参与这一层判断）
+		lat_ms=-1; loss_pct=-1; jitter_ms=-1
+		if [ "$PRESCREEN_ON" = "1" ]; then
+			latrow=$(awk -F'\t' -v n="$nname" '$1 == n { print $2"\t"$3"\t"$4; exit }' "$WORK/lat.tsv")
+			if [ -n "${latrow:-}" ]; then
+				set -- $latrow
+				lat_ms=$1; loss_pct=$2; jitter_ms=$3
+			fi
+			# 没进候选集的节点：只落一行延迟，不切节点、不跑下载/防BAN
+			if ! grep -qxF -e "$nname" "$WORK/test_set.txt"; then
+				printf '%s\t%s\t-1\t-1\t%s\t%s\t0\t预筛\n' "$nname" "$lat_ms" "$loss_pct" "$jitter_ms" >> "$RESDIR/$name.tsv.tmp"
+				printf 'total=%s\ndone=%s\nfinished=0\nstart=%s\nts=%s\npaused=0\n' "$cnt" "$i" "$st_start" "$(date +%s)" > "$RESDIR/$name.meta"
+				log "$name: [$i/$cnt] $nname 延迟=${lat_ms}ms 预筛未入测，跳过下载"
+				i=$((i + 1))
+				continue
+			fi
+		fi
+
+		switch_node "$nname"
+
+		# 防 BAN：节点已切好，先拿它去访问检测地址。
+		# 命中只做标记（默认 exclude 表示「精选时剔除」），
+		# 测速照跑完整一轮 —— 被封的节点也要有延迟/下载/上传数据才能判断。
+		banout="$(ban_check)"
+		ban_flag="${banout%%|*}"
+		ban_note="${banout#*|}"
+
+		lat_note=""
+		if [ "$PRESCREEN_ON" != "1" ]; then
+			set -- $(probe_latency_multi)
+			lat_ms=$1; loss_pct=$2; jitter_ms=$3
+			[ "$lat_ms" -lt 0 ] && [ -n "${4:-}" ] && [ "$4" != "ok" ] && lat_note="延迟失败:$4"
+		fi
+
+		dl_kb=-1; ul_kb=-1
+		dl_low=0; ul_low=0
+		row_note="$ban_note"
+		[ -n "$lat_note" ] && row_note="${row_note:+$row_note,}$lat_note"
+		if [ "${loss_pct:-0}" -ge "${G_LOSS_HIGH:-30}" ] 2>/dev/null; then
+			row_note=$(printf '%s' "${row_note:+$row_note,}高丢包<${loss_pct}%>")
+		fi
+		if [ "$down_kb" -gt 0 ]; then
+			set -- $(probe_download "$((down_kb * 1024))")
+			dl_kb=$1; dl_low=$2
+			# 实时低速中断：已经测到的速度照常写进结果，剩下的（上传）就不再测这个节点
+			if [ "${dl_low:-0}" = "1" ]; then
+				row_note=$(printf '%s' "${row_note:+$row_note,}低速跳过<${SKIP_KB}KB/s>")
+			fi
+		fi
+		if [ "$up_kb" -gt 0 ] && [ "${dl_low:-0}" != "1" ]; then
+			set -- $(probe_upload "$up_kb")
+			ul_kb=$1; ul_low=$2
+			if [ "${ul_low:-0}" = "1" ]; then
+				row_note=$(printf '%s' "${row_note:+$row_note,}上传低速跳过<${SKIP_KB}KB/s>")
+			fi
+		fi
+
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$nname" "$lat_ms" "$dl_kb" "$ul_kb" "$loss_pct" "$jitter_ms" "$ban_flag" "$row_note" >> "$RESDIR/$name.tsv.tmp"
+		printf 'total=%s\ndone=%s\nfinished=0\nstart=%s\nts=%s\npaused=0\n' "$cnt" "$i" "$st_start" "$(date +%s)" > "$RESDIR/$name.meta"
+		if [ "${dl_low:-0}" = "1" ]; then
+			log "$name: [$i/$cnt] $nname 延迟=${lat_ms}ms 丢包=${loss_pct}% 下载=${dl_kb}KB/s 连续${SKIP_SEC}s低于${SKIP_KB}KB/s，记录后跳过"
+		elif [ "$ban_flag" = "1" ]; then
+			log "$name: [$i/$cnt] $nname 延迟=${lat_ms}ms 抖动=${jitter_ms}ms 丢包=${loss_pct}% 下载=${dl_kb}KB/s 上传=${ul_kb}KB/s 命中防BAN（$ban_note）已标注"
+		else
+			log "$name: [$i/$cnt] $nname 延迟=${lat_ms}ms 抖动=${jitter_ms}ms 丢包=${loss_pct}% 下载=${dl_kb}KB/s 上传=${ul_kb}KB/s"
+		fi
+		i=$((i + 1))
+	done
+
+	kill "$cpid" 2>/dev/null
+	wait "$cpid" 2>/dev/null
+
+	mv -f "$RESDIR/$name.tsv.tmp" "$RESDIR/$name.tsv"
+	rm -f "$WORK/pause.$name"
+	rm -rf "$LOCK"
+	printf 'total=%s\ndone=%s\nfinished=1\nstart=%s\nts=%s\npaused=0\n' "$cnt" "$((i - 1))" "$st_start" "$(date +%s)" > "$RESDIR/$name.meta"
+	log "$name: 完成，结果 $RESDIR/$name.tsv"
+
+	# 精选：先按下载速率取前 N，再按二级指标排「优先使用」顺序
+	pick_n=$(uci_get "$sec.pick_n"); [ -n "${pick_n:-}" ] || pick_n=0
+	pick_key=$(uci_get "$sec.pick_key"); [ -n "${pick_key:-}" ] || pick_key=latency
+	if [ -n "$tf" ]; then
+		v="$(tg pick_n)"; [ -n "$v" ] && pick_n="$v"
+		v="$(tg pick_key)"; [ -n "$v" ] && pick_key="$v"
+	fi
+	case "$pick_n" in ''|*[!0-9]*) pick_n=0 ;; esac
+	if [ "$pick_n" -gt 0 ]; then
+		awk -F'\t' -v n="$pick_n" -v k="$pick_key" -v w="$ratio" -v bex="$([ "$BAN_ACTION" = "mark" ] && echo 0 || echo 1)" '
+			function sw(i, j,   t) {
+				t = nm[i]; nm[i] = nm[j]; nm[j] = t
+				t = lat[i]; lat[i] = lat[j]; lat[j] = t
+				t = dl[i]; dl[i] = dl[j]; dl[j] = t
+				t = ul[i]; ul[i] = ul[j]; ul[j] = t
+				t = loss[i]; loss[i] = loss[j]; loss[j] = t
+				t = jit[i]; jit[i] = jit[j]; jit[j] = t
+				t = sc[i]; sc[i] = sc[j]; sc[j] = t
+			}
+			bex == 1 && ($7 + 0) == 1 { next }
+			index($8, "低速跳过") > 0 { next }
+			index($8, "高丢包") > 0 { next }
+			{ c++; nm[c] = $1; lat[c] = $2 + 0; dl[c] = $3 + 0; ul[c] = $4 + 0; loss[c] = $5 + 0; jit[c] = $6 + 0
+			  if (dl[c] > mdl) mdl = dl[c]
+			  if (ul[c] > mul) mul = ul[c] }
+			END {
+				for (i = 1; i <= c; i++) {
+					d = (dl[i] > 0 ? dl[i] : 0); u = (ul[i] > 0 ? ul[i] : 0)
+					sc[i] = (mdl > 0 ? (w / 100) * d / mdl : 0) + (mul > 0 ? (1 - w / 100) * u / mul : 0)
+				}
+				for (i = 1; i <= c; i++) for (j = i + 1; j <= c; j++)
+					if (k == "score" ? (sc[j] > sc[i]) : (dl[j] > dl[i])) sw(i, j)
+				m = (c < n ? c : n)
+				if (k != "score")
+					for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) {
+						if (k == "speed") want = (dl[j] > dl[i])
+						else if (k == "loss") want = (loss[j] < loss[i])
+						else if (k == "jitter") want = (jit[j] < jit[i])
+						else want = (lat[j] < lat[i])
+						if (want) sw(i, j)
+					}
+				for (i = 1; i <= m; i++) printf "%d\t%s\t%d\t%d\t%d\t%d\n", i, nm[i], lat[i], dl[i], loss[i], jit[i]
+			}
+		' "$RESDIR/$name.tsv" > "$RESDIR/$name.best"
+		best_first=$(head -1 "$RESDIR/$name.best" | awk -F'\t' '{print $2}')
+		log "$name: 精选前 ${pick_n}（二级排序 ${pick_key}），优先使用 $best_first"
+
+		# 定时任务：测完按精选结果自动落成策略组
+		if [ "${PRISM_SPEEDTEST_AUTOGROUP:-0}" = "1" ] && [ -x /usr/libexec/prism-rs/prism-rs-group ]; then
+			gtypes="$(uci_get speedtest.speedtest_group_types)"
+			gprefer="$(uci_get speedtest.speedtest_group_prefer)"
+			[ -n "${gprefer:-}" ] || gprefer="$(uci_get speedtest.speedtest_group_type)"
+			# 模板优先：模板里带了 group_types / group_prefer 就整轮按模板
+			if [ -n "${tf:-}" ]; then
+				v="$(tg group_types)"; [ -n "$v" ] && gtypes="$v"
+				v="$(tg group_prefer)"; [ -n "$v" ] && gprefer="$v"
+			fi
+			gt_clean=""
+			oldifs="$IFS"; IFS=','
+			for t in $gtypes; do
+				case "$t" in url-test|fallback|load-balance) gt_clean="$gt_clean${gt_clean:+,}$t" ;; esac
+			done
+			IFS="$oldifs"
+			[ -n "$gt_clean" ] || gt_clean="url-test"
+			gtypes="$gt_clean"
+			case "$gprefer" in url-test|fallback|load-balance|select) ;; *) gprefer="url-test" ;; esac
+			# 多个启用订阅时加订阅名后缀，免得后跑的覆盖前一个
+			gsfx=""
+			[ "${AUTOGROUP_SUBS:-1}" -gt 1 ] && gsfx="-$(printf '%s' "$name" | sed 's/[,":{}]//g')"
+			log "$name: 自动生成策略组（类型 $gtypes，优先 $gprefer）"
+			if /usr/libexec/prism-rs/prism-rs-group apply-multi "$sec" "$gtypes" "$gprefer" "$pick_n" "$pick_key" "" "$gsfx" >>"$WORK/group.log" 2>&1; then
+				log "$name: 策略组已生成（$gtypes / 优先 $gprefer）"
+			else
+				log "$name: 策略组生成失败，详见 $WORK/group.log"
+			fi
+		fi
+	fi
+}
+
+mode_list() {
+	load_globals
+	for s in $(sub_sections); do
+		en=$(uci_get "$s.enabled"); [ "$en" = "1" ] || continue
+		echo "$s name=$(uci_get "$s.name") mode=$(uci_get "$s.mode") budget=$(uci_get "$s.budget_val")$(uci_get "$s.budget_unit")"
+	done
+}
+
+case "${1:-}" in
+	run)
+		[ -n "${2:-}" ] || { echo "usage: $0 run <section>"; exit 1; }
+		load_globals; run_one "$2"
+		;;
+	run-all)
+		load_globals
+		cnt_en=0
+		for s in $(sub_sections); do
+			[ "$(uci_get "$s.enabled")" = "1" ] && cnt_en=$((cnt_en + 1))
+		done
+		export AUTOGROUP_SUBS="$cnt_en"
+		for s in $(sub_sections); do run_one "$s"; done
+		;;
+	list|"")
+		mode_list
+		;;
+	*)
+		echo "usage: $0 {run <section>|run-all|list}"; exit 1
+		;;
+esac

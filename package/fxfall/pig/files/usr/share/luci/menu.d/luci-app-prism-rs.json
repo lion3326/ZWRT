@@ -1,0 +1,85 @@
+{
+	"admin/services/prism-rs": {
+		"title": "Prism Rs",
+		"order": 58,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-prism-rs" ],
+			"uci": { "prism_rs": true }
+		}
+	},
+	"admin/services/prism-rs/service": {
+		"title": "基本设置",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "prism_rs/service"
+		}
+	},
+	"admin/services/prism-rs/profile": {
+		"title": "配置文件",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "prism_rs/profile"
+		}
+	},
+	"admin/services/prism-rs/routing": {
+		"title": "路由与地理库",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "prism_rs/routing"
+		}
+	},
+	"admin/services/prism-rs/ban": {
+		"title": "防 BAN",
+		"order": 35,
+		"action": {
+			"type": "view",
+			"path": "prism_rs/ban"
+		}
+	},
+	"admin/services/prism-rs/optimize": {
+		"title": "优选",
+		"order": 36,
+		"action": {
+			"type": "view",
+			"path": "prism_rs/optimize"
+		}
+	},
+	"admin/services/prism-rs/acl": {
+		"title": "访问控制",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "prism_rs/acl"
+		}
+	},
+	"admin/services/prism-rs/sec": {
+		"title": "SEC 硬件加密",
+		"order": 45,
+		"action": {
+			"type": "view",
+			"path": "prism_rs/sec"
+		}
+	},
+	"admin/services/prism-rs/selfproxy": {
+		"title": "自代理检测",
+		"order": 48,
+		"action": {
+			"type": "view",
+			"path": "prism_rs/selfproxy"
+		}
+	},
+	"admin/services/prism-rs/diag": {
+		"title": "运行诊断",
+		"order": 50,
+		"action": {
+			"type": "view",
+			"path": "prism_rs/diag"
+		}
+	}
+}

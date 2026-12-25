@@ -1,0 +1,492 @@
+#!/bin/sh
+# prism-rs-group — 把测速「精选节点」落成一个策略组（Prism RS）
+#
+# 用法:
+#   prism-rs-group apply <sub> [组名] [select|url-test]
+#   prism-rs-group remove <组名>
+#   prism-rs-group list
+#
+# apply 行为: 取 /etc/prism-rs/speedtest/<sub>.best 的精选节点
+#   -> 写进当前激活 profile 的 proxy-groups（排在第一位组之后，保证「🚀节点选择」仍是主出站组）
+#   -> 并挂到「🚀节点选择」第一项
+#   -> 备份 profile -> prism-rs-ctl validate-profile 校验 -> 校验失败自动回滚
+#   -> 重启核心（/etc/init.d/prism-rs reload）
+#
+# 退出: 0 成功；1 失败（stdout 始终是一条 JSON）
+
+ST_DIR="/etc/prism-rs/speedtest"
+REG="$ST_DIR/groups.tsv"
+CTL="/usr/libexec/prism-rs/prism-rs-ctl"
+DEFAULT_GROUP="⚡测速优选"
+MAIN_GROUP="🚀节点选择"
+KEEP_BAK=3
+
+jesc() {
+	printf '%s' "$1" | LC_ALL=C tr -d '\000-\010\013\014\016-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\n' ' '
+}
+
+die() {
+	printf '{"ok":false,"error":"%s"}\n' "$(jesc "$1")"
+	exit 1
+}
+
+profile_path() {
+	# 测试用：允许外部指定 profile（正常面板调用不设置）
+	[ -n "${PRISM_RS_GROUP_PROFILE:-}" ] && { printf '%s' "$PRISM_RS_GROUP_PROFILE"; return 0; }
+	p="$(uci -q get prism_rs.config.active_profile 2>/dev/null)"
+	case "$p" in
+		/etc/prism-rs/*) ;;
+		*) p="/etc/prism-rs/profiles/default.yaml" ;;
+	esac
+	printf '%s' "$p"
+}
+
+yaml_q() {
+	printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"
+}
+
+check_name() {
+	[ -n "$1" ] || return 1
+	case "$1" in
+		*,*|*\{*|*\}*|*\[*|*\]*|*\"*|*\'*|*\\*|*:*) return 1 ;;
+	esac
+	[ "$1" = "$MAIN_GROUP" ] && return 1
+	return 0
+}
+
+# 组定义行（与 profile 现有风格一致：单行 flow）
+group_line() {
+	gname="$1"; gtype="$2"; nfile="$3"
+	line="    - { name: $(yaml_q "$gname"), type: $gtype"
+	if [ "$gtype" = "url-test" ]; then iv=150; else iv=300; fi
+	[ "$gtype" != "select" ] && line="$line, url: 'http://google.com/generate_204', interval: $iv"
+	[ "$gtype" = "load-balance" ] && line="$line, strategy: round-robin"
+	line="$line, proxies: ["
+	first=1
+	while IFS= read -r n; do
+		[ -n "$n" ] || continue
+		if [ "$first" = "1" ]; then
+			line="$line$(yaml_q "$n")"
+			first=0
+		else
+			line="$line, $(yaml_q "$n")"
+		fi
+	done < "$nfile"
+	[ "$first" = "1" ] && return 1
+	printf '%s] }\n' "$line"
+}
+
+# 改 YAML：删同名组 / 插新组 / 主干组补引用
+edit_yaml() {
+	src="$1"; dst="$2"; gname="$3"; gline="$4"; mode="$5"
+	awk -v G="$gname" -v QG="'$gname'" -v MAIN="$MAIN_GROUP" -v QMAIN="'$MAIN_GROUP'" \
+	    -v GLINE="$gline" -v MODE="$mode" '
+	function del_ref(s, ref,   i) {
+		i = index(s, ref ", ")
+		if (i > 0) return substr(s, 1, i - 1) substr(s, i + length(ref) + 2)
+		i = index(s, ", " ref)
+		if (i > 0) return substr(s, 1, i - 1) substr(s, i + 2 + length(ref))
+		return s
+	}
+	BEGIN { ingrp = 0; inserted = 0; put = 0 }
+	{
+		line = $0
+		if (!inserted && line ~ /^proxy-groups:[ \t]*$/) {
+			inserted = 1; ingrp = 1
+			print line
+			next
+		}
+		if (ingrp && line ~ /^[^ \t#]/) ingrp = 0
+		# 同名旧组整行丢掉，稍后重新插入
+		if (ingrp && (index(line, "name: " QG ",") || index(line, "name: " G ","))) next
+		# 主干组：补/删本组引用
+		if (index(line, "name: " MAIN ",") || index(line, "name: " QMAIN ",")) {
+			has = (index(line, QG) || index(line, G))
+			if (MODE == "apply" && !has) {
+				i = index(line, "proxies: [")
+				if (i > 0) line = substr(line, 1, i + 9) QG ", " substr(line, i + 10)
+			} else if (MODE == "remove") {
+				line = del_ref(line, QG)
+				line = del_ref(line, G)
+			}
+		}
+		# 新组插在第一个组（主出站组）之后：rs_primary_group 仍取「🚀节点选择」
+		if (ingrp && !put && MODE == "apply" && line ~ /^[ \t]*-[ \t]*(\{|name[ \t]*:)/) {
+			print line
+			printf "%s\n", GLINE
+			put = 1
+			next
+		}
+		print line
+	}
+	' "$src" > "$dst"
+}
+
+reg_put() {
+	gname="$1"; sub="$2"; gtype="$3"; pn="${4:-}"; pk="${5:-}"
+	tmp="$REG.$$"
+	if [ -f "$REG" ]; then
+		grep -v -F "$gname${ST_TAB}" "$REG" 2>/dev/null > "$tmp" || true
+	fi
+	printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$gname" "$sub" "$gtype" "$(date +%s)" "${pn:-}" "${pk:-}" >> "$tmp"
+	mv -f "$tmp" "$REG"
+}
+
+reg_del() {
+	gname="$1"
+	[ -f "$REG" ] || return 0
+	tmp="$REG.$$"
+	grep -v -F "$gname${ST_TAB}" "$REG" 2>/dev/null > "$tmp" || true
+	mv -f "$tmp" "$REG"
+}
+
+reload_core() {
+	[ "${PRISM_RS_GROUP_NORELOAD:-0}" = "1" ] && { printf '0'; return 0; }
+	[ -x /etc/init.d/prism-rs ] || { printf '0'; return 0; }
+	/etc/init.d/prism-rs reload >/tmp/prism-group-reload.log 2>&1 && printf '1' || printf '0'
+}
+
+# 按「精选节点数 + 二级排序」从 .tsv 重推优先使用顺序（与 prism-rs-speedtest 生成 .best 的算法一致）
+# 这样改了「精选节点数 / 排序键」不必重跑测速，直接就能生成对应规模的组
+derive_names() {
+	sub="$1"; outfile="$2"
+	pn="${PRISM_RS_GROUP_PICK_N:-$(uci -q get "prism_rs.$sub.pick_n" 2>/dev/null)}"
+	case "$pn" in ''|*[!0-9]*) pn=0 ;; esac
+	pk="${PRISM_RS_GROUP_PICK_KEY:-$(uci -q get "prism_rs.$sub.pick_key" 2>/dev/null)}"
+	case "$pk" in speed|loss|jitter|latency|score) ;; *) pk=latency ;; esac
+	ratio="${PRISM_RS_GROUP_RATIO:-$(uci -q get "prism_rs.$sub.budget_ratio" 2>/dev/null)}"
+	case "$ratio" in ''|*[!0-9]*) ratio=70 ;; esac
+	[ "$ratio" -lt 1 ] && ratio=1
+	[ "$ratio" -gt 99 ] && ratio=99
+	tsv="$ST_DIR/$sub.tsv"
+	# 防 BAN：exclude 时把命中节点从精选里剔掉（mark 时保留，仅面板标注）
+	bex=1
+	[ "$(uci -q get prism_rs.speedtest.ban_action 2>/dev/null)" = "mark" ] && bex=0
+	if [ "$pn" -gt 0 ] && [ -s "$tsv" ]; then
+		awk -F'\t' -v n="$pn" -v k="$pk" -v w="$ratio" -v bex="$bex" '
+			function sw(i, j,   t) {
+				t = nm[i]; nm[i] = nm[j]; nm[j] = t
+				t = lat[i]; lat[i] = lat[j]; lat[j] = t
+				t = dl[i]; dl[i] = dl[j]; dl[j] = t
+				t = ul[i]; ul[i] = ul[j]; ul[j] = t
+				t = loss[i]; loss[i] = loss[j]; loss[j] = t
+				t = jit[i]; jit[i] = jit[j]; jit[j] = t
+				t = sc[i]; sc[i] = sc[j]; sc[j] = t
+			}
+			bex == 1 && ($7 + 0) == 1 { next }
+			# 测速侧判过「低速跳过」的节点不再进精选（lite 在主路由测完推过来的结果一样适用）
+			index($8, "低速跳过") > 0 { next }
+			# 可用性优先：丢包过高的节点不进精选
+			index($8, "高丢包") > 0 { next }
+			# 没测出任何速率（预筛未入测 / 全部测速地址失败）也不进精选
+			($3 + 0) <= 0 && ($4 + 0) <= 0 { next }
+			{ c++; nm[c] = $1; lat[c] = $2 + 0; dl[c] = $3 + 0; ul[c] = $4 + 0; loss[c] = $5 + 0; jit[c] = $6 + 0
+			  if (dl[c] > mdl) mdl = dl[c]
+			  if (ul[c] > mul) mul = ul[c] }
+			END {
+				for (i = 1; i <= c; i++) {
+					d = (dl[i] > 0 ? dl[i] : 0); u = (ul[i] > 0 ? ul[i] : 0)
+					sc[i] = (mdl > 0 ? (w / 100) * d / mdl : 0) + (mul > 0 ? (1 - w / 100) * u / mul : 0)
+				}
+				for (i = 1; i <= c; i++) for (j = i + 1; j <= c; j++)
+					if (k == "score" ? (sc[j] > sc[i]) : (dl[j] > dl[i])) sw(i, j)
+				m = (c < n ? c : n)
+				if (k != "score")
+					for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) {
+						if (k == "speed") want = (dl[j] > dl[i])
+						else if (k == "loss") want = (loss[j] < loss[i])
+						else if (k == "jitter") want = (jit[j] < jit[i])
+						else want = (lat[j] < lat[i])
+						if (want) sw(i, j)
+					}
+				for (i = 1; i <= m; i++) if (nm[i] != "") print nm[i]
+			}
+		' "$tsv" > "$outfile"
+		PICK_SRC="tsv"
+		PICK_INFO="精选 ${pn} · ${pk}"
+		return 0
+	fi
+	[ -s "$ST_DIR/$sub.best" ] || return 1
+	awk -F'\t' 'NF >= 2 && $2 != "" { print $2 }' "$ST_DIR/$sub.best" > "$outfile"
+	PICK_SRC="best"
+	PICK_INFO="上次测速的精选结果"
+	return 0
+}
+
+# 面板手选的名单也过一遍和自动精选同样的过滤：
+#   被封（ban_action=exclude 时）/ 测速侧判「低速跳过」/ 下载上传都没测出数 —— 一律不进策略组
+filter_panel_names() {
+	nf="$1"; tf="$ST_DIR/$sub.tsv"
+	[ -s "$nf" ] || return 0
+	[ -s "$tf" ] || return 0
+	bx=1
+	[ "$(uci -q get prism_rs.speedtest.ban_action 2>/dev/null)" = "mark" ] && bx=0
+	rm -f "$nf.filtered"
+	dropped=$(awk -F'\t' -v bex="$bx" -v tf="$tf" -v out="$nf.filtered" '
+		BEGIN {
+			while ((getline line < tf) > 0) {
+				nf2 = split(line, a, "\t")
+				if (nf2 < 1 || a[1] == "") continue
+				if ((bex == 1 && (a[7] + 0) == 1) || index(a[8], "低速跳过") > 0 || index(a[8], "高丢包") > 0 || ((a[3] + 0) <= 0 && (a[4] + 0) <= 0))
+					bad[a[1]] = 1
+			}
+			close(tf)
+		}
+		{ if (bad[$0] == 1) { dropped++; next } print $0 > out }
+		END { print dropped + 0 }
+	' "$nf")
+	: > "$nf"
+	[ -s "$nf.filtered" ] && mv -f "$nf.filtered" "$nf"
+	if [ "${dropped:-0}" -gt 0 ]; then
+		logger -t prism-group "面板精选剔除 ${dropped} 个低速/被封/未测出速率的节点"
+	fi
+	return 0
+}
+
+do_apply() {
+	sub="$1"; gname="$2"; gtype="$3"; pick_n_arg="${4:-}"; pick_k_arg="${5:-}"; nodes_arg="${6:-}"
+	case "$sub" in ''|*[!A-Za-z0-9_-]*) die "invalid sub" ;; esac
+	case "$gtype" in select|url-test|fallback|load-balance) ;; *) gtype="select" ;; esac
+	# 面板把当前表单里的「精选节点数 / 排序键」一并传下来（没传就用 uci 里保存的值）
+	case "$pick_n_arg" in ''|*[!0-9]*) ;; *) export PRISM_RS_GROUP_PICK_N="$pick_n_arg" ;; esac
+	case "$pick_k_arg" in latency|speed|loss|jitter|score) export PRISM_RS_GROUP_PICK_KEY="$pick_k_arg" ;; esac
+	# 面板「立即精选」把勾选的节点名单（| 分隔）传下来，优先于按规则重算
+	[ -n "$nodes_arg" ] && export PRISM_RS_GROUP_NODES="$nodes_arg"
+	# 组名默认固定「⚡测速优选」：换订阅再生成就是覆盖同一个组（要并存就在命令行自己起名）
+	[ -n "$gname" ] || gname="$DEFAULT_GROUP"
+	check_name "$gname" || die "组名不能为空或含 , { } [ ] \\ \" ' : 这些字符，也不能占用「$MAIN_GROUP」"
+
+	prof="$(profile_path)"
+	[ -s "$prof" ] || die "profile 不存在: $prof"
+
+	names="$ST_DIR/.names.$$"
+	PICK_SRC=""; PICK_INFO=""
+	if [ -n "${PRISM_RS_GROUP_NODES:-}" ]; then
+		printf '%s\n' "$PRISM_RS_GROUP_NODES" | tr '\037' '\n' | sed '/^[[:space:]]*$/d' > "$names"
+		PICK_SRC="panel"
+		# 手选名单也要过过滤：低速跳过 / 被封（exclude）/ 双 0 速一律不进组
+		filter_panel_names "$names"
+		PICK_INFO="面板精选 $(grep -c '' "$names") 个"
+	else
+		derive_names "$sub" "$names" || { rm -f "$names"; die "没有 $sub 的测速结果（先跑一轮测速）"; }
+	fi
+	cnt="$(grep -c '' "$names")"
+	[ "${cnt:-0}" -gt 0 ] || { rm -f "$names"; die "精选结果为空（把精选节点数调大一点，或重跑一轮测速）"; }
+
+	# 每个节点必须在 profile 的 proxies 里有定义，否则核心会整份配置报错
+	miss=""
+	while IFS= read -r n; do
+		grep -q -F -- "$n" "$prof" || miss="$miss$n; "
+	done < "$names"
+	if [ -n "$miss" ]; then
+		rm -f "$names"
+		die "这些节点在当前 profile 里找不到定义: $miss"
+	fi
+
+	pn_now="${PRISM_RS_GROUP_PICK_N:-$(uci -q get "prism_rs.$sub.pick_n" 2>/dev/null)}"
+	case "$pn_now" in ''|*[!0-9]*) pn_now=0 ;; esac
+	pk_now="${PRISM_RS_GROUP_PICK_KEY:-$(uci -q get "prism_rs.$sub.pick_key" 2>/dev/null)}"
+	case "$pk_now" in speed|loss|jitter|latency|score) ;; *) pk_now=latency ;; esac
+
+	gline="$(group_line "$gname" "$gtype" "$names")"
+	rm -f "$names"
+	[ -n "$gline" ] || die "策略组内容为空"
+
+	bak="$prof.bak-$(date +%Y%m%d-%H%M%S)"
+	cp -f "$prof" "$bak" || die "备份 profile 失败"
+	edit_yaml "$prof" "$prof.next" "$gname" "$gline" apply || { rm -f "$prof.next"; die "改写 YAML 失败"; }
+	chmod 644 "$prof.next" 2>/dev/null
+	mv -f "$prof.next" "$prof" || die "写回 profile 失败"
+
+	rc=0
+	if [ "${PRISM_RS_GROUP_SKIP_VALIDATE:-0}" = "1" ]; then
+		out="(validate skipped)"
+	else
+		out="$("$CTL" validate-profile "$prof" 2>&1)"
+		printf '%s' "$out" | grep -q '"ok":[[:space:]]*true' || rc=1
+	fi
+	if [ "$rc" != "0" ]; then
+		cp -f "$bak" "$prof"
+		rm -f "$bak" 2>/dev/null
+		die "核心校验不通过，已回滚: $(printf '%s' "$out" | head -c 400)"
+	fi
+
+	# 只留最近 KEEP_BAK 份备份
+	ls -1t "$prof".bak-* 2>/dev/null | tail -n +$((KEEP_BAK + 1)) | while IFS= read -r f; do rm -f "$f"; done
+
+	reg_put "$gname" "$sub" "$gtype" "$pn_now" "$pk_now"
+	reloaded="$(reload_core)"
+
+	printf '{"ok":true,"group":"%s","type":"%s","sub":"%s","count":%s,"pick":"%s","source":"%s","profile":"%s","reloaded":%s,"backup":"%s"}\n' \
+		"$(jesc "$gname")" "$gtype" "$sub" "$cnt" "$(jesc "$PICK_INFO")" "$PICK_SRC" "$(jesc "$prof")" "$reloaded" "$(jesc "$bak")"
+	return 0
+}
+
+# 多类型生成：勾了几个类型就生成几个组（⚡测速优选-<类型>），
+# prefer 那个最后写 —— edit_yaml 每次都把引用插到「🚀节点选择」最前，
+# 所以最后写的那个就是优先使用项。
+do_apply_multi() {
+	sub="$1"; types_csv="$2"; prefer="${3:-url-test}"
+	pn_arg="${4:-}"; pk_arg="${5:-}"; nodes_arg="${6:-}"; sfx="${7:-}"
+	case "$sub" in ''|*[!A-Za-z0-9_-]*) die "invalid sub" ;; esac
+	ALL="url-test fallback load-balance select"
+	sel=""
+	oldifs="$IFS"; IFS=','
+	for t in $types_csv; do
+		case "$t" in url-test|fallback|load-balance|select) sel="$sel $t" ;; esac
+	done
+	IFS="$oldifs"
+	set -- $sel
+	[ "$#" -gt 0 ] || set -- url-test
+	case "$prefer" in url-test|fallback|load-balance|select) ;; *) prefer="url-test" ;; esac
+
+	# 没勾选的类型：把它的旧组摘掉，免得残留两个系列组并存
+	removed=""
+	for t in $ALL; do
+		case " $* " in *" $t "*) continue ;; esac
+		g="$DEFAULT_GROUP-$t$sfx"
+		if [ -f "$REG" ] && grep -q -F "$g$ST_TAB" "$REG" 2>/dev/null; then
+			( PRISM_RS_GROUP_NORELOAD=1; do_remove "$g" ) >/dev/null 2>&1 && \
+				removed="$removed${removed:+,}\"$(jesc "$g")\""
+		fi
+	done
+
+	# 非优先类型先写，优先类型最后写
+	ordered=""
+	for t in "$@"; do
+		[ "$t" = "$prefer" ] && continue
+		ordered="$ordered $t"
+	done
+	ordered="$ordered $prefer"
+
+	okcnt=0; failcnt=0; glist=""; last=""
+	for t in $ordered; do
+		g="$DEFAULT_GROUP-$t$sfx"
+		res="$(PRISM_RS_GROUP_NORELOAD=1 do_apply "$sub" "$g" "$t" "$pn_arg" "$pk_arg" "$nodes_arg" 2>&1)"
+		last="$res"
+		case "$res" in
+			*'"ok":true'*) okcnt=$((okcnt + 1)); glist="$glist${glist:+,}\"$(jesc "$g")\"" ;;
+			*) failcnt=$((failcnt + 1)) ;;
+		esac
+	done
+	[ "$okcnt" -gt 0 ] || die "全部类型都没生成成功: $(printf '%s' "$last" | head -c 300)"
+	reloaded="$(reload_core)"
+	cnt="$(printf '%s' "$last" | sed -n 's/.*"count":\([0-9]*\).*/\1/p')"
+	pick="$(printf '%s' "$last" | sed -n 's/.*"pick":"\([^"]*\)".*/\1/p')"
+	prof="$(profile_path)"
+	printf '{"ok":true,"groups":[%s],"prefer":"%s","count":%s,"pick":"%s","generated":%s,"failed":%s,"removed":[%s],"profile":"%s","reloaded":%s}\n' \
+		"$glist" "$prefer" "${cnt:-0}" "$(jesc "${pick:-}")" "$okcnt" "$failcnt" "$removed" "$(jesc "$prof")" "$reloaded"
+	return 0
+}
+
+do_remove() {
+	gname="$1"
+	check_name "$gname" || die "invalid group name"
+	prof="$(profile_path)"
+	[ -s "$prof" ] || die "profile 不存在: $prof"
+	bak="$prof.bak-$(date +%Y%m%d-%H%M%S)"
+	cp -f "$prof" "$bak" || die "备份 profile 失败"
+	edit_yaml "$prof" "$prof.next" "$gname" "" remove || { rm -f "$prof.next"; die "改写 YAML 失败"; }
+	chmod 644 "$prof.next" 2>/dev/null
+	mv -f "$prof.next" "$prof" || die "写回 profile 失败"
+	rc=0
+	if [ "${PRISM_RS_GROUP_SKIP_VALIDATE:-0}" = "1" ]; then
+		out="(validate skipped)"
+	else
+		out="$("$CTL" validate-profile "$prof" 2>&1)"
+		printf '%s' "$out" | grep -q '"ok":[[:space:]]*true' || rc=1
+	fi
+	if [ "$rc" != "0" ]; then cp -f "$bak" "$prof"; rm -f "$bak" 2>/dev/null; die "核心校验不通过，已回滚: $(printf '%s' "$out" | head -c 400)"; fi
+	reg_del "$gname"
+	reloaded="$(reload_core)"
+	printf '{"ok":true,"removed":"%s","profile":"%s","reloaded":%s}\n' "$(jesc "$gname")" "$(jesc "$prof")" "$reloaded"
+	return 0
+}
+
+extract_group_line() {
+	_f="$1"; _g="$2"
+	awk -v G="$_g" -v QG="'$_g'" '
+		BEGIN { ingrp=0 }
+		/^proxy-groups:[ \t]*$/ { ingrp=1; next }
+		ingrp && /^[^ \t#]/ { exit }
+		ingrp && (index($0, "name: " QG ",") || index($0, "name: " G ",")) { print; exit }
+	' "$_f"
+}
+
+# 订阅重拉 / 面板覆盖 profile 后，把注册表里的优选组按原参数重新写回
+# 若当前测速结果为空（全部被过滤等），可用 PRISM_RS_GROUP_FALLBACK_PROFILE
+# 从旧 profile 原样搬回同名本地组，避免订阅更新因本地 custom_rules 引用丢组而失败。
+do_reapply() {
+	[ -f "$REG" ] || { printf '{"ok":true,"reapplied":0,"failed":0,"groups":""}\n'; return 0; }
+	fallback="${PRISM_RS_GROUP_FALLBACK_PROFILE:-}"
+	okcnt=0; failcnt=0; glist=""; flist=""
+	while IFS="$ST_TAB" read -r g s t ts pn pk; do
+		[ -n "$g" ] || continue
+		[ -n "$s" ] || continue
+		[ -s "$ST_DIR/$s.tsv" ] || continue
+		res="$(PRISM_RS_GROUP_PICK_N="$pn" PRISM_RS_GROUP_PICK_KEY="$pk" PRISM_RS_GROUP_NORELOAD=1 \
+			do_apply "$s" "$g" "$t" "$pn" "$pk" "" 2>&1)"
+		case "$res" in
+			*'"ok":true'*) okcnt=$((okcnt + 1)); glist="$glist${glist:+,}\"$(jesc "$g")\"" ;;
+			*)
+				restored=0
+				if [ -n "$fallback" ] && [ -s "$fallback" ]; then
+					gline="$(extract_group_line "$fallback" "$g")"
+					if [ -n "$gline" ]; then
+						prof="$(profile_path)"
+						if [ -s "$prof" ] && edit_yaml "$prof" "$prof.next.fb" "$g" "$gline" apply; then
+							chmod 644 "$prof.next.fb" 2>/dev/null
+							if mv -f "$prof.next.fb" "$prof"; then
+								restored=1
+							else
+								rm -f "$prof.next.fb"
+							fi
+						else
+							rm -f "$prof.next.fb"
+						fi
+					fi
+				fi
+				if [ "$restored" = "1" ]; then
+					okcnt=$((okcnt + 1)); glist="$glist${glist:+,}\"$(jesc "$g")\""
+				else
+					failcnt=$((failcnt + 1)); flist="$flist${flist:+,}\"$(jesc "$g")\""
+				fi
+				;;
+		esac
+	done < "$REG"
+	reloaded=0
+	[ "$okcnt" -gt 0 ] && reloaded="$(reload_core)"
+	printf '{"ok":true,"reapplied":%s,"failed":%s,"groups":[%s],"bad":[%s],"reloaded":%s}\n' \
+		"$okcnt" "$failcnt" "$glist" "$flist" "$reloaded"
+	return 0
+}
+
+do_list() {
+	printf '{"ok":true,"groups":['
+	first=1
+	if [ -f "$REG" ]; then
+		while IFS="$ST_TAB" read -r g s t ts; do
+			[ -n "$g" ] || continue
+			[ "$first" = "1" ] || printf ','
+			first=0
+			printf '{"name":"%s","sub":"%s","type":"%s","ts":%s}' "$(jesc "$g")" "$(jesc "$s")" "$(jesc "$t")" "${ts:-0}"
+		done < "$REG"
+	fi
+	printf ']}\n'
+	return 0
+}
+
+ST_TAB="$(printf '\t')"
+
+cmd="${1:-}"
+case "$cmd" in
+	apply)  shift; do_apply "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" ;;
+	apply-multi) shift; do_apply_multi "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "${7:-}" ;;
+	remove) shift; [ -n "${1:-}" ] || die "缺少组名"; do_remove "$1" ;;
+	reapply) do_reapply ;;
+	list)   do_list ;;
+	*)
+		printf '{"ok":false,"error":"usage: prism-rs-group {apply <sub> [group] [select|url-test|fallback|load-balance] [n] [k] [nodes]|apply-multi <sub> <types,csv> <prefer> [n] [k] [nodes] [suffix]|remove <group>|reapply|list}"}\n'
+		exit 1
+		;;
+esac

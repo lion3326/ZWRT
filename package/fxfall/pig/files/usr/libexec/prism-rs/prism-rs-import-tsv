@@ -1,0 +1,136 @@
+#!/bin/sh
+# Prism RS 测速结果导入器：校验 TSV，写入 <sub>.tsv / <sub>.meta，重标低速备注并重应用优选组
+# 用法：prism-rs-import-tsv <sub> <tsv-file>
+# 输出：单行 JSON {"ok":true,...} 或 {"ok":false,"error":"..."}
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+set -u
+D=/etc/prism-rs/speedtest
+MAX=2097152
+
+fail() { printf '{"ok":false,"error":"%s"}\n' "$1"; exit 0; }
+
+sub="${1:-}"
+src="${2:-}"
+[ -n "$sub" ] || sub=VwEI
+case "$sub" in
+	*[!A-Za-z0-9_-]*) fail "订阅名不合法（仅限字母、数字、下划线、横线）" ;;
+esac
+[ "${#sub}" -le 32 ] || fail "订阅名最长 32 个字符"
+[ -f "$src" ] || fail "上传内容为空"
+
+sz=$(wc -c < "$src" 2>/dev/null | tr -d ' \t\r\n')
+case "${sz:-0}" in ''|*[!0-9]*) sz=0 ;; esac
+[ "$sz" -gt 0 ] || fail "上传内容为空"
+[ "$sz" -le "$MAX" ] || fail "文件太大（上限 2MB）"
+
+pgrep -f "prism-rs-speedtest run $sub" >/dev/null 2>&1 && fail "该订阅正在测速，等结束再上传"
+
+mkdir -p "$D" 2>/dev/null || fail "无法创建结果目录"
+tmp="$D/.$sub.tsv.import.$$"
+
+awk -F'\t' '
+	function isint(v) { return v ~ /^-?[0-9]+$/ }
+	BEGIN { bad = 0; rows = 0 }
+	{
+		sub(/\r$/, "")
+		if ($0 == "") next
+		rows++
+		if (NF != 8) { bad = 1; exit 1 }
+		if ($1 == "") { bad = 1; exit 1 }
+		if (!isint($2) || !isint($3) || !isint($4) || !isint($5) || !isint($6)) { bad = 1; exit 1 }
+		if ($2 < -1 || $3 < -1 || $4 < -1 || $5 < -1 || $5 > 100 || $6 < -1) { bad = 1; exit 1 }
+		if ($7 != "0" && $7 != "1") { bad = 1; exit 1 }
+		print $0
+	}
+	END { if (bad || rows == 0) exit 1 }
+' "$src" > "$tmp" 2>/dev/null || {
+	rm -f "$tmp"
+	fail "TSV 格式不正确（需 8 列：节点名、延迟、下载KB/s、上传KB/s、丢包%、抖动ms、防BAN、备注）"
+}
+
+rows=$(wc -l < "$tmp" 2>/dev/null | tr -d ' \t\r\n')
+case "${rows:-0}" in ''|*[!0-9]*) rows=0 ;; esac
+[ "$rows" -gt 0 ] || { rm -f "$tmp"; fail "TSV 没有有效数据行"; }
+
+target="$D/$sub.tsv"
+meta="$D/$sub.meta"
+chmod 644 "$tmp" 2>/dev/null || true
+mv -f "$tmp" "$target" || { rm -f "$tmp"; fail "写入结果文件失败"; }
+
+now=$(date +%s)
+metatmp="$D/.$sub.meta.import.$$"
+printf 'total=%s\ndone=%s\nfinished=1\nstart=%s\nts=%s\npaused=0\n' \
+	"$rows" "$rows" "$now" "$now" > "$metatmp" || { rm -f "$metatmp"; fail "写入 meta 失败"; }
+chmod 644 "$metatmp" 2>/dev/null || true
+mv -f "$metatmp" "$meta" || { rm -f "$metatmp"; fail "写入 meta 失败"; }
+rm -f "$D/$sub.best" "$D/.$sub.best.import.$$" "$D/$sub.tsv.tmp" "$D/.$sub.tsv.tmp.import.$$"
+
+# 按当前低速阈值重标备注（与 rpcd speedtest_remark 的规则一致：严格低于阈值才标低速）
+skip_en=$(uci -q get prism_rs.speedtest.skip_enabled)
+skip_val=$(uci -q get prism_rs.speedtest.skip_val)
+skip_unit=$(uci -q get prism_rs.speedtest.skip_unit)
+kb=0
+if [ "$skip_en" = "1" ]; then
+	case "${skip_val:-}" in
+		''|*[!0-9]*) ;;
+		*)
+			kb=$skip_val
+			case "${skip_unit:-}" in mb|MB) kb=$((kb * 1024)) ;; esac
+			;;
+	esac
+fi
+if [ "$kb" -gt 0 ]; then
+	remp="$D/.$sub.tsv.remark.$$"
+	if awk -F'\t' -v OFS='\t' -v kb="$kb" '
+		function strip_low(s,   out, n, a, i) {
+			out = ""
+			n = split(s, a, ",")
+			for (i = 1; i <= n; i++) {
+				if (a[i] == "" || index(a[i], "低速跳过") > 0) continue
+				out = out (out == "" ? "" : ",") a[i]
+			}
+			return out
+		}
+		{
+			if (NF < 8) { print; next }
+			base = strip_low($8)
+			dl = $3 + 0; ul = $4 + 0
+			if (dl > 0 && dl < kb)
+				base = base (base == "" ? "" : ",") "低速跳过<" kb "KB/s>"
+			else if (ul > 0 && ul < kb)
+				base = base (base == "" ? "" : ",") "上传低速跳过<" kb "KB/s>"
+			$8 = base
+			print
+		}
+	' "$target" > "$remp" 2>/dev/null; then
+		mv -f "$remp" "$target" || rm -f "$remp"
+		chmod 644 "$target" 2>/dev/null || true
+	else
+		rm -f "$remp"
+	fi
+fi
+
+reapplied=0
+reapply_err=""
+if [ "$(uci -q get prism_rs.speedtest.follow_lite)" != "0" ] && \
+   [ -s "$D/groups.tsv" ] && \
+   [ -x /usr/libexec/prism-rs/prism-rs-group ]; then
+	h=$(cat $(ls "$D"/*.tsv 2>/dev/null | grep -v '/groups.tsv$') 2>/dev/null | md5sum | cut -d' ' -f1)
+	if [ -n "${h:-}" ] && [ "$h" != "$(cat "$D/.follow.md5" 2>/dev/null)" ]; then
+		rlog="/tmp/prism-upload-reapply.$$.json"
+		if /usr/libexec/prism-rs/prism-rs-group reapply >"$rlog" 2>&1; then
+			echo "$h" > "$D/.follow.md5"
+			reapplied=1
+		else
+			reapply_err=$(tail -n 2 "$rlog" 2>/dev/null | tr '\n' ' ' | tr -d '"\\')
+		fi
+		rm -f "$rlog"
+	fi
+fi
+
+rap=false
+[ "$reapplied" = "1" ] && rap=true
+printf '{"ok":true,"sub":"%s","rows":%s,"reapplied":%s,"reapply_error":"%s"}\n' \
+	"$sub" "$rows" "$rap" "$reapply_err"
+exit 0
