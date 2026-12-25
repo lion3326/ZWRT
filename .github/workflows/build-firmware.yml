@@ -164,18 +164,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           COMMIT_SHA: ${{ github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
-          TAG=zwrt-firmware-auto
-          NOTES="Auto-built from commit $COMMIT_SHA. Includes Prism-RS-WZFX 2.0.0-r108 (pig, replacing legacy luci-app-prism), pinned ZTE NPU packages and QModem suite (core + next UI + monitor + uplink + ttlfw4); luci-app-passwall explicitly disabled. Devices: ZTE ZXHN F7005MV3, ZTE ZXHN G7615AV5 and STAR SG350H."
-          TITLE='ZWRT firmware: F7005MV3 + G7615AV5 + SG350H (Prism-RS-WZFX 2.0.0-r108 + NPU + QModem, no passwall)'
+          BUILD_DATE=$(TZ=Asia/Shanghai date +%Y%m%d)
+          TAG="zwrt-${BUILD_DATE}-r${RUN_NUMBER}"
+          NOTES="Auto-built from commit $COMMIT_SHA on ${BUILD_DATE} (build #${RUN_NUMBER}). Includes Prism-RS-WZFX 2.0.0-r108 (pig, replacing legacy luci-app-prism), pinned ZTE NPU packages and QModem suite (core + next UI + monitor + uplink + ttlfw4); luci-app-passwall explicitly disabled. Devices: ZTE ZXHN F7005MV3, ZTE ZXHN G7615AV5 and STAR SG350H."
+          TITLE="ZWRT firmware ${BUILD_DATE} (build #${RUN_NUMBER}): F7005MV3 + G7615AV5 + SG350H (Prism-RS-WZFX 2.0.0-r108 + NPU + QModem, no passwall)"
+          echo "=== Publishing release $TAG ==="
           echo '=== Collected artifacts ==='
           ls -lh artifacts/
           test "$(ls -1 artifacts | wc -l)" -ge 6 || { echo 'ERROR: expected 6 firmware images (3 devices x 2 files)'; exit 1; }
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --target "$COMMIT_SHA" --title "$TITLE" --notes "$NOTES"
-          else
-            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "ERROR: release $TAG already exists, refusing to overwrite"
+            exit 1
           fi
-          gh release upload "$TAG" artifacts/* --clobber
+          gh release create "$TAG" --target "$COMMIT_SHA" --title "$TITLE" --notes "$NOTES" artifacts/*
           echo '=== Release assets ==='
           gh release view "$TAG"
