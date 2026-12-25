@@ -88,7 +88,7 @@ edit_yaml() {
 		if (i > 0) return substr(s, 1, i - 1) substr(s, i + 2 + length(ref))
 		return s
 	}
-	BEGIN { ingrp = 0; inserted = 0; put = 0 }
+	BEGIN { ingrp = 0; inserted = 0; put = 0; pgind = ""; gotind = 0 }
 	{
 		line = $0
 		if (!inserted && line ~ /^proxy-groups:[ \t]*$/) {
@@ -97,6 +97,11 @@ edit_yaml() {
 			next
 		}
 		if (ingrp && line ~ /^[^ \t#]/) ingrp = 0
+		if (ingrp && !gotind && line ~ /^[ \t]*-[ \t]*(\{|name[ \t]*:)/) {
+			pgind = line
+			sub(/-.*$/, "", pgind)
+			gotind = 1
+		}
 		# 同名旧组整行丢掉，稍后重新插入
 		if (ingrp && (index(line, "name: " QG ",") || index(line, "name: " G ","))) next
 		# 主干组：补/删本组引用
@@ -113,7 +118,10 @@ edit_yaml() {
 		# 新组插在第一个组（主出站组）之后：rs_primary_group 仍取「🚀节点选择」
 		if (ingrp && !put && MODE == "apply" && line ~ /^[ \t]*-[ \t]*(\{|name[ \t]*:)/) {
 			print line
-			printf "%s\n", GLINE
+			gl = GLINE
+			sub(/^[ \t]+/, "", gl)
+			ind = gotind ? pgind : "    "
+			printf "%s%s\n", ind, gl
 			put = 1
 			next
 		}

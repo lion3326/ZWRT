@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=pig
 PKG_VERSION:=2.0.0
-PKG_RELEASE:=108
+PKG_RELEASE:=114
 PKG_LICENSE:=GPL-2.0
 
 include $(INCLUDE_DIR)/package.mk
@@ -11,15 +11,15 @@ define Package/pig
   SECTION:=luci
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
-  TITLE:=Prism-RS-WZFX (r108) Smart Policy Routing & NPU Bridge
+  TITLE:=Prism-RS-WZFX (r114) Smart Policy Routing & NPU Bridge
   DEPENDS:=+ca-bundle +curl +libc
   DEFAULT:=n
 endef
 
 define Package/pig/description
-  Prism-RS-WZFX 2.0.0-r108 (aarch64_cortex-a53) integrated LuCI policy routing
+  Prism-RS-WZFX 2.0.0-r114 (aarch64_cortex-a53) integrated LuCI policy routing
   controller with concord/mihomo core, geodata, NPU direct-TUN bridge and
-  self-proxy detection. Packaged from Prism-RS-WZFX-2.0.0-r108.APK.
+  self-proxy detection. Packaged from Prism-RS-WZFX-2.0.0-r114.APK.
 endef
 
 define Build/Prepare

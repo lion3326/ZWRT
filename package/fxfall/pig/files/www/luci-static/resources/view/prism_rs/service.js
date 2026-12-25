@@ -1072,6 +1072,11 @@ E('button', {
 		o.default = '1';
 		o.rmempty = false;
 
+		o = s.taboption('general', form.Flag, 'ios_quic_compat', _('iOS QUIC/UDP 兼容开关'),
+			_('启用后在路由规则最顶部加入 AND,((NETWORK,UDP),(DST-PORT,443)),REJECT：拒绝所有发往 443/UDP 的 QUIC 流量，促使 iPhone/Safari 等客户端回退到 TCP TLS，规避部分线路下 Google 等网站只发不收、打不开的问题。默认关闭，保存后重载或重启 Prism RS 生效。'));
+		o.default = '0';
+		o.rmempty = false;
+
 		/* Tab 2: Advanced */
 		var quicRxBatch = s.taboption('advanced', form.Flag, 'quic_rx_batch', _('QUIC SEC 接收批处理'),
 			_('设置 ZXSEC_QUIC_RX_BATCH=1，合并并发 QUIC 解密提交，降低 CPU 占用。实验选项默认关闭，需匹配的定制核心；NPU 直通关闭时自动忽略。'));

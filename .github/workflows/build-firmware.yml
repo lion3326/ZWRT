@@ -109,7 +109,7 @@ jobs:
           COUNT=$(grep -c '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y$' .config)
           test "$COUNT" -eq 1 || { echo "ERROR: expected exactly 1 device profile, got $COUNT"; exit 1; }
           grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y$" .config || { echo "ERROR: device ${DEVICE} not selected"; exit 1; }
-          grep -q '^CONFIG_PACKAGE_pig=y$' .config || { echo 'ERROR: pig (Prism-RS-WZFX 2.0.0-r108) not selected'; exit 1; }
+          grep -q '^CONFIG_PACKAGE_pig=y$' .config || { echo 'ERROR: pig (Prism-RS-WZFX 2.0.0-r114) not selected'; exit 1; }
           if grep -qE '^CONFIG_PACKAGE_luci-app-prism=y$' .config; then echo 'ERROR: legacy luci-app-prism must be disabled'; exit 1; fi
           grep -q '^CONFIG_PACKAGE_kmod-zte-npu=y$' .config || { echo 'ERROR: kmod-zte-npu not selected'; exit 1; }
           grep -q '^CONFIG_PACKAGE_qmodem=y$' .config || { echo 'ERROR: qmodem not selected'; exit 1; }
@@ -119,7 +119,7 @@ jobs:
           grep -q '^CONFIG_PACKAGE_luci-app-ssr-plus=y$' .config || { echo 'ERROR: luci-app-ssr-plus (ShadowsocksR Plus+) not selected'; exit 1; }
           grep -q '^CONFIG_PACKAGE_luci-app-nikki=y$' .config || { echo 'ERROR: luci-app-nikki not selected'; exit 1; }
           if grep -qE '^CONFIG_PACKAGE_luci-app-passwall2?=y$' .config; then echo 'ERROR: passwall must be disabled'; exit 1; fi
-          echo "OK: device=${DEVICE}, Prism-RS-WZFX (pig 2.0.0-r108), SSR Plus+, nikki, ZMesh/EasyMesh, NPU, QModem confirmed, legacy prism & passwall disabled"
+          echo "OK: device=${DEVICE}, Prism-RS-WZFX (pig 2.0.0-r114), SSR Plus+, nikki, ZMesh/EasyMesh, NPU, QModem confirmed, legacy prism & passwall disabled"
 
       - name: Download source packages
         run: |
@@ -179,8 +179,8 @@ jobs:
         run: |
           BUILD_DATE=$(TZ=Asia/Shanghai date +%Y%m%d)
           TAG="zwrt-${BUILD_DATE}-r${RUN_NUMBER}"
-          NOTES="Auto-built from commit $COMMIT_SHA on ${BUILD_DATE} (build #${RUN_NUMBER}). Includes Prism-RS-WZFX 2.0.0-r108 (pig, replacing legacy luci-app-prism), ShadowsocksR Plus+ (luci-app-ssr-plus), nikki (luci-app-nikki + mihomo), ZMesh/EasyMesh (zmeshd + luci-app-zmesh), pinned ZTE NPU packages and QModem suite (core + next UI + monitor + uplink + ttlfw4); luci-app-passwall explicitly disabled. Devices: ZTE ZXHN F7005MV3, ZTE ZXHN G7615AV5 and STAR SG350H."
-          TITLE="ZWRT firmware ${BUILD_DATE} (build #${RUN_NUMBER}): F7005MV3 + G7615AV5 + SG350H (Prism-RS r108 + SSR Plus+ + nikki + ZMesh/EasyMesh + NPU + QModem)"
+          NOTES="Auto-built from commit $COMMIT_SHA on ${BUILD_DATE} (build #${RUN_NUMBER}). Includes Prism-RS-WZFX 2.0.0-r114 (pig, replacing legacy luci-app-prism), ShadowsocksR Plus+ (luci-app-ssr-plus), nikki (luci-app-nikki + mihomo), ZMesh/EasyMesh (zmeshd + luci-app-zmesh), pinned ZTE NPU packages and QModem suite (core + next UI + monitor + uplink + ttlfw4); luci-app-passwall explicitly disabled. Devices: ZTE ZXHN F7005MV3, ZTE ZXHN G7615AV5 and STAR SG350H."
+          TITLE="ZWRT firmware ${BUILD_DATE} (build #${RUN_NUMBER}): F7005MV3 + G7615AV5 + SG350H (Prism-RS r114 + SSR Plus+ + nikki + ZMesh/EasyMesh + NPU + QModem)"
           echo "=== Publishing release $TAG ==="
           echo '=== Collected artifacts ==='
           ls -lh artifacts/

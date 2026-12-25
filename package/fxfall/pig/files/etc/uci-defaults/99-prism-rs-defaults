@@ -137,6 +137,9 @@ add_if_missing ban_guard_unit h
 # 存活守护：DEGRADED 时按组延迟结果自动强切最快节点（基本设置-常规设置里的 AUTOSWITCH 开关）
 add_if_missing alive_autoswitch 1
 
+# r112: iOS QUIC/UDP 兼容开关（在核心规则最顶部 REJECT UDP 443，默认关闭）
+add_if_missing ios_quic_compat 0
+
 # r15 新增：仅 gateway 角色做一次纠偏（add_if_missing 只补缺、不纠错）。
 # 网关上 dataplane_mode 若已是 hybrid，上面的 add_if_missing 会跳过，
 # start-gateway.sh 于是选 lab.yaml（tun.enable:false）-> prism0 永远建不出来。

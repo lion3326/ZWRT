@@ -345,5 +345,6 @@ service_stopped() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger "prism"
+	# prism_rs 为当前配置名；保留 prism 兼容旧配置触发
+	procd_add_reload_trigger "prism" "prism_rs"
 }

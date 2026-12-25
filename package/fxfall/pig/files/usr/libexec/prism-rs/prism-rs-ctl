@@ -459,6 +459,7 @@ load_uci_cfg() {
 	local _hs="https://" _cdn="testingcf.jsdelivr.net/gh"
 	config_get CFG_BYPASS_CN config bypass_cn "1"
 	config_get CFG_BYPASS_QUIC config bypass_quic "0"
+	config_get CFG_IOS_QUIC_COMPAT config ios_quic_compat "0"
 	config_get CFG_DPORT_MODE config dport_mode "all"
 	case "$CFG_DPORT_MODE" in
 		common|custom) ;;
@@ -1030,11 +1031,15 @@ patch_zashboard_ui_defaults() {
 	[ -n "$main_js" ] || return 0
 	sed -i 's#https://www\.gstatic\.com/generate_204#http://google.com/generate_204#g' "$main_js" 2>/dev/null || true
 	sed -i 's#Y(`config/independent-latency-test`,!1)#Y(`config/independent-latency-test`,!0)#' "$main_js" 2>/dev/null || true
+	# 控制面板首次打开默认后端指向当前访问的 RS 地址，而不是固定 127.0.0.1:9090
+	sed -i 's#host:`127\.0\.0\.1`,port:`9090`#host:(window.location.hostname||`127.0.0.1`),port:(window.location.port||`9090`)#g' "$main_js" 2>/dev/null || true
+	# 面板 Baidu 延迟卡片改走核心 DIRECT 检测，避免浏览器侧链路/代理影响
+	sed -i 's#oze=()=>v9(`https://apps\.bdimg\.com/favicon\.ico`)#oze=async()=>{try{let e=await fetch(`/proxies/DIRECT/delay?url=https%3A%2F%2Fapps.bdimg.com%2Ffavicon.ico\&timeout=5000`,{cache:`no-store`});if(!e.ok)return 0;let t=await e.json();return typeof t.delay==`number`\&\&t.delay>0?t.delay:0}catch{return 0}}#' "$main_js" 2>/dev/null || true
 	chmod 644 "$main_js" 2>/dev/null || true
 	sw_file="$dir/sw.js"
 	if [ -f "$sw_file" ]; then
 		base="$(basename "$main_js")"
-		sed -i "s#url:\"assets/${base}\",revision:null#url:\"assets/${base}\",revision:\"prism-defaults-1\"#" "$sw_file" 2>/dev/null || true
+		sed -i -e "s#url:\"assets/${base}\",revision:null#url:\"assets/${base}\",revision:\"prism-defaults-3\"#" -e "s#url:\"assets/${base}\",revision:\"prism-defaults-[0-9]*\"#url:\"assets/${base}\",revision:\"prism-defaults-3\"#" "$sw_file" 2>/dev/null || true
 		chmod 644 "$sw_file" 2>/dev/null || true
 	fi
 	return 0
@@ -1600,6 +1605,11 @@ EOF
 
 	YAML_CRULES_FILE="$crules_file"
 	: > "$crules_file"
+	# iOS QUIC/UDP 兼容：按第三方排障方案，在 rules 最顶部 REJECT UDP 443，
+	# 强制 iPhone/Safari 回退 TCP TLS，规避 QUIC 只发不收导致 Google 等打不开。
+	if [ "$CFG_IOS_QUIC_COMPAT" = "1" ]; then
+		printf '"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"\n' >> "$crules_file"
+	fi
 	BANGUARD_PROBE_GROUP='🎯防BAN检测'
 	config_list_foreach speedtest ban_urls append_banguard_probe_rule
 	config_list_foreach config custom_rules append_custom_rule_item
@@ -1686,29 +1696,65 @@ EOF
 		tr -d '\r' < "$src_profile" | awk -v probe="$BANGUARD_PROBE_GROUP" '
 			function trim(s) { gsub(/^[ \t]+/, "", s); gsub(/[ \t]+$/, "", s); return s }
 			function yq(s) { gsub(/\047/, "\047\047", s); return "\047" s "\047" }
-			BEGIN { inpg = 0; n = 0 }
-			/^proxy-groups[ \t]*:/ { inpg = 1; next }
-			inpg && /^[A-Za-z0-9_][A-Za-z0-9_-]*[ \t]*:/ { inpg = 0 }
-			inpg && match($0, /name[ \t]*:/) {
-				s = trim(substr($0, RSTART + RLENGTH))
-				if (substr(s, 1, 1) == "\047") {
+			function add_name(s,    c, q, out, i, esc) {
+				s = trim(s)
+				if (substr(s, 1, 1) == "\"") {
+					s = substr(s, 2); out = ""; esc = 0
+					for (i = 1; i <= length(s); i++) {
+						c = substr(s, i, 1)
+						if (esc) { out = out c; esc = 0 }
+						else if (c == "\\") esc = 1
+						else if (c == "\"") break
+						else out = out c
+					}
+					s = out
+				} else if (substr(s, 1, 1) == "\047") {
 					s = substr(s, 2); q = index(s, "\047"); if (q > 0) s = substr(s, 1, q - 1)
-				} else if (substr(s, 1, 1) == "\"") {
-					s = substr(s, 2); q = index(s, "\""); if (q > 0) s = substr(s, 1, q - 1)
 				} else {
-					sub(/[,}].*$/, "", s); s = trim(s)
+					sub(/[[:space:]]+#.*$/, "", s)
+					sub(/[,}].*$/, "", s)
+					s = trim(s)
 				}
 				if (s != "" && s != probe && !(s in seen)) { seen[s] = 1; names[++n] = s }
 			}
+			BEGIN { inpg = 0; n = 0; pend = 0; pgind = ""; gotind = 0 }
+			/^proxy-groups[ \t]*:/ { inpg = 1; pend = 0; next }
+			inpg && /^[A-Za-z0-9_][A-Za-z0-9_-]*[ \t]*:/ { inpg = 0; pend = 0 }
+			inpg && /^[ \t]*#/ { next }
+			inpg && !gotind && /^[ \t]*-/ {
+				pgind = $0
+				sub(/-.*$/, "", pgind)
+				gotind = 1
+			}
+			inpg && /^[ \t]*-[ \t]*\{/ {
+				if (match($0, /[{,][ \t]*name[ \t]*:/))
+					add_name(substr($0, RSTART + RLENGTH))
+				pend = 0
+				next
+			}
+			inpg && /^[ \t]*-[ \t]*name[ \t]*:/ {
+				if (match($0, /name[ \t]*:/))
+					add_name(substr($0, RSTART + RLENGTH))
+				pend = 0
+				next
+			}
+			inpg && /^[ \t]*-[ \t]*$/ { pend = 1; next }
+			inpg && pend && /^[ \t]*name[ \t]*:/ {
+				if (match($0, /name[ \t]*:/))
+					add_name(substr($0, RSTART + RLENGTH))
+				pend = 0
+				next
+			}
+			inpg && !/^[ \t]*$/ { pend = 0 }
 			END {
-				if (n == 0) exit 0
-				out = "    - { name: " yq(probe) ", type: select, proxies: ["
+				if (n == 0) { names[++n] = "DIRECT" }
+				if (!gotind) pgind = "    "
+				out = pgind "- { name: " yq(probe) ", type: select, proxies: ["
 				for (i = 1; i <= n; i++) out = out (i == 1 ? "" : ", ") yq(names[i])
 				print out "] }"
 			}
 		' > "$probe_file"
 	fi
-
 	# 默认兜底规则：放在 profile 全部规则之后、MATCH 之前，
 	# 只兜住原本会落入“漏网之鱼”的域名（如 ToDesk），不覆盖 profile 已有广告拦截/策略组规则。
 	local rules_src="$src_profile" tail_profile="$RUNTIME_DIR/profile-tail.$$"
