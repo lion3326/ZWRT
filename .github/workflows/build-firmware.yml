@@ -59,7 +59,7 @@ jobs:
           ./scripts/feeds update -a || ./scripts/feeds update -a
           ./scripts/feeds install -a
           echo '=== Feeds revisions ==='
-          for d in feeds/packages feeds/luci feeds/routing feeds/telephony feeds/qmodem; do
+          for d in feeds/packages feeds/luci feeds/routing feeds/telephony feeds/qmodem feeds/helloworld feeds/nikki; do
             if [ -d "$d/.git" ]; then echo "$d: $(git -C "$d" rev-parse --short HEAD)"; fi
           done
 
@@ -86,6 +86,11 @@ jobs:
           CONFIG_PACKAGE_luci-app-qmodem-monitor=y
           CONFIG_PACKAGE_luci-app-qmodem-uplink=y
           CONFIG_PACKAGE_luci-app-qmodem-ttlfw4=y
+          CONFIG_PACKAGE_zmeshd=y
+          CONFIG_PACKAGE_luci-app-zmesh=y
+          CONFIG_PACKAGE_luci-app-ssr-plus=y
+          CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_ShadowsocksR_Libev_Client=y
+          CONFIG_PACKAGE_luci-app-nikki=y
           EOF
           make defconfig
           echo '=== Selected devices ==='
@@ -97,6 +102,8 @@ jobs:
           grep -E '^# CONFIG_PACKAGE_luci-app-prism is not set$' .config || true
           echo '=== QModem options ==='
           grep -E '^CONFIG_PACKAGE_(qmodem|luci-app-qmodem-next|luci-app-qmodem-monitor|luci-app-qmodem-uplink|luci-app-qmodem-ttlfw4|qmodem-smsd|sms-forwarder-next)=' .config
+          echo '=== Mesh & proxy options ==='
+          grep -E '^CONFIG_PACKAGE_(zmeshd|luci-app-zmesh|luci-app-ssr-plus|luci-app-nikki|nikki|mihomo-meta)=' .config
           echo '=== passwall options (must be n) ==='
           grep -E '^CONFIG_PACKAGE_luci-app-passwall2?=' .config || true
           COUNT=$(grep -c '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y$' .config)
@@ -107,8 +114,12 @@ jobs:
           grep -q '^CONFIG_PACKAGE_kmod-zte-npu=y$' .config || { echo 'ERROR: kmod-zte-npu not selected'; exit 1; }
           grep -q '^CONFIG_PACKAGE_qmodem=y$' .config || { echo 'ERROR: qmodem not selected'; exit 1; }
           grep -q '^CONFIG_PACKAGE_luci-app-qmodem-next=y$' .config || { echo 'ERROR: luci-app-qmodem-next not selected'; exit 1; }
+          grep -q '^CONFIG_PACKAGE_zmeshd=y$' .config || { echo 'ERROR: zmeshd (EasyMesh/ZMesh) not selected'; exit 1; }
+          grep -q '^CONFIG_PACKAGE_luci-app-zmesh=y$' .config || { echo 'ERROR: luci-app-zmesh not selected'; exit 1; }
+          grep -q '^CONFIG_PACKAGE_luci-app-ssr-plus=y$' .config || { echo 'ERROR: luci-app-ssr-plus (ShadowsocksR Plus+) not selected'; exit 1; }
+          grep -q '^CONFIG_PACKAGE_luci-app-nikki=y$' .config || { echo 'ERROR: luci-app-nikki not selected'; exit 1; }
           if grep -qE '^CONFIG_PACKAGE_luci-app-passwall2?=y$' .config; then echo 'ERROR: passwall must be disabled'; exit 1; fi
-          echo "OK: device=${DEVICE}, Prism-RS-WZFX (pig 2.0.0-r108), NPU, QModem confirmed, legacy prism & passwall disabled"
+          echo "OK: device=${DEVICE}, Prism-RS-WZFX (pig 2.0.0-r108), SSR Plus+, nikki, ZMesh/EasyMesh, NPU, QModem confirmed, legacy prism & passwall disabled"
 
       - name: Download source packages
         run: |
@@ -168,8 +179,8 @@ jobs:
         run: |
           BUILD_DATE=$(TZ=Asia/Shanghai date +%Y%m%d)
           TAG="zwrt-${BUILD_DATE}-r${RUN_NUMBER}"
-          NOTES="Auto-built from commit $COMMIT_SHA on ${BUILD_DATE} (build #${RUN_NUMBER}). Includes Prism-RS-WZFX 2.0.0-r108 (pig, replacing legacy luci-app-prism), pinned ZTE NPU packages and QModem suite (core + next UI + monitor + uplink + ttlfw4); luci-app-passwall explicitly disabled. Devices: ZTE ZXHN F7005MV3, ZTE ZXHN G7615AV5 and STAR SG350H."
-          TITLE="ZWRT firmware ${BUILD_DATE} (build #${RUN_NUMBER}): F7005MV3 + G7615AV5 + SG350H (Prism-RS-WZFX 2.0.0-r108 + NPU + QModem, no passwall)"
+          NOTES="Auto-built from commit $COMMIT_SHA on ${BUILD_DATE} (build #${RUN_NUMBER}). Includes Prism-RS-WZFX 2.0.0-r108 (pig, replacing legacy luci-app-prism), ShadowsocksR Plus+ (luci-app-ssr-plus), nikki (luci-app-nikki + mihomo), ZMesh/EasyMesh (zmeshd + luci-app-zmesh), pinned ZTE NPU packages and QModem suite (core + next UI + monitor + uplink + ttlfw4); luci-app-passwall explicitly disabled. Devices: ZTE ZXHN F7005MV3, ZTE ZXHN G7615AV5 and STAR SG350H."
+          TITLE="ZWRT firmware ${BUILD_DATE} (build #${RUN_NUMBER}): F7005MV3 + G7615AV5 + SG350H (Prism-RS r108 + SSR Plus+ + nikki + ZMesh/EasyMesh + NPU + QModem)"
           echo "=== Publishing release $TAG ==="
           echo '=== Collected artifacts ==='
           ls -lh artifacts/
